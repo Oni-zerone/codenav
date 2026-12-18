@@ -667,7 +667,15 @@ impl Server {
                 } else {
                     g.file_of(i).ok_or_else(|| anyhow!("node has no file"))?
                 };
-                Ok(query::file_outline(g, file))
+                let detail = match opt_str(a, "detail")? {
+                    None => None,
+                    Some(s) => Some(query::Detail::parse(s).ok_or_else(|| {
+                        anyhow!("detail must be names, signatures or full, got `{s}`")
+                    })?),
+                };
+                let path = self.cur.root().join(&g.nodes[file].id);
+                let bytes = std::fs::metadata(path).ok().map(|m| m.len() as usize);
+                Ok(query::file_outline(g, file, detail, bytes))
             }
             "impact_analysis" => {
                 let i = node_arg(g, a, "id", &mut self.notes)?;
@@ -687,14 +695,15 @@ impl Server {
                     None if staged => DiffSource::Staged,
                     None => DiffSource::WorkingTree,
                 };
-                diff_impact::diff_impact(
-                    g,
-                    self.cur.root(),
-                    &source,
-                    uint(a, "depth", 3)?.clamp(1, 8) as u32,
-                    uint(a, "limit", 200)?.max(1),
-                    min_confidence(a)?,
-                )
+                let opts = diff_impact::Options {
+                    depth: uint(a, "depth", 3)?.clamp(1, 8) as u32,
+                    limit: uint(a, "limit", 200)?.max(1),
+                    min: min_confidence(a)?,
+                    path: opt_str(a, "path")?,
+                };
+                let impact = diff_impact::diff_impact(g, self.cur.root(), &source, &opts)?;
+                self.summary = Some(impact.summary(g));
+                Ok(impact.full(g))
             }
             "tests_for" => {
                 let i = node_arg(g, a, "id", &mut self.notes)?;
@@ -860,7 +869,7 @@ fn narrow_hint(tool: &str) -> &'static str {
         "get_symbol" => "pass include_code=false, or use get_neighbors with edge_kinds",
         "get_neighbors" => "narrow with direction, edge_kinds, depth or limit",
         "search_symbols" => "narrow with kinds, path or limit",
-        "file_outline" => "use get_symbol on the members you need",
+        "file_outline" => "pass detail=names, or use get_symbol on the members you need",
         "impact_analysis" => "lower depth or limit",
         "module_graph" => "lower depth or raise min_weight",
         "get_community" => "lower limit",
@@ -868,7 +877,7 @@ fn narrow_hint(tool: &str) -> &'static str {
         "find_cycles" => "lower limit or max_length",
         "tests_for" => "lower depth or limit, or raise min_confidence",
         "insights" => "lower top",
-        "diff_impact" => "lower depth or limit, or raise min_confidence",
+        "diff_impact" => "narrow with path, lower depth or limit, or raise min_confidence",
         "find_paths" => "lower max_paths or restrict edge_kinds",
         _ => "narrow the request",
     }
@@ -1228,9 +1237,10 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "file_outline",
-            "description": "Symbols defined in a file (nested), its imports, importers, and the files it interacts with most.",
+            "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only what fits within the file's size is kept: the importers, then the symbol names.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative file path." }
+                "path": { "type": "string", "description": "Repo-relative file path." },
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
             }, "required": ["path"] }
         },
         {
@@ -1240,10 +1250,11 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "diff_impact",
-            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`).",
+            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
             "inputSchema": { "type": "object", "properties": {
                 "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
+                "path": { "type": "string", "description": "Repo-relative directory: only the changed and the affected files under it, plus the tests depending on them wherever they are." },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
                 "limit": { "type": "integer", "description": "Affected nodes listed (default 200)." }
             } }
