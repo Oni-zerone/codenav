@@ -1227,7 +1227,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "explore",
-            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
+            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. Fields are shown when the question names them, or with edge_kinds. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
             "inputSchema": { "type": "object", "properties": {
                 "question": { "type": "string", "description": "Natural-language question or keywords, e.g. `how does UserService create users`." },
                 "seeds": { "type": "array", "items": { "type": "string" }, "description": "Explicit start nodes (ids, unique names or file paths) instead of matching the question." },
@@ -1240,7 +1240,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "search_symbols",
-            "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched.",
+            "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched. Fields come after the symbols matching as well and take at most half of the results; kinds=[field] lists them alone.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Name or fragment, e.g. `UserService`, `auth login`, `Graph::load`." },
                 "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro", "field"] } },
@@ -1259,7 +1259,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "get_symbol",
-            "description": "Details of one node: signature, doc, parent, all incoming/outgoing relations grouped by kind, and its source code.",
+            "description": "Details of one node: signature, doc, parent, names of its fields, all incoming/outgoing relations grouped by kind, and its source code.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string", "description": "Node id (or unique name / file path). `<file>::<name>` with the wrong file resolves to the only symbol with that name, with a note." },
                 "include_code": { "type": "boolean", "description": "Include source (default true)." }
@@ -1293,7 +1293,7 @@ fn base_tool_definitions() -> Value {
             "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only what fits within the file's size is kept: the importers, then the symbol names.",
             "inputSchema": { "type": "object", "properties": {
                 "path": { "type": "string", "description": "Repo-relative file path." },
-                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions, and the fields of a type or constant by name, on one line; full: the whole signature, the doc comment, every field with its signature, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
             }, "required": ["path"] }
         },
         {
@@ -1303,7 +1303,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "diff_impact",
-            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
+            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code; an added or removed field counts as a change to its type or constant), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
             "inputSchema": { "type": "object", "properties": {
                 "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
@@ -1353,7 +1353,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "impact_analysis",
-            "description": "Everything that transitively depends on a symbol or file (and its members): what may break if it changes. Grouped by file. Methods also count callers of the interface/base-class methods they override (listed in overridden_members). When the text answer exceeds token_budget it starts with a summary (counts per directory, test files, every direct dependent) and only the per-file detail of indirect dependents is cut; format=json is always the full list.",
+            "description": "Everything that transitively depends on a symbol or file (and its members): what may break if it changes. Grouped by file. A type includes who reads or writes its fields, except ambiguous uses, followed only from the field itself. Methods also count callers of the interface/base-class methods they override (listed in overridden_members). When the text answer exceeds token_budget it starts with a summary (counts per directory, test files, every direct dependent) and only the per-file detail of indirect dependents is cut; format=json is always the full list.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string" },
                 "depth": { "type": "integer", "description": "1-8, default 3." },

@@ -45,7 +45,7 @@ with the number of occurrences.
 | Command | |
 |---|---|
 | `CodeNav: Show Code Graph` | Opens the graph panel (also from the icon in the editor title bar). |
-| `CodeNav: Reveal in Code Graph` | Focuses on the symbol under the cursor (editor context menu) or on the file (Explorer menu). |
+| `CodeNav: Reveal in Code Graph` | Focuses on the symbol under the cursor (editor context menu; a field only when fields are shown, its type or constant otherwise) or on the file (Explorer menu). |
 | `CodeNav: Re-index Repository` | Runs `codenav index` on the folder. |
 
 The graph refreshes by itself when the `.cnav` file changes (for instance when `codenav serve`

@@ -315,6 +315,14 @@ test('search finds fields only when shown', () => {
   assert.deepEqual(g.search('size', 50, true).map((n) => n.id), [FIELD]);
 });
 
+test('symbolAt gives the owner of a field until fields are shown', () => {
+  const g = withField();
+  const at = (showFields?: boolean) => g.symbolAt('src/db/store.rs', 3, showFields)?.id;
+  assert.equal(at(), 'src/db/store.rs::Store');
+  assert.equal(at(false), 'src/db/store.rs::Store');
+  assert.equal(at(true), FIELD);
+});
+
 test('details tell whether a symbol contains fields', () => {
   const g = withField();
   assert.equal(g.details('src/db/store.rs::Store')?.containsFields, true);

@@ -268,6 +268,12 @@ impl EdgeKind {
             EdgeKind::Writes => "written_by",
         }
     }
+
+    /// The use of a field. The structure of the repository (degrees, communities, module
+    /// dependencies, rankings) is that of its symbols: it leaves these edges out.
+    pub fn is_field_access(self) -> bool {
+        matches!(self, EdgeKind::Reads | EdgeKind::Writes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +400,9 @@ pub struct Graph {
     pub out_edges: Vec<Vec<usize>>,
     #[serde(skip)]
     pub in_edges: Vec<Vec<usize>>,
+    /// See `degree`.
+    #[serde(skip)]
+    degrees: Vec<usize>,
     #[serde(skip)]
     pub by_id: HashMap<String, usize>,
     #[serde(skip)]
@@ -586,9 +595,14 @@ impl Graph {
         let n = self.nodes.len();
         self.out_edges = vec![Vec::new(); n];
         self.in_edges = vec![Vec::new(); n];
+        self.degrees = vec![0; n];
         for (i, e) in self.edges.iter().enumerate() {
             self.out_edges[e.from].push(i);
             self.in_edges[e.to].push(i);
+            self.degrees[e.to] += 1;
+            if self.nodes[e.to].kind != SymKind::Field {
+                self.degrees[e.from] += 1;
+            }
         }
         self.by_id.clear();
         self.by_name.clear();
@@ -607,8 +621,28 @@ impl Graph {
         }
     }
 
+    /// Edges of node `i`. Those to a field count for the field alone: a type is not better
+    /// connected for having many, nor a function for reading them.
     pub fn degree(&self, i: usize) -> usize {
-        self.out_edges[i].len() + self.in_edges[i].len()
+        self.degrees[i]
+    }
+
+    pub fn is_field(&self, i: usize) -> bool {
+        self.nodes[i].kind == SymKind::Field
+    }
+
+    /// What field `i` belongs to: the type or constant it is declared in (through the
+    /// fields it is nested in), or the file for the key of a constant without a node. Any
+    /// other node is its own owner.
+    pub fn field_owner(&self, i: usize) -> usize {
+        let mut owner = i;
+        while self.is_field(owner) {
+            match self.nodes[owner].parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
+        owner
     }
 
     /// Display-friendly qualified name without the file prefix.
@@ -870,7 +904,7 @@ mod tests {
     /// misread: if they would be, raise `OLDEST_BINARY_VERSION` too) and update this value.
     /// A change that only looks like one (a renamed
     /// field) needs the new value alone.
-    const LAYOUT_FINGERPRINT: u64 = 0xb027_ca8a_6a4b_f3d9;
+    const LAYOUT_FINGERPRINT: u64 = 0x6ba2_05f7_0cb2_db24;
 
     /// `pub struct Name { … }` / `pub enum Name { … }` in `source`, without comments.
     fn declaration(source: &str, name: &str) -> String {

@@ -19,6 +19,11 @@ export class GraphPanel {
   static readonly viewType = 'codenav.graph';
   private static current: GraphView | undefined;
 
+  /** Whether the open panel, if any, draws fields. */
+  static get showsFields(): boolean {
+    return GraphPanel.current?.showsFields ?? false;
+  }
+
   static show(
     context: vscode.ExtensionContext,
     store: GraphStore,
@@ -92,6 +97,8 @@ export class GraphView implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private ready = false;
   private pending: Navigate | undefined;
+  /** The "fields" switch, as of the last view requested. */
+  showsFields = false;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -193,6 +200,7 @@ export class GraphView implements vscode.Disposable {
           break;
         }
         case 'requestView': {
+          this.showsFields = !!m.params.showFields;
           const graph = await this.store.load(this.source);
           const maxNodes = vscode.workspace.getConfiguration('codenav').get<number>('maxNodes', 400);
           this.post({ type: 'view', params: m.params, view: graph.build(m.params, maxNodes) });

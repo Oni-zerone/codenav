@@ -115,17 +115,32 @@ pub fn search(
         } else {
             continue;
         };
-        // Prefer well-connected symbols over files and externals on ties.
+        // Prefer well-connected symbols over files and externals on ties; fields come last.
         let mut score = score * 1000 + (g.degree(i).min(999) as i64);
-        if matches!(n.kind, SymKind::File | SymKind::External) {
-            score -= 500;
+        match n.kind {
+            SymKind::File | SymKind::External => score -= 500,
+            SymKind::Field => score -= 2000,
+            _ => {}
         }
         scored.push((score, i, how));
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let total = scored.len();
+    // Many types declare a `name` or an `id`: unless fields are asked for, they leave half
+    // of the results to the other matches.
+    let mut fields_left = if kinds.contains(&SymKind::Field) {
+        limit
+    } else {
+        let others = scored.iter().filter(|s| !g.is_field(s.1)).count();
+        limit - others.min(limit / 2)
+    };
     let results: Vec<Value> = scored
         .iter()
+        .filter(|s| {
+            let shown = !g.is_field(s.1) || fields_left > 0;
+            fields_left -= usize::from(shown && g.is_field(s.1));
+            shown
+        })
         .take(limit)
         .map(|&(_, i, how)| {
             let mut v = summary(g, i);
@@ -180,11 +195,15 @@ pub fn symbol_details(g: &Graph, root: &Path, i: usize, include_code: bool) -> V
     let mut incoming: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for &e in &g.out_edges[i] {
         let e = &g.edges[e];
+        if e.kind == EdgeKind::Contains && g.is_field(e.to) {
+            continue; // reported as `fields`
+        }
         outgoing
             .entry(e.kind.as_str())
             .or_default()
             .push(edge_ref(g, e.to, e));
     }
+    add_field_names(&mut v, g, i);
     for &e in &g.in_edges[i] {
         let e = &g.edges[e];
         if e.kind == EdgeKind::Contains {
@@ -205,6 +224,91 @@ pub fn symbol_details(g: &Graph, root: &Path, i: usize, include_code: bool) -> V
         v["code"] = json!(code);
     }
     v
+}
+
+/// Fields listed by name in one `fields` line, and the length of that line: past either,
+/// the rest is counted.
+const FIELDS_SHOWN: usize = 12;
+const FIELDS_WIDTH: usize = 160;
+
+/// The fields of `i` in source order, then those nested in them.
+fn fields_of(g: &Graph, i: usize) -> Vec<usize> {
+    let mut fields = Vec::new();
+    let mut owner = Some(i);
+    let mut visited = 0;
+    while let Some(o) = owner {
+        fields.extend(
+            g.out_edges[o]
+                .iter()
+                .map(|&e| &g.edges[e])
+                .filter(|e| e.kind == EdgeKind::Contains && g.is_field(e.to))
+                .map(|e| e.to),
+        );
+        owner = fields.get(visited).copied();
+        visited += 1;
+    }
+    fields
+}
+
+/// The name of `field` relative to the node `i` it is somewhere under: its id is
+/// `<id of i>::<name>`, plus the `#2` of a name declared twice (in a union of types).
+pub fn field_name(g: &Graph, i: usize, field: usize) -> String {
+    let mut names = Vec::new();
+    let mut at = field;
+    while at != i {
+        names.push(g.nodes[at].name.as_str());
+        match g.nodes[at].parent {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    if g.nodes[i].kind == SymKind::File {
+        // The constant holding the key has no node: only the id names it.
+        let in_file = g.nodes[field].id.strip_prefix(g.nodes[i].id.as_str());
+        names.extend(in_file.and_then(|rest| rest.split("::").nth(1)));
+    }
+    names.reverse();
+    names.join("::")
+}
+
+/// Adds the names of the fields of `i`, if any, short enough for one line:
+/// `fields: [name, still, …(+5)]`.
+fn add_field_names(v: &mut Value, g: &Graph, i: usize) {
+    let mut names: Vec<String> = Vec::new();
+    for name in fields_of(g, i).into_iter().map(|f| field_name(g, i, f)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut width = 0;
+    let shown = names
+        .iter()
+        .take(FIELDS_SHOWN)
+        .take_while(|name| {
+            width += name.len() + 2;
+            width <= FIELDS_WIDTH
+        })
+        .count();
+    if shown < names.len() {
+        let rest = format!("…(+{})", names.len() - shown);
+        names.truncate(shown);
+        names.push(rest);
+    }
+    v["fields"] = json!(names);
+}
+
+/// Adds every field of `i`, if any, with its whole signature.
+fn add_field_signatures(v: &mut Value, g: &Graph, i: usize) {
+    let fields: Vec<Value> = fields_of(g, i)
+        .into_iter()
+        .map(|f| json!({ "name": field_name(g, i, f), "signature": g.nodes[f].signature }))
+        .collect();
+    if !fields.is_empty() {
+        v["fields"] = json!(fields);
+    }
 }
 
 /// One end of an edge: the bare id, or an object when there is more to say (calls always
@@ -338,7 +442,10 @@ pub fn neighbors(
         if d >= depth {
             continue;
         }
-        for (next, e, _) in steps(g, cur, dir, filter) {
+        // Fields last: they are what the limit cuts first.
+        let mut steps: Vec<Step> = steps(g, cur, dir, filter).collect();
+        steps.sort_by_key(|s| g.is_field(s.0));
+        for (next, e, _) in steps {
             let edge = &g.edges[e];
             if edges.len() >= limit * 2 {
                 truncated = true;
@@ -468,9 +575,10 @@ pub fn find_paths(
 pub enum Detail {
     /// Name, kind and lines.
     Names,
-    /// Also the signature, without the body a one-line definition carries.
+    /// Also the signature, without the body a one-line definition carries, and the names
+    /// of the fields.
     Signatures,
-    /// Also the whole signature and the doc comment.
+    /// Also the whole signature, the doc comment and the signatures of the fields.
     Full,
 }
 
@@ -572,6 +680,8 @@ fn importers(g: &Graph, file: usize) -> Vec<&str> {
 /// is `<file>::<name>`, as the `symbol_ids` field says.
 fn add_outline(v: &mut Value, g: &Graph, file: usize, detail: Detail) {
     add_symbols(v, g, file, outline_symbols(g, file, file, detail, 0));
+    // The keys of constants without a node: `SHEETS::bench`.
+    add_fields(v, g, file, detail);
     let imports: Vec<&str> = g.out_edges[file]
         .iter()
         .map(|&e| &g.edges[e])
@@ -604,14 +714,14 @@ fn related_files(
         for &e in &g.out_edges[i] {
             let e = &g.edges[e];
             let other = &g.nodes[e.to].file;
-            if e.kind != EdgeKind::Contains && !other.is_empty() && other != &n.file {
+            if communities::links_symbols(e) && !other.is_empty() && other != &n.file {
                 related.entry(other).or_default().0 += e.count;
             }
         }
         for &e in &g.in_edges[i] {
             let e = &g.edges[e];
             let other = &g.nodes[e.from].file;
-            if e.kind != EdgeKind::Contains && !other.is_empty() && other != &n.file {
+            if communities::links_symbols(e) && !other.is_empty() && other != &n.file {
                 related.entry(other).or_default().1 += e.count;
             }
         }
@@ -646,12 +756,14 @@ fn outline_symbols(g: &Graph, file: usize, i: usize, detail: Detail, depth: u32)
         .map(|&e| &g.edges[e])
         .filter(|e| e.kind == EdgeKind::Contains && g.nodes[e.to].file == g.nodes[i].file)
         .map(|e| e.to)
+        .filter(|&c| !g.is_field(c)) // in the entry of their owner
         .collect();
     children.sort_by_key(|&c| g.nodes[c].line);
     children
         .into_iter()
         .map(|c| {
             let mut v = outline_entry(g, file, c, detail);
+            add_fields(&mut v, g, c, detail);
             if depth < OUTLINE_DEPTH {
                 let sub = outline_symbols(g, file, c, detail, depth + 1);
                 if !sub.is_empty() {
@@ -661,6 +773,15 @@ fn outline_symbols(g: &Graph, file: usize, i: usize, detail: Detail, depth: u32)
             v
         })
         .collect()
+}
+
+/// Adds the fields of `i` to its entry in an outline, as much of them as `detail` shows.
+fn add_fields(v: &mut Value, g: &Graph, i: usize, detail: Detail) {
+    match detail {
+        Detail::Names => {}
+        Detail::Signatures => add_field_names(v, g, i),
+        Detail::Full => add_field_signatures(v, g, i),
+    }
 }
 
 /// One symbol of an outline: its name relative to `file`, kind, lines and, depending on
@@ -855,6 +976,34 @@ pub const DEPENDENCY_KINDS: [EdgeKind; 6] = [
     EdgeKind::Writes,
 ];
 
+/// Which dependency edges an impact analysis follows back.
+#[derive(Debug, Clone, Copy)]
+pub struct Follow {
+    /// Only edges at least this sure.
+    pub min: Confidence,
+    /// Also the ambiguous uses of a field.
+    pub guessed_uses: bool,
+}
+
+impl Follow {
+    /// For a change to `start`. Who may use a field matters when asking about the field;
+    /// seen from its type (or file), every type with a field of that name would share the
+    /// same users.
+    pub fn from_start(g: &Graph, start: usize, min: Confidence) -> Follow {
+        Follow {
+            min,
+            guessed_uses: g.is_field(start),
+        }
+    }
+
+    pub fn follows(&self, e: &crate::graph::Edge) -> bool {
+        let guessed_use = e.kind.is_field_access() && e.confidence == Confidence::Ambiguous;
+        DEPENDENCY_KINDS.contains(&e.kind)
+            && e.confidence >= self.min
+            && (self.guessed_uses || !guessed_use)
+    }
+}
+
 /// Nodes with the confidence of how they were reached.
 pub type Seeds = Vec<(usize, Confidence)>;
 
@@ -903,19 +1052,19 @@ pub fn change_seeds(g: &Graph, start: usize, min: Confidence) -> (Seeds, Seeds) 
 /// A dependent found by `dependents`: node, depth, edge kind reaching it, confidence.
 pub type Dependent = (usize, u32, EdgeKind, Confidence);
 
-/// Everything that depends on `seeds` within `depth` through dependency edges at least
-/// `min` sure, closest first. One BFS per confidence level, surest first, following only
+/// Everything that depends on `seeds` within `depth` through the edges `follow` allows,
+/// closest first. One BFS per confidence level, surest first, following only
 /// edges (and seeds) at least that sure: a node gets the best confidence any path gives it,
 /// and the shortest depth at that level, so the result does not depend on edge order.
 pub fn dependents(
     g: &Graph,
     seeds: &[(usize, Confidence)],
     depth: u32,
-    min: Confidence,
+    follow: Follow,
 ) -> Vec<Dependent> {
     let seed_set: HashSet<usize> = seeds.iter().map(|&(s, _)| s).collect();
     let mut best: HashMap<usize, (u32, EdgeKind, Confidence)> = HashMap::new();
-    for level in Confidence::ALL.into_iter().filter(|&l| l >= min) {
+    for level in Confidence::ALL.into_iter().filter(|&l| l >= follow.min) {
         let mut seen = seed_set.clone();
         let mut queue: VecDeque<(usize, u32)> = seeds
             .iter()
@@ -928,10 +1077,7 @@ pub fn dependents(
             }
             for &e in &g.in_edges[cur] {
                 let edge = &g.edges[e];
-                if !DEPENDENCY_KINDS.contains(&edge.kind)
-                    || edge.confidence < level
-                    || !seen.insert(edge.from)
-                {
+                if !follow.follows(edge) || edge.confidence < level || !seen.insert(edge.from) {
                     continue;
                 }
                 best.entry(edge.from).or_insert((d + 1, edge.kind, level));
@@ -999,7 +1145,7 @@ pub fn impact_of(g: &Graph, start: usize, depth: u32, min: Confidence) -> Impact
         start,
         members,
         overridden,
-        hits: dependents(g, &seeds, depth, min),
+        hits: dependents(g, &seeds, depth, Follow::from_start(g, start, min)),
     }
 }
 
@@ -1259,11 +1405,12 @@ pub fn component(file: &str, depth: usize) -> String {
 }
 
 /// Component-level view: edges aggregated between directories truncated at `depth`.
+/// Fields and their uses are left out: the owner's edges already tell the dependency.
 pub fn module_graph(g: &Graph, depth: usize, min_weight: u32) -> Value {
     let component = |file: &str| component(file, depth);
     let mut sizes: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for n in &g.nodes {
-        if n.file.is_empty() {
+        if n.file.is_empty() || n.kind == SymKind::Field {
             continue;
         }
         let c = sizes.entry(component(&n.file)).or_default();
@@ -1276,7 +1423,7 @@ pub fn module_graph(g: &Graph, depth: usize, min_weight: u32) -> Value {
     let mut deps: HashMap<(String, String), BTreeMap<&str, u32>> = HashMap::new();
     let mut ext: HashMap<String, HashSet<String>> = HashMap::new();
     for e in &g.edges {
-        if e.kind == EdgeKind::Contains {
+        if !communities::links_symbols(e) {
             continue;
         }
         let (a, b) = (&g.nodes[e.from], &g.nodes[e.to]);
@@ -1498,11 +1645,13 @@ fn community_ref(g: &Graph, c: u32) -> Value {
     json!({ "id": c, "label": label })
 }
 
-/// Members of each community, indexed by community id.
+/// Members of each community (fields are not), indexed by community id.
 fn community_members(g: &Graph) -> Vec<Vec<usize>> {
     let mut members = vec![Vec::new(); g.communities.len()];
     for (i, n) in g.nodes.iter().enumerate() {
-        if let Some(list) = n.community.and_then(|c| members.get_mut(c as usize)) {
+        if communities::is_member(g, i)
+            && let Some(list) = n.community.and_then(|c| members.get_mut(c as usize))
+        {
             list.push(i);
         }
     }
@@ -1526,7 +1675,7 @@ fn top_members(g: &Graph, members: &[usize], n: usize) -> Vec<usize> {
 /// communities it depends on or is used by.
 pub fn community(g: &Graph, c: u32, from: Option<usize>, limit: usize) -> Value {
     let members: Vec<usize> = (0..g.nodes.len())
-        .filter(|&i| g.nodes[i].community == Some(c))
+        .filter(|&i| g.nodes[i].community == Some(c) && communities::is_member(g, i))
         .collect();
 
     let mut files: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1737,6 +1886,74 @@ mod tests {
             l.contains("caller (function) via called_by [depth 1, ambiguous]"),
             "{l}"
         );
+    }
+
+    /// A type with a field and a method, a sure and a guessed reader of the field.
+    fn type_with_readers() -> Graph {
+        use Confidence::*;
+        graph(
+            &[
+                ("Machine", SymKind::Interface, None),
+                ("Machine::still", SymKind::Field, Some(0)),
+                ("Machine::stop", SymKind::Method, Some(0)),
+                ("sure", SymKind::Function, None),
+                ("guess", SymKind::Function, None),
+            ],
+            &[
+                (0, EdgeKind::Contains, 1, Exact),
+                (0, EdgeKind::Contains, 2, Exact),
+                (3, EdgeKind::Reads, 1, Inferred),
+                (4, EdgeKind::Reads, 1, Ambiguous),
+            ],
+        )
+    }
+
+    #[test]
+    fn guessed_uses_of_a_field_count_only_from_the_field() {
+        let g = type_with_readers();
+        let from = |start: usize| labels(&impact(&g, start, 3, 100, Confidence::Ambiguous));
+        let (of_type, of_field) = (from(0), from(1));
+        assert!(
+            of_type.contains("sure (function)") && !of_type.contains("guess"),
+            "{of_type}"
+        );
+        assert!(
+            of_field.contains("sure (function)") && of_field.contains("guess (function)"),
+            "{of_field}"
+        );
+    }
+
+    #[test]
+    fn fields_and_their_uses_stay_out_of_the_structure() {
+        let g = type_with_readers();
+        assert_eq!(g.degree(0), 1); // the method
+        assert_eq!(g.degree(1), 3);
+        assert_eq!(g.degree(3), 0);
+        assert_eq!(communities::dependency_degree(&g, 3), 0);
+        let modules = module_graph(&g, 1, 1);
+        assert_eq!(modules["components"][0]["symbols"], 4, "{modules:#}");
+        // The limit cuts the fields first.
+        let filter = EdgeFilter {
+            kinds: &[],
+            min: Confidence::Ambiguous,
+        };
+        let v = neighbors(&g, 0, Direction::Out, filter, 1, 1);
+        assert_eq!(v["nodes"][0]["id"], "Machine::stop");
+        assert_eq!(v["truncated"], true);
+    }
+
+    #[test]
+    fn a_field_takes_the_community_of_its_owner_without_counting() {
+        let mut g = type_with_readers();
+        communities::detect(&mut g, 99.0);
+        assert!(g.nodes[0].community.is_some());
+        assert_eq!(g.nodes[1].community, g.nodes[0].community);
+        let sizes: usize = g.communities.iter().map(|c| c.size).sum();
+        assert_eq!(sizes, 4, "{:?}", g.communities);
+        let c = g.nodes[0].community.unwrap();
+        let v = community(&g, c, None, 10);
+        assert_eq!(v["size"], 2, "{v:#}");
+        assert!(!v["members"].to_string().contains("still"), "{v:#}");
     }
 
     #[test]

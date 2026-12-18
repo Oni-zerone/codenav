@@ -32,7 +32,7 @@ export function activate(context: vscode.ExtensionContext) {
       // From the explorer (or another file) reveal the file; from the editor, the symbol under the cursor.
       const fromEditor = editor && editor.document.uri.toString() === target.toString();
       const node = fromEditor
-        ? graph.symbolAt(file, editor.selection.active.line + 1)
+        ? graph.symbolAt(file, editor.selection.active.line + 1, GraphPanel.showsFields)
         : graph.fileNode(file);
       if (!node) {
         void vscode.window.showInformationMessage(

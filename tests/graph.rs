@@ -1780,6 +1780,112 @@ fn diff_impact_maps_changes_to_symbols() {
     }
 }
 
+/// The changed symbols of `file`, the affected ones and the removed ones after `edit`
+/// replaces one text of it with another; the file is then put back.
+fn diff_of_edit(repo: &TempRepo, file: &str, edit: (&str, &str)) -> (Value, String, Value) {
+    let path = repo.0.join(file);
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(before.contains(edit.0), "{}", edit.0);
+    std::fs::write(&path, before.replacen(edit.0, edit.1, 1)).unwrap();
+    let (ok, text) = tool_text_in(&repo.0, "diff_impact", json!({ "format": "json" }));
+    std::fs::write(&path, before).unwrap();
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    (
+        v["changed"][file].clone(),
+        v["by_file"].to_string(),
+        v["removed_symbols"].clone(),
+    )
+}
+
+#[test]
+fn diff_impact_of_fields() {
+    let repo = TempRepo::new(
+        "diff-fields",
+        &[
+            (".gitignore", ".codenav/\n".into()),
+            (
+                "src/types.ts",
+                "export interface Machine {\n  name: string;\n  still: boolean;\n  theme: {\n    \
+                 ink: string;\n    paper: string;\n  };\n}\n\
+                 export const LIMITS = { low: 1, high: 9 };\n"
+                    .into(),
+            ),
+            (
+                "src/use.ts",
+                "import { Machine, LIMITS } from \"./types\";\n\
+                 export function isFixed(m: Machine) { return m.still; }\n\
+                 export function register(m: Machine) { return m; }\n\
+                 export function top() { return LIMITS.high; }\n"
+                    .into(),
+            ),
+            (
+                "sheets.py",
+                "SHEETS = {\n    \"bar\": 1,\n    \"bench\": 2,\n}\n".into(),
+            ),
+        ],
+    );
+    git_in(&repo.0, &["init", "-q", "-b", "main"]);
+    git_in(&repo.0, &["add", "."]);
+    git_in(&repo.0, &["commit", "-q", "-m", "base"]);
+    let types = |from, to| diff_of_edit(&repo, "src/types.ts", (from, to));
+
+    // A changed field: who uses it.
+    let (changed, affected, removed) = types("still: boolean;", "still: boolean | null;");
+    assert_eq!(changed, json!(["Machine::still (field) L3-3"]));
+    assert!(
+        affected.contains("isFixed") && !affected.contains("register"),
+        "{affected}"
+    );
+    assert_eq!(removed, Value::Null);
+
+    // A new field: whoever uses the type, as they may build it.
+    let (changed, affected, removed) =
+        types("still: boolean;", "still: boolean;\n  weight: number;");
+    assert_eq!(changed, json!(["Machine (interface) L1-9"]));
+    assert!(affected.contains("register"), "{affected}");
+    assert_eq!(removed, Value::Null);
+
+    // A removed one too, also when it is nested; it is listed, having no node any more.
+    let (changed, affected, removed) = types("  still: boolean;\n", "");
+    assert_eq!(changed, json!(["Machine (interface) L1-7"]));
+    assert!(affected.contains("register"), "{affected}");
+    assert_eq!(removed, json!(["src/types.ts::Machine::still (field)"]));
+    let (changed, affected, removed) = types("    ink: string;\n", "");
+    assert!(changed.to_string().contains("Machine (interface)"));
+    assert!(affected.contains("register"), "{affected}");
+    assert_eq!(
+        removed,
+        json!(["src/types.ts::Machine::theme::ink (field)"])
+    );
+
+    // A renamed field is one of each.
+    let (changed, _, removed) = types("still:", "fixed:");
+    assert_eq!(changed, json!(["Machine (interface) L1-8"]));
+    assert_eq!(removed, json!(["src/types.ts::Machine::still (field)"]));
+
+    // On the line that opens the owner, the owner changed as well.
+    let (changed, affected, _) = types("high: 9", "high: 10");
+    assert_eq!(
+        changed,
+        json!([
+            "LIMITS (constant) L9-9",
+            "LIMITS::low (field) L9-9",
+            "LIMITS::high (field) L9-9"
+        ])
+    );
+    assert!(affected.contains("top"), "{affected}");
+
+    // An owner that is gone stands for its fields.
+    let (_, _, removed) = types("export const LIMITS = { low: 1, high: 9 };\n", "");
+    assert_eq!(removed, json!(["src/types.ts::LIMITS (constant)"]));
+
+    // The keys of a constant without a node belong to the file.
+    let (changed, _, removed) = diff_of_edit(&repo, "sheets.py", ("    \"bench\": 2,\n", ""));
+    assert_eq!(changed, json!(["(top-level code)"]));
+    assert_eq!(removed, json!(["sheets.py::SHEETS::bench (field)"]));
+}
+
 #[test]
 fn diff_impact_too_long_for_the_budget_starts_with_a_summary() {
     // 12 feature directories of 8 files with 4 functions each, a page per feature calling
@@ -2783,9 +2889,7 @@ fn runtime_globals_are_nodes_and_explore_starts_from_their_users() {
         assert!(seeds.contains(&format!("::{user}")), "{seeds}");
     }
     // `session` alone (in `sessionStorage`) no longer pulls in the session state names.
-    // `SessionState` is a seed for now: its degree, which breaks ties between names, also
-    // counts the `contains` edges to its fields (#66).
-    for unrelated in ["sessionState", "SessionUserState"] {
+    for unrelated in ["sessionState", "SessionState", "SessionUserState"] {
         assert!(
             !seeds.contains(&format!("::{unrelated},"))
                 && !seeds.ends_with(&format!("::{unrelated}")),
@@ -3187,8 +3291,7 @@ fn outline_text(repo: &TempRepo, path: &str, detail: Option<&str>) -> String {
 #[test]
 fn file_outline_names_symbols_relative_to_the_file() {
     let repo = outline_fixture("outline-names");
-    // Asked for: with a line per field the default is cut to the size of the file (#66).
-    let text = outline_text(&repo, "src/shapes.ts", Some("signatures"));
+    let text = outline_text(&repo, "src/shapes.ts", None);
     // The path is written in the header and in the line saying how ids are made, not
     // once per symbol; the other files keep their paths.
     assert!(
@@ -3212,7 +3315,7 @@ fn file_outline_names_symbols_relative_to_the_file() {
     let (ok, json_text) = tool_text_in(
         &repo.0,
         "file_outline",
-        json!({ "path": "src/shapes.ts", "detail": "signatures", "format": "json" }),
+        json!({ "path": "src/shapes.ts", "format": "json" }),
     );
     assert!(ok, "{json_text}");
     let v: Value = serde_json::from_str(&json_text).unwrap();
@@ -3222,25 +3325,12 @@ fn file_outline_names_symbols_relative_to_the_file() {
         (&polygon["name"], &polygon["kind"]),
         (&json!("Polygon"), &json!("class"))
     );
-    // Its fields and its methods, in source order.
-    let members: Vec<&str> = polygon["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        members,
-        [
-            "Polygon::name",
-            "Polygon::points",
-            "Polygon::constructor",
-            "Polygon::corners",
-            "Polygon::area",
-            "Polygon::moved"
-        ]
+    assert_eq!(polygon["members"][3]["name"], "Polygon::moved");
+    assert_eq!(polygon["fields"], json!(["name", "points"]));
+    assert!(
+        polygon.get("id").is_none() && v.get("note").is_none(),
+        "{v}"
     );
-    assert!(polygon.get("id").is_none(), "{v}");
 }
 
 #[test]
@@ -3248,10 +3338,10 @@ fn file_outline_detail_levels_and_short_signatures() {
     let repo = outline_fixture("outline-detail");
     // Signatures (the default) stop before the body of one-line definitions and
     // leave the docs out.
-    let signatures = outline_text(&repo, "src/shapes.ts", Some("signatures"));
+    let signatures = outline_text(&repo, "src/shapes.ts", None);
     assert_eq!(
-        outline_text(&repo, "src/render.ts", Some("signatures")),
-        outline_text(&repo, "src/render.ts", None)
+        outline_text(&repo, "src/shapes.ts", Some("signatures")),
+        signatures
     );
     for line in [
         "  - name: circleArea; kind: function; lines: 7-7; signature: circleArea = (r: number): number",
@@ -3263,7 +3353,7 @@ fn file_outline_detail_levels_and_short_signatures() {
             "{line}\n{signatures}"
         );
     }
-    for body in ["square(r)", "reduce(", "this.points", "doc:"] {
+    for body in ["square(r)", "reduce(", "this.points", "#ffffff", "doc:"] {
         assert!(!signatures.contains(body), "{body}\n{signatures}");
     }
     // A long constant is clipped at a fixed width.
@@ -3422,9 +3512,10 @@ fn file_outline_is_never_larger_than_a_small_file() {
         "{v}"
     );
     assert_eq!(v["imported_by"], json!(["src/shapes.ts"]), "{v}");
-    // Files larger than their outline get no note (`src/shapes.ts` gets one only until its
-    // fields are listed on one line, #66).
-    assert!(!outline_text(&repo, "src/render.ts", None).contains("note:"));
+    // Files larger than their outline get no note.
+    for path in ["src/render.ts", "src/shapes.ts"] {
+        assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
+    }
 }
 
 #[test]
@@ -4294,6 +4385,190 @@ fn find_usages_counts_constructor_parameter_properties_as_fields() {
            - in: err.ts::show; kind: read; lines: 6\n\
          declared_in:\n  \
            - in: err.ts::ApiError::constructor; lines: 2"
+    );
+}
+
+#[test]
+fn fields_are_one_line_of_their_owner() {
+    let many: String = (0..20).map(|i| format!("  f{i}: number;\n")).collect();
+    let repo = TempRepo::new(
+        "field-lines",
+        &[
+            (
+                "src/wide.ts",
+                format!(
+                    "export interface Wide {{\n{many}}}\n\
+                     export interface Theme {{\n  name: string;\n  dark: {{\n    ink: string;\n  }};\n  \
+                     last: number;\n}}\n\
+                     export type Shape = {{ kind: \"a\"; side: number }} | {{ kind: \"b\"; radius: number }};\n"
+                ),
+            ),
+            (
+                "src/sheets.py",
+                "SHEETS = {\n    \"bar\": \"a fairly long value, so that the outline is smaller\",\n    \
+                 \"bench\": \"another long value, for the same reason as the one above\",\n}\n\n\n\
+                 def first():\n    return SHEETS[\"bar\"]\n"
+                    .into(),
+            ),
+        ],
+    );
+    let outline = |path: &str, detail: &str| {
+        let args = json!({ "path": path, "detail": detail });
+        let (ok, text) = tool_text_in(&repo.0, "file_outline", args);
+        assert!(ok, "{text}");
+        text
+    };
+    let text = outline("src/wide.ts", "signatures");
+    // Capped, with the count of the rest; nested fields after the direct ones; a name
+    // declared twice once.
+    for fields in [
+        "fields: [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, …(+8)]",
+        "fields: [name, dark, last, dark::ink]",
+        "fields: [kind, side, radius]",
+    ] {
+        assert!(text.contains(fields), "{fields}\n{text}");
+    }
+    assert!(!text.contains("members:"), "{text}");
+    assert!(!outline("src/wide.ts", "names").contains("fields"));
+    // All of them, with their signatures, when asked for.
+    let full = outline("src/wide.ts", "full");
+    assert!(
+        full.contains("- name: f19; signature: f19: number")
+            && full.contains("- name: dark::ink; signature: ink: string"),
+        "{full}"
+    );
+    // The keys of a constant without a node are listed by the file.
+    let sheets = outline("src/sheets.py", "signatures");
+    assert!(
+        sheets.contains("\nfields: [SHEETS::bar, SHEETS::bench]\n"),
+        "{sheets}"
+    );
+
+    let (ok, symbol) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/wide.ts::Theme", "include_code": false }),
+    );
+    assert!(ok, "{symbol}");
+    assert!(
+        symbol.contains("\nfields: [name, dark, last, dark::ink]") && !symbol.contains("contains:"),
+        "{symbol}"
+    );
+}
+
+#[test]
+fn fields_join_searches_without_taking_over() {
+    let types: String = (0..30)
+        .map(|i| format!("export interface T{i} {{\n  status: string;\n}}\n"))
+        .collect();
+    let functions: String = (0..4)
+        .map(|i| format!("export function statusOf{i}(t: T{i}) {{ return t.status; }}\n"))
+        .collect();
+    let repo = TempRepo::new(
+        "field-search",
+        &[
+            ("src/types.ts", types),
+            (
+                "src/use.ts",
+                format!("import {{ T0, T1, T2, T3 }} from \"./types\";\n{functions}"),
+            ),
+            (
+                "src/one.ts",
+                "export interface One {\n  total: number;\n}\nexport function total() { return 1; }\n\
+                 export function sum(o: One) { return o.total; }\n"
+                    .into(),
+            ),
+        ],
+    );
+    let search = |args: Value| -> Vec<String> {
+        let mut args = args;
+        args["format"] = json!("json");
+        let (ok, text) = tool_text_in(&repo.0, "search_symbols", args);
+        assert!(ok, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The same name: the function first.
+    assert_eq!(
+        search(json!({ "query": "total" }))[..2],
+        ["function", "field"]
+    );
+    // Many fields with the name leave room for the other matches.
+    let kinds = search(json!({ "query": "status", "limit": 8 }));
+    assert_eq!(kinds.len(), 8);
+    assert_eq!(kinds.iter().filter(|k| *k == "field").count(), 4);
+    assert!(
+        search(json!({ "query": "status", "limit": 8, "kinds": ["field"] }))
+            .iter()
+            .all(|k| k == "field")
+    );
+
+    // A bare name is the symbol, not the field.
+    let (ok, text) = tool_text_in(&repo.0, "get_symbol", json!({ "id": "total" }));
+    assert!(ok && text.starts_with("id: src/one.ts::total\n"), "{text}");
+
+    // explore draws the fields it starts from, and the others when asked for their edges.
+    let explore = |args: Value| {
+        let (ok, text) = tool_text_in(&repo.0, "explore", args);
+        assert!(ok, "{text}");
+        text
+    };
+    let text = explore(json!({ "question": "how does sum work" }));
+    assert!(text.contains("::sum (function)"), "{text}");
+    assert!(!text.contains("(field)"), "{text}");
+    let text = explore(json!({ "question": "how does sum work", "edge_kinds": ["reads"] }));
+    assert!(text.contains("One::total (field)"), "{text}");
+}
+
+#[test]
+fn a_type_is_affected_through_its_fields() {
+    // `guess` names two types with a `still`: its reads are `ambiguous`.
+    let repo = TempRepo::new(
+        "field-type-impact",
+        &[
+            (
+                "src/types.ts",
+                "export interface Machine { still: boolean }\nexport interface Pose { still: boolean }\n\
+                 export const SHEETS = { bar: 1 };\n"
+                    .into(),
+            ),
+            (
+                "src/use.ts",
+                "import { SHEETS } from \"./types\";\nexport function barSheet() { return SHEETS.bar; }\n"
+                    .into(),
+            ),
+            (
+                "src/guess.ts",
+                "import { Machine, Pose } from \"./types\";\n\
+                 export function guess(m: Machine, p: Pose) { return m.still || p.still; }\n"
+                    .into(),
+            ),
+            (
+                "test/use.test.ts",
+                "import { barSheet } from \"../src/use\";\nexport function checks() { return barSheet(); }\n"
+                    .into(),
+            ),
+        ],
+    );
+    let ask = |tool: &str, id: &str| {
+        let args = json!({ "id": id, "min_confidence": "ambiguous" });
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(ok, "{text}");
+        text
+    };
+    let sheets = ask("impact_analysis", "src/types.ts::SHEETS");
+    assert!(sheets.contains("barSheet (function)"), "{sheets}");
+    assert!(ask("tests_for", "src/types.ts::SHEETS").contains("test/use.test.ts"));
+    // From the field, the guessed readers too.
+    let still = ask("impact_analysis", "src/types.ts::Machine::still");
+    assert!(
+        still.contains("guess (function) via read_by [depth 1, ambiguous]"),
+        "{still}"
     );
 }
 

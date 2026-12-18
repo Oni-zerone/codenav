@@ -70,6 +70,12 @@ when the code says whose field it is:
 
 With no such type there is no edge, and only `find_usages` finds the use.
 
+Fields are details of their owner, so the other tools keep them in second place: a field is in its
+owner's community, does not count in `module_graph`, in the rankings or in `insights`, comes
+after the symbols that match a search as well, and a bare name shared with a symbol means the
+symbol. `impact_analysis` and `tests_for` follow the `ambiguous` uses of a field only when asked
+about the field itself, not about its type or file.
+
 When the way the graph is extracted or resolved changes, indexes built by earlier versions are
 considered out of date and rebuilt automatically.
 
@@ -168,22 +174,22 @@ code, compiled to WebAssembly (the `wasm/` crate).
 
 | Tool | What it is for |
 |---|---|
-| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`) |
+| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`). A field the question names is a starting node; the others are drawn only with `edge_kinds` |
 | `graph_overview` | State of the index (the Git commit and branch it was built from, uncommitted changes, warnings when HEAD moved or sources changed), languages, counts, most depended-on symbols/files, main external dependencies, largest communities |
 | `module_graph` | Architecture: dependencies aggregated between directories/components |
 | `insights` | What deserves a look: surprising connections between files (low confidence, few links between communities, peripheral code reaching a hub), bridge nodes between communities (approximate betweenness) and suggested questions |
-| `diff_impact` | Impact of a set of Git changes (uncommitted, staged, or `base...HEAD`): changed symbols, new/deleted files, everything that depends on them, communities and modules touched. `path` limits both sides to a directory, but keeps the tests depending on it wherever they are. When the text exceeds the budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols are cut first |
+| `diff_impact` | Impact of a set of Git changes (uncommitted, staged, or `base...HEAD`): changed symbols, new/deleted files, everything that depends on them, communities and modules touched. A changed field counts by itself (who uses it); an added or removed one counts as a change to its owner, and the removed ones are listed. `path` limits both sides to a directory, but keeps the tests depending on it wherever they are. When the text exceeds the budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols are cut first |
 | `tests_for` | Tests to run after a change: test files (by path convention, never by name similarity) that depend on the symbol or file, direct and indirect, with distance and path |
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
-| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string) |
+| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string). Fields take at most half of the results when other things match too, unless `kinds` asks for them |
 | `find_usages` | Where a name is used as a member or key, whatever declares it: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
-| `get_symbol` | Details of a node: signature, doc, incoming/outgoing relations by kind, source code |
+| `get_symbol` | Details of a node: signature, doc, names of its `fields`, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
-| `file_outline` | Symbols of a file (nested, named relative to the file: the id is `<file>::<name>`), imports, importers, other files it interacts with most (`related_files`, up to 25). `detail`: `names` (name, kind, lines), `signatures` (default: signatures without the body of one-line definitions), `full` (whole signatures and docs). Except with `full`, `related_files` leaves out the files already in `imports` and `imported_by`. When the outline would be larger than the file, a `note` says `read_code` is cheaper and the default answer keeps only what fits within the file's size: `imported_by` first, which reading the file does not tell, then the symbol names |
+| `file_outline` | Symbols of a file (nested, named relative to the file: the id is `<file>::<name>`), imports, importers, other files it interacts with most (`related_files`, up to 25). `detail`: `names` (name, kind, lines), `signatures` (default: signatures without the body of one-line definitions, and the field names of a type or constant on one line, `fields: [name, still, …(+5)]`), `full` (whole signatures, docs, and every field with its signature). Except with `full`, `related_files` leaves out the files already in `imports` and `imported_by`. When the outline would be larger than the file, a `note` says `read_code` is cheaper and the default answer keeps only what fits within the file's size: `imported_by` first, which reading the file does not tell, then the symbol names |
 | `audit_edges` | Checking the resolver: edges by kind and confidence, then those of one level (default `ambiguous`) with file and line |
-| `impact_analysis` | Everything that transitively depends on a symbol/file: what breaks if it changes. For a method it also counts callers of the methods it overrides (interfaces, base classes). When the text exceeds the budget it starts with a summary (counts per directory, test files, every direct dependent) and only the detail of indirect dependents is cut |
+| `impact_analysis` | Everything that transitively depends on a symbol/file: what breaks if it changes. For a type, also who reads or writes its fields. For a method it also counts callers of the methods it overrides (interfaces, base classes). When the text exceeds the budget it starts with a summary (counts per directory, test files, every direct dependent) and only the detail of indirect dependents is cut |
 | `read_code` | Reads a range of lines of a file of the repository |
 | `list_projects` | The repositories served (the name to pass as `project` to any tool), which one is the default and which are loaded |
 | `reindex` | Rebuilds the graph from scratch (reads every file again) |

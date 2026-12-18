@@ -75,6 +75,7 @@ pub fn tests_for(g: &Graph, target: usize, depth: u32, limit: usize, min: Confid
     // symbol in it.
     let (mut seeds, overridden) = query::change_seeds(g, target, min);
     seeds.extend(overridden);
+    let follow = query::Follow::from_start(g, target, min);
     let mut dist: HashMap<usize, u32> = HashMap::new();
     // dependent -> (node one step closer to the target, edge)
     let mut next: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -91,7 +92,7 @@ pub fn tests_for(g: &Graph, target: usize, depth: u32, limit: usize, min: Confid
         }
         for &e in &g.in_edges[cur] {
             let edge = &g.edges[e];
-            if !query::DEPENDENCY_KINDS.contains(&edge.kind) || edge.confidence < min {
+            if !follow.follows(edge) {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(v) = dist.entry(edge.from) {

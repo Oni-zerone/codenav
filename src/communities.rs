@@ -5,8 +5,11 @@
 //! `imports` edges, plus `contains` so a file's symbols stay with their file. Dependency
 //! edges of hubs (nodes whose dependency degree is above a percentile) are left out, so
 //! widely used utilities don't glue unrelated parts together. External packages get no
-//! community. Nodes are visited in index order and ties go to the lowest community, so
-//! the result is deterministic: the same graph always gives the same ids.
+//! community. Fields take the one of their owner, are not counted among its members, and
+//! their `reads` and `writes` do not weigh: code using a field mostly references its owner
+//! too, and even a small weight on top reshuffles the clusters. They only count among the
+//! edges between communities. Nodes are visited in index order and ties go to the lowest
+//! community, so the result is deterministic: the same graph always gives the same ids.
 
 use std::collections::HashMap;
 
@@ -33,15 +36,11 @@ pub struct Community {
     pub size: usize,
 }
 
-/// Assigns `node.community` to every non-external node and fills `g.communities`,
-/// largest community first.
+/// Assigns `node.community` to every non-external node (a field takes its owner's) and
+/// fills `g.communities`, largest community first.
 pub fn detect(g: &mut Graph, hub_percentile: f64) {
     let n = g.nodes.len();
-    let active: Vec<bool> = g
-        .nodes
-        .iter()
-        .map(|n| n.kind != SymKind::External)
-        .collect();
+    let active: Vec<bool> = (0..n).map(|i| is_member(g, i)).collect();
     let dep_degree: Vec<usize> = (0..n)
         .map(|i| {
             if active[i] {
@@ -96,18 +95,35 @@ pub fn detect(g: &mut Graph, hub_percentile: f64) {
             g.nodes[i].community = Some(c as u32);
         }
     }
+    for i in 0..n {
+        if g.is_field(i) {
+            g.nodes[i].community = g.nodes[g.field_owner(i)].community;
+        }
+    }
     g.communities = label_communities(g, &groups, &dep_degree);
     g.hub_percentile = hub_percentile;
 }
 
-/// Dependency degree: distinct nodes linked to `i` by non-`contains` edges, ignoring
+/// Whether communities are made of nodes like `i`: files and symbols, not external
+/// packages, nor fields, which are only labelled with the community of their owner.
+pub fn is_member(g: &Graph, i: usize) -> bool {
+    !matches!(g.nodes[i].kind, SymKind::External | SymKind::Field)
+}
+
+/// Whether `e` is a dependency between symbols or files: not containment, nor the use of
+/// a field, which the owner's own edges stand for.
+pub fn links_symbols(e: &Edge) -> bool {
+    e.kind != EdgeKind::Contains && !e.kind.is_field_access()
+}
+
+/// Dependency degree: distinct nodes linked to `i` by edges that link symbols, ignoring
 /// external packages. Used for hubs, labels and "most connected" rankings.
 pub fn dependency_degree(g: &Graph, i: usize) -> usize {
     let mut others: Vec<usize> = g.out_edges[i]
         .iter()
         .chain(&g.in_edges[i])
         .map(|&e| &g.edges[e])
-        .filter(|e| e.kind != EdgeKind::Contains)
+        .filter(|e| links_symbols(e))
         .map(|e| if e.from == i { e.to } else { e.from })
         .filter(|&o| o != i && g.nodes[o].kind != SymKind::External)
         .collect();

@@ -59,10 +59,30 @@ pub fn strict(g: &Graph, query: &str) -> Result<usize> {
     Ok(found.node)
 }
 
+/// Nodes called `name`, whatever the case: a field only when no symbol is.
+pub fn by_name(g: &Graph, name: &str) -> Vec<usize> {
+    let mut nodes = g
+        .by_name
+        .get(&name.to_lowercase())
+        .cloned()
+        .unwrap_or_default();
+    symbols_over_fields(g, &mut nodes);
+    nodes
+}
+
+/// Drops the fields from `nodes` when there is something else: a bare name means the
+/// symbol, however many types have a field called the same.
+fn symbols_over_fields(g: &Graph, nodes: &mut Vec<usize>) {
+    if nodes.iter().any(|&i| !g.is_field(i)) {
+        nodes.retain(|&i| !g.is_field(i));
+    }
+}
+
 /// Nodes a bare name, a qualified suffix or the end of a file path stands for.
 fn named(g: &Graph, query: &str) -> Vec<usize> {
-    if let Some(cands) = g.by_name.get(&query.to_lowercase()) {
-        return cands.clone();
+    let cands = by_name(g, query);
+    if !cands.is_empty() {
+        return cands;
     }
     let suffix = format!("::{query}");
     (0..g.nodes.len())
@@ -90,6 +110,7 @@ fn relocated(g: &Graph, query: &str) -> Result<Resolved> {
     if in_place {
         cands.retain(|&i| is_file(place, &g.nodes[i].file));
     }
+    symbols_over_fields(g, &mut cands);
     match cands[..] {
         [] => bail!("{}", missing(g, query, place, name)),
         [node] if place.is_empty() || is_path(g, place) => {

@@ -234,12 +234,15 @@ export class CodeGraph {
     return i === undefined ? undefined : this.nodes[i];
   }
 
-  /** Innermost symbol whose range contains `line` (1-based), falling back to the file node. */
-  symbolAt(file: string, line: number): RawNode | undefined {
+  /**
+   * Innermost symbol whose range contains `line` (1-based), falling back to the file node.
+   * A field only with `showFields`: its owner otherwise, as the view would not draw it.
+   */
+  symbolAt(file: string, line: number, showFields = false): RawNode | undefined {
     let best: RawNode | undefined;
     for (const i of this.symbolsByFile.get(file) ?? []) {
       const n = this.nodes[i];
-      if (n.line <= line && line <= n.end_line) {
+      if (!this.isHidden(i, { showFields }) && n.line <= line && line <= n.end_line) {
         if (!best || n.end_line - n.line < best.end_line - best.line) {
           best = n;
         }

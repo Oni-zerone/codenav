@@ -9,9 +9,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::extract;
+use crate::extract::{self, FileFacts};
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::lang::Lang;
+use crate::members::MemberOwner;
 use crate::query;
 use crate::tests_for;
 
@@ -332,7 +333,10 @@ pub fn impact_of(
         if let Some(from) = &fd.renamed_from {
             renamed.push(format!("{from} → {path}"));
         }
-        removed.extend(removed_symbols(g, path, fd, old_source));
+        let old = OldVersion::read(path, fd, old_source);
+        if let Some(old) = &old {
+            removed.extend(old.removed_symbols(g, path, fd));
+        }
         if fd.deleted {
             deleted.push(path.clone());
             continue;
@@ -347,19 +351,45 @@ pub fn impact_of(
         let syms: Vec<usize> = (0..g.nodes.len())
             .filter(|&i| g.nodes[i].file == *path && g.nodes[i].kind != SymKind::File)
             .collect();
-        for range in &fd.ranges {
-            let mut nodes = changed_in(g, file, &syms, *range);
-            // In a new file everything is new: its symbols, not its top-level gaps, matter.
-            if fd.added {
-                nodes.retain(|&n| n != file);
+        let mut nodes: BTreeSet<usize> = fd
+            .ranges
+            .iter()
+            .flat_map(|&range| changed_in(g, file, &syms, range))
+            .collect();
+        // Whoever builds a type breaks when a field comes or goes, whether it uses that
+        // field or not: the owner counts. A new field has no users to look for.
+        let old_fields = old.as_ref().map(OldVersion::fields).unwrap_or_default();
+        let is_new = |n: usize| g.is_field(n) && !old_fields.contains_key(&field_key(g, n));
+        nodes = nodes
+            .into_iter()
+            .map(|n| if is_new(n) { g.field_owner(n) } else { n })
+            .collect();
+        let kept: BTreeSet<String> = syms
+            .iter()
+            .filter(|&&n| g.is_field(n))
+            .map(|&n| field_key(g, n))
+            .collect();
+        for (key, owner) in old_fields.iter().filter(|(key, _)| !kept.contains(*key)) {
+            if let Some(owner) = surviving_owner(g, file, &syms, &kept, owner) {
+                nodes.insert(owner);
+                removed.push(format!("{path}::{key} (field)"));
             }
-            changed.extend(nodes);
         }
+        // In a new file everything is new: its symbols, not its top-level gaps, matter.
+        if fd.added {
+            nodes.remove(&file);
+        }
+        changed.extend(nodes);
     }
 
     let changed_list: Vec<usize> = changed.iter().copied().collect();
     let seeds = query::seeds_with_overrides(g, &changed_list, opts.min);
-    let mut hits = query::dependents(g, &seeds, opts.depth, opts.min);
+    // A field is among the seeds because it changed: whoever may use it counts.
+    let follow = query::Follow {
+        min: opts.min,
+        guessed_uses: true,
+    };
+    let mut hits = query::dependents(g, &seeds, opts.depth, follow);
     // The tests covering the change count wherever they are.
     hits.retain(|h| within(&g.nodes[h.0].file, opts.path) || tests_for::is_test_node(g, h.0));
     let path = opts.path.map(normalize_dir).filter(|d| !d.is_empty());
@@ -609,7 +639,19 @@ fn changed_in(g: &Graph, file: usize, syms: &[usize], range: Range) -> Vec<usize
                 let mut kids: Vec<(u32, u32)> = overlapping
                     .iter()
                     .filter(|&&s| g.nodes[s].parent == Some(owner))
-                    .map(|&s| (span(s).0.max(lo), span(s).1.min(hi)))
+                    .map(|&s| {
+                        let (first, last) = span(s);
+                        // The lines that open and close a type are its own, also when they
+                        // hold a field (`interface Point { x: number }`).
+                        if g.is_field(s) && owner != file {
+                            let (open, close) = span(owner);
+                            (first.max(open + 1), last.min(close.saturating_sub(1)))
+                        } else {
+                            (first, last)
+                        }
+                    })
+                    .map(|(first, last)| (first.max(lo), last.min(hi)))
+                    .filter(|(first, last)| first <= last)
                     .collect();
                 kids.sort_unstable();
                 let mut next = lo;
@@ -628,68 +670,138 @@ fn changed_in(g: &Graph, file: usize, syms: &[usize], range: Range) -> Vec<usize
     }
 }
 
-/// Symbols of the old version of a file touched by removed lines that no longer exist in
-/// the file (or in the renamed file): `path::Name (kind)`.
-fn removed_symbols(
-    g: &Graph,
-    path: &str,
-    fd: &FileDiff,
-    old_source: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    if fd.old_ranges.is_empty() {
-        return Vec::new();
+/// A changed file as it was before the diff.
+struct OldVersion<'a> {
+    path: &'a str,
+    facts: FileFacts,
+}
+
+/// What a field of the old version belonged to, through the fields it was nested in.
+enum OldOwner<'a> {
+    Symbol(&'a str),
+    /// A constant without a node (see `MemberOwner::Constant`).
+    Constant(&'a str),
+}
+
+impl<'a> OldVersion<'a> {
+    /// `None` for a file that is new, only renamed, or not source code.
+    fn read(
+        path: &'a str,
+        fd: &'a FileDiff,
+        old_source: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<OldVersion<'a>> {
+        if fd.added || (fd.ranges.is_empty() && fd.old_ranges.is_empty()) {
+            return None;
+        }
+        let path = fd.renamed_from.as_deref().unwrap_or(path);
+        let lang = Lang::from_path(Path::new(path))?;
+        let facts = extract::extract(path, lang, old_source(path)?.as_bytes()).ok()?;
+        Some(OldVersion { path, facts })
     }
-    let old_path = fd.renamed_from.as_deref().unwrap_or(path);
-    let Some(lang) = Lang::from_path(Path::new(old_path)) else {
-        return Vec::new();
-    };
-    let Some(text) = old_source(old_path) else {
-        return Vec::new();
-    };
-    let Ok(facts) = extract::extract(old_path, lang, text.as_bytes()) else {
-        return Vec::new();
-    };
-    let still_there: BTreeSet<&str> = if fd.deleted {
-        BTreeSet::new()
-    } else {
-        g.nodes
+
+    /// Definitions touched by removed lines that no longer exist in the file (`path`, or
+    /// the renamed file): `path::Name (kind)`.
+    fn removed_symbols(&self, g: &Graph, path: &str, fd: &FileDiff) -> Vec<String> {
+        let defs = &self.facts.defs;
+        let still_there: BTreeSet<&str> = if fd.deleted {
+            BTreeSet::new()
+        } else {
+            g.nodes
+                .iter()
+                .filter(|n| n.file == path && n.kind != SymKind::Field)
+                .map(|n| n.name.as_str())
+                .collect()
+        };
+        let mut out: Vec<String> = defs
             .iter()
-            .filter(|n| n.file == path)
-            .map(|n| n.name.as_str())
-            .collect()
-    };
-    let mut out: Vec<String> = facts
-        .defs
-        .iter()
-        .filter(|d| {
-            fd.old_ranges
-                .iter()
-                .any(|&(a, b)| d.start_line <= b && a <= d.end_line)
-                && !still_there.contains(d.name.as_str())
-        })
-        .map(|d| {
-            // Qualify by the innermost definition around it (a method's class).
-            let owner = facts
-                .defs
-                .iter()
-                .filter(|o| {
-                    o.start_byte <= d.start_byte
-                        && d.end_byte <= o.end_byte
-                        && (o.start_byte, o.end_byte) != (d.start_byte, d.end_byte)
-                })
-                .max_by_key(|o| o.start_byte);
-            let (name, kind) = match owner {
-                Some(o) if o.kind.is_type() && d.kind == SymKind::Function => {
-                    (format!("{}::{}", o.name, d.name), SymKind::Method)
-                }
-                Some(o) => (format!("{}::{}", o.name, d.name), d.kind),
-                None => (d.name.clone(), d.kind),
+            .filter(|d| {
+                fd.old_ranges
+                    .iter()
+                    .any(|&(a, b)| d.start_line <= b && a <= d.end_line)
+                    && !still_there.contains(d.name.as_str())
+            })
+            .map(|d| {
+                // Qualify by the innermost definition around it (a method's class).
+                let owner = defs
+                    .iter()
+                    .filter(|o| {
+                        o.start_byte <= d.start_byte
+                            && d.end_byte <= o.end_byte
+                            && (o.start_byte, o.end_byte) != (d.start_byte, d.end_byte)
+                    })
+                    .max_by_key(|o| o.start_byte);
+                let (name, kind) = match owner {
+                    Some(o) if o.kind.is_type() && d.kind == SymKind::Function => {
+                        (format!("{}::{}", o.name, d.name), SymKind::Method)
+                    }
+                    Some(o) => (format!("{}::{}", o.name, d.name), d.kind),
+                    None => (d.name.clone(), d.kind),
+                };
+                format!("{}::{name} ({})", self.path, kind.as_str())
+            })
+            .collect();
+        out.dedup();
+        out
+    }
+
+    /// Every field by `field_key`, with its owner.
+    fn fields(&self) -> BTreeMap<String, OldOwner<'_>> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut fields = BTreeMap::new();
+        for decl in &self.facts.members.decls {
+            let mut owner = &decl.owner;
+            let prefix = match owner {
+                MemberOwner::Def(d) => &self.facts.defs[*d].name,
+                MemberOwner::Member(m) => &keys[*m],
+                MemberOwner::Constant(name) => name,
             };
-            format!("{old_path}::{name} ({})", kind.as_str())
-        })
-        .collect();
-    out.dedup();
-    out
+            let key = format!("{prefix}::{}", decl.name);
+            while let MemberOwner::Member(m) = owner {
+                owner = &self.facts.members.decls[*m].owner;
+            }
+            let owner = match owner {
+                MemberOwner::Def(d) => OldOwner::Symbol(&self.facts.defs[*d].name),
+                MemberOwner::Constant(name) => OldOwner::Constant(name),
+                MemberOwner::Member(_) => unreachable!("the loop stops at another owner"),
+            };
+            fields.insert(key.clone(), owner);
+            keys.push(key);
+        }
+        fields
+    }
+}
+
+/// A field within its file, to find it in both versions: `Machine::still`,
+/// `PALETTE::dark::ink`.
+fn field_key(g: &Graph, field: usize) -> String {
+    let owner = g.field_owner(field);
+    let name = query::field_name(g, owner, field);
+    if g.nodes[owner].kind == SymKind::File {
+        name // it starts with the constant
+    } else {
+        format!("{}::{name}", g.nodes[owner].name)
+    }
+}
+
+/// The node of the owner of a removed field, if the owner is still in the file: a symbol
+/// among `syms`, or the file itself for a constant that still has some of the `kept` keys.
+fn surviving_owner(
+    g: &Graph,
+    file: usize,
+    syms: &[usize],
+    kept: &BTreeSet<String>,
+    owner: &OldOwner,
+) -> Option<usize> {
+    match owner {
+        OldOwner::Symbol(name) => syms
+            .iter()
+            .copied()
+            .find(|&s| g.nodes[s].name == *name && !g.is_field(s)),
+        OldOwner::Constant(name) => {
+            let prefix = format!("{name}::");
+            kept.iter().any(|k| k.starts_with(&prefix)).then_some(file)
+        }
+    }
 }
 
 #[cfg(test)]

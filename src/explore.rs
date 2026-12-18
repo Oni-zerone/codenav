@@ -293,8 +293,10 @@ struct Scores {
     total: Vec<f64>,
     /// Some term matches the node's name (not just its path or doc).
     name_match: Vec<bool>,
-    /// Best name match for each term, if any.
+    /// Best symbol or file matching each term by name, if any.
     best_by_term: Vec<Option<usize>>,
+    /// The best field for each term that names fields more closely than any symbol.
+    fields: Vec<usize>,
     /// Terms each node matches by name or by a word of its doc.
     strong_terms: Vec<Vec<usize>>,
     /// Of those, the ones matched only through a synonym (embeddings).
@@ -406,13 +408,24 @@ fn score_nodes(
         }
     }
     let mut best_by_term = Vec::new();
+    // How rare a term is depends on symbols and files alone: a field's name must not change
+    // how they rank.
+    let fields = (0..n).filter(|&i| g.is_field(i)).count();
     for weights in &per_term {
-        let df = weights.iter().filter(|&&w| w > 0.0).count();
+        let matching = |field: bool| {
+            (0..n)
+                .filter(|&i| weights[i] > 0.0 && g.is_field(i) == field)
+                .count()
+        };
+        let (df, among) = match matching(false) {
+            0 => (matching(true), n),
+            df => (df, n - fields),
+        };
         if df == 0 {
             best_by_term.push(None);
             continue;
         }
-        let idf = ((n as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+        let idf = ((among as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
         let mut best: Option<(f64, usize)> = None;
         for i in 0..n {
             let w = weights[i];
@@ -424,6 +437,9 @@ fn score_nodes(
                 continue;
             }
             name_match[i] = true;
+            if g.is_field(i) {
+                continue;
+            }
             let key = w * kind_factor(g.nodes[i].kind) + g.degree(i).min(100) as f64 * 1e-4;
             if best.is_none_or(|(b, _)| key > b) {
                 best = Some((key, i));
@@ -434,20 +450,44 @@ fn score_nodes(
     for (i, s) in total.iter_mut().enumerate() {
         *s *= kind_factor(g.nodes[i].kind);
     }
+    let mut fields: Vec<usize> = Vec::new();
+    for field in per_term.iter().filter_map(|w| closest_field(g, w, &total)) {
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
     Scores {
         total,
         name_match,
         best_by_term,
+        fields,
         strong_terms,
         synonym_terms,
         synonyms,
     }
 }
 
-/// Symbols are better starting points than files and external packages.
+/// The field a term names, given its `weights` on every node: of those whose name it
+/// matches better than anything else in the graph, the most relevant to the question.
+fn closest_field(g: &Graph, weights: &[f64], total: &[f64]) -> Option<usize> {
+    let best = weights.iter().copied().fold(0.0, f64::max);
+    let closest = || (0..weights.len()).filter(|&i| weights[i] == best);
+    if best < NAME_MATCH || closest().any(|i| !g.is_field(i)) {
+        return None;
+    }
+    closest().max_by(|&a, &b| {
+        total[a]
+            .total_cmp(&total[b])
+            .then(g.degree(a).cmp(&g.degree(b)))
+            .then(b.cmp(&a))
+    })
+}
+
+/// Symbols are better starting points than files, fields and external packages.
 fn kind_factor(kind: SymKind) -> f64 {
     match kind {
         SymKind::File => 0.6,
+        SymKind::Field => 0.5,
         SymKind::External => 0.4,
         _ => 1.0,
     }
@@ -467,7 +507,7 @@ fn pick_seeds(
         if let Some(&i) = g.by_id.get(q).or(g.by_file.get(q)) {
             return Ok((vec![i], Vec::new()));
         }
-        let exact = g.by_name.get(&q.to_lowercase()).map_or(0, Vec::len);
+        let exact = resolve::by_name(g, q).len();
         if (exact == 1 || (exact == 0 && q.contains("::")))
             && let Ok(i) = resolve::strict(g, q)
         {
@@ -490,9 +530,9 @@ fn pick_seeds(
         .into());
     }
     let mut ranked: Vec<usize> = (0..g.nodes.len())
-        .filter(|&i| scores.total[i] > 0.0)
+        .filter(|&i| scores.total[i] > 0.0 && !g.is_field(i))
         .collect();
-    if ranked.is_empty() {
+    if ranked.is_empty() && scores.fields.is_empty() {
         return Err(NoMatch(format!(
             "no node matches the question terms {terms:?}; try search_symbols or pass explicit seeds"
         ))
@@ -525,13 +565,14 @@ fn pick_seeds(
         .copied()
         .filter(|&i| scores.name_match[i] || scores.strong_terms[i].len() >= doc_quorum)
         .collect();
-    let pool = if anchored.is_empty() {
+    let unanchored = anchored.is_empty() && scores.fields.is_empty();
+    let pool = if unanchored {
         notes.push("no symbol name matches the question; seeds come from paths/docs".to_string());
         &ranked
     } else {
         &anchored
     };
-    let top = scores.total[pool[0]];
+    let top = pool.first().map_or(0.0, |&i| scores.total[i]);
     let mut seeds: Vec<usize> = pool
         .iter()
         .copied()
@@ -569,6 +610,9 @@ fn pick_seeds(
             }
         }
     }
+    // Fields join the seeds the symbols give, they never replace them.
+    let room = MAX_SEEDS.saturating_sub(seeds.len());
+    seeds.extend(scores.fields.iter().take(room));
     // Say so when the starting points cover few of the question's terms.
     let covered: BTreeSet<usize> = seeds
         .iter()
@@ -606,7 +650,7 @@ fn pick_seeds(
         ));
     }
     let weighted = 2 * literal_terms + (covered_terms - literal_terms);
-    if anchored.is_empty() || weighted < symbol_terms.len() {
+    if unanchored || weighted < symbol_terms.len() {
         let missing: Vec<&str> = (0..symbol_terms.len())
             .filter(|t| !covered.contains(t))
             .map(|t| symbol_terms[t].as_str())
@@ -671,9 +715,13 @@ fn traverse(g: &Graph, seeds: &[usize], opts: &Options) -> Visited {
     // a file would pull in every symbol it contains.
     let expandable =
         |i: usize, d: u32| d == 0 || !matches!(g.nodes[i].kind, SymKind::File | SymKind::External);
+    // Fields that are not seeds are only reached through edges asked for by kind: there
+    // would be one or more lines of them under most symbols.
+    let with_fields = !opts.kinds.is_empty();
     let steps = |i: usize| -> Vec<usize> {
         query::steps(g, i, opts.direction, opts.filter())
             .map(|(n, _, _)| n)
+            .filter(|&n| with_fields || !g.is_field(n))
             .collect()
     };
 
