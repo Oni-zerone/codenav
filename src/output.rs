@@ -19,9 +19,9 @@ const NOTICE_RESERVE: usize = 300;
 const CUT_NAMES_MAX: usize = 100;
 /// Section names longer than this are clipped in the notice.
 const SECTION_NAME_MAX: usize = 40;
-/// A section is cut line by line only while less than `1/PARTIAL_SHARE` of the room
-/// is used; past that it is dropped whole, so the output does not stop mid-list.
-const PARTIAL_SHARE: usize = 2;
+/// A section is cut line by line only while less than this many quarters of the room
+/// are used; past that it is dropped whole, so the output does not stop mid-list.
+const PARTIAL_BELOW_QUARTERS: u128 = 3;
 /// Room kept for the `… N more lines cut` marker of a partially shown block.
 const MARKER_RESERVE: usize = 40;
 /// Headers longer than this are clipped, so they cannot eat the budget.
@@ -138,10 +138,15 @@ pub struct Section {
 /// Like `fit_blocks` for an output made of named sections, in order of importance.
 /// When it has to be cut, trailing sections are dropped whole and named in the notice
 /// (`; cut: a, b`), instead of stopping wherever the budget runs out. The first section
-/// that does not fit is cut line by line only if little has been shown before it, and
-/// the notice says how many of its lines were kept.
+/// that does not fit is cut line by line only if what comes before it takes less than
+/// three quarters of the room, and the notice says how many of its lines were kept.
+///
+/// A section without lines writes nothing: it is neither counted nor named as cut. A cut
+/// output stays within the budget as long as the notice alone does: the header is clipped
+/// further when it would not leave room for the notice.
 pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hint: &str) -> String {
     let header = clip(header, HEADER_MAX);
+    let sections: Vec<&Section> = sections.iter().filter(|s| !s.lines.is_empty()).collect();
     let rendered: Vec<String> = sections.iter().map(|s| s.lines.join("\n")).collect();
     let all = join(&header, None, "\n", &rendered);
     if fits_whole(all.len(), token_budget) {
@@ -149,12 +154,17 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
     }
 
     let limit = token_budget.saturating_mul(CHARS_PER_TOKEN);
+    let total: usize = sections.iter().map(|s| s.lines.len()).sum();
+    // The notice and the newline after it.
+    let longest = longest_sections_notice(total, all.len(), token_budget, hint);
+    let reserve = NOTICE_RESERVE.max(longest + 1);
+    let header = clip_or_drop(&header, limit.saturating_sub(reserve + 1));
     let prefix = if header.is_empty() {
         0
     } else {
         header.len() + 1
     };
-    let room = limit.saturating_sub(NOTICE_RESERVE).saturating_sub(prefix);
+    let room = limit.saturating_sub(reserve).saturating_sub(prefix);
     let mut body = String::new();
     let mut shown = 0;
     let mut kept = 0;
@@ -168,7 +178,7 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
 
     let mut cut: Vec<String> = Vec::new();
     if let Some(s) = sections.get(kept) {
-        let lines = if body.len() < room / PARTIAL_SHARE {
+        let lines = if cuts_by_line(body.len(), room) {
             s.lines
                 .iter()
                 .take_while(|l| push_within(&mut body, l, room))
@@ -186,11 +196,31 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
         cut.extend(dropped.iter().map(|s| clip(&s.name, SECTION_NAME_MAX)));
     }
 
-    let total: usize = sections.iter().map(|s| s.lines.len()).sum();
     let shown = format!("{shown} of {total} lines");
-    let cut = format!("; cut: {}", name_list(&cut));
+    let cut = format!("; cut: {}", clip(&name_list(&cut), CUT_NAMES_MAX));
     let notice = truncation_notice(&shown, &cut, all.len(), token_budget, hint);
     join(&header, Some(&notice), "\n", &[body])
+}
+
+/// Whether a section that does not fit is still cut line by line, given how much of the
+/// `room` the sections before it take: only below `PARTIAL_BELOW_QUARTERS` of it.
+fn cuts_by_line(used: usize, room: usize) -> bool {
+    (used as u128) * 4 < (room as u128) * PARTIAL_BELOW_QUARTERS
+}
+
+/// The length of the longest notice `fit_sections` can write for an output of `total`
+/// lines and `full` bytes: every line shown and the list of cut names at its maximum.
+fn longest_sections_notice(total: usize, full: usize, token_budget: usize, hint: &str) -> usize {
+    let shown = format!("{total} of {total} lines");
+    let cut = format!("; cut: {}", "x".repeat(CUT_NAMES_MAX));
+    truncation_notice(&shown, &cut, full, token_budget, hint).len()
+}
+
+/// `s` clipped to `max` bytes, or nothing when not even the mark of the cut fits.
+fn clip_or_drop(s: &str, max: usize) -> String {
+    Some(clip(s, max))
+        .filter(|c| c.len() <= max)
+        .unwrap_or_default()
 }
 
 /// Appends `text` to `body` on a new line if the result stays within `room` bytes.
@@ -599,7 +629,8 @@ mod tests {
         // A budget near the maximum gets only the part of the margin below it.
         assert!(fits_whole(max, 90_000));
         assert!(!fits_whole(max + 1, 90_000));
-        assert!(fits_whole(749, MIN_TOKEN_BUDGET + 50) && !fits_whole(751, MIN_TOKEN_BUDGET));
+        // The minimum budget gets the whole margin: 600 bytes and a quarter more.
+        assert!(fits_whole(750, MIN_TOKEN_BUDGET) && !fits_whole(751, MIN_TOKEN_BUDGET));
         assert!(fits_whole(usize::MAX, usize::MAX));
     }
 
@@ -612,10 +643,11 @@ mod tests {
 
     #[test]
     fn cut_drops_whole_trailing_sections_and_names_them() {
-        // 500 tokens: 1500 bytes, 1200 of them for the body.
+        // 500 tokens: 1500 bytes, 1200 of them for the body; the first two sections
+        // take more than three quarters of it.
         let parts = [
             section("summary", 5),
-            section("direct", 40),
+            section("direct", 50),
             section("indirect", 80),
             section("tests", 3),
         ];
@@ -623,14 +655,14 @@ mod tests {
         let notice = out.lines().nth(1).unwrap();
         assert_eq!(
             notice,
-            "[!] TRUNCATED: showing 45 of 128 lines (~500-token budget); cut: indirect, tests. \
-             token_budget=780 would show all; or narrow."
+            "[!] TRUNCATED: showing 55 of 138 lines (~500-token budget); cut: indirect, tests. \
+             token_budget=837 would show all; or narrow."
         );
         // `direct` ends whole and nothing of the dropped sections is shown.
-        assert!(out.ends_with("direct line 0039"), "{out}");
+        assert!(out.ends_with("direct line 0049"), "{out}");
         assert!(!out.contains("indirect line") && !out.contains("tests line"));
         assert!(!over(&out, 500), "{}", out.len());
-        let all = fit_sections("H", &parts, 780, "narrow");
+        let all = fit_sections("H", &parts, 837, "narrow");
         assert!(!all.contains("TRUNCATED") && all.ends_with("tests line 0002"));
     }
 
@@ -665,6 +697,103 @@ mod tests {
         assert!(notice.contains(" more. token_budget="), "{notice}");
         assert!(notice.len() <= NOTICE_RESERVE, "{}", notice.len());
         assert!(!over(&out, 200), "{}", out.len());
+    }
+
+    #[test]
+    fn a_section_is_cut_by_line_below_three_quarters_of_the_room() {
+        // 500 tokens without a header: 1200 bytes of room, 900 of them the threshold.
+        let cut_after = |used: usize| {
+            let first = Section {
+                name: "first".into(),
+                lines: vec!["f".repeat(used)],
+            };
+            fit_sections("", &[first, section("second", 400)], 500, "narrow")
+        };
+        let below = cut_after(899);
+        assert!(below.contains("; cut: second ("), "{below}");
+        assert!(below.contains(" of 400 lines kept). "), "{below}");
+        assert!(below.contains("second line 0000"), "{below}");
+        assert!(!over(&below, 500), "{}", below.len());
+        let at = cut_after(900);
+        assert!(at.contains("showing 1 of 401 lines"), "{at}");
+        assert!(at.contains("; cut: second. "), "{at}");
+        assert!(!at.contains("second line"), "{at}");
+        assert!(cuts_by_line(0, 1) && !cuts_by_line(0, 0));
+        assert!(cuts_by_line(2, 3) && !cuts_by_line(3, 4));
+        assert!(cuts_by_line(usize::MAX / 2, usize::MAX));
+    }
+
+    #[test]
+    fn empty_sections_are_neither_shown_nor_cut() {
+        let parts = [
+            section("count", 5),
+            section("skipped", 0),
+            section("results", 400),
+            section("warnings", 0),
+            section("notes", 2),
+        ];
+        let filled: Vec<Section> = parts
+            .iter()
+            .filter(|s| !s.lines.is_empty())
+            .cloned()
+            .collect();
+        for budget in [200, 500, 5000] {
+            let out = fit_sections("", &parts, budget, "narrow");
+            assert_eq!(out, fit_sections("", &filled, budget, "narrow"), "{budget}");
+            assert!(!out.contains("\n\n"), "{budget}: {out}");
+        }
+        let out = fit_sections("", &parts, 500, "narrow");
+        let notice = out.lines().next().unwrap();
+        // The count is the lines written under the notice.
+        let written = out.lines().count() - 1;
+        assert!(
+            notice.starts_with(&format!("[!] TRUNCATED: showing {written} of 407 lines ")),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains("skipped") && !notice.contains("warnings"),
+            "{notice}"
+        );
+        // Past the cut too: an empty section is not named as cut.
+        let parts = [
+            section("first", 60),
+            section("second", 400),
+            section("none", 0),
+        ];
+        let out = fit_sections("", &parts, 500, "narrow");
+        assert!(out.contains("; cut: second. "), "{out}");
+    }
+
+    #[test]
+    fn cut_sections_stay_within_the_budget_whatever_the_header_and_hint() {
+        let mut parts = vec![section("head", 30)];
+        parts.extend((0..80).map(|i| section(&format!("section_number_{i}"), 20)));
+        let long_hint = "narrow the request ".repeat(12);
+        for header_len in [0, 1, 250, 299, 300, 316, 399, 400, 401, 2000] {
+            for header in ["h".repeat(header_len), "漢".repeat(header_len / 3)] {
+                for hint in ["narrow", long_hint.as_str()] {
+                    for budget in [200, 234, 333, 500] {
+                        let out = fit_sections(&header, &parts, budget, hint);
+                        assert!(out.contains("[!] TRUNCATED"), "{header_len} {budget}");
+                        assert!(
+                            !over(&out, budget),
+                            "header {header_len}, budget {budget}, hint {}: {}",
+                            hint.len(),
+                            out.len()
+                        );
+                    }
+                }
+            }
+        }
+        // The header gives way to the notice only when the budget asks for it.
+        let header = "h".repeat(2000);
+        let tight = fit_sections(&header, &parts, 200, "narrow");
+        let (first, notice) = tight.split_once('\n').unwrap();
+        assert!(first.len() < HEADER_MAX && first.ends_with('…'), "{first}");
+        assert!(notice.starts_with("[!] TRUNCATED"), "{notice}");
+        let roomy = fit_sections(&header, &parts, 500, "narrow");
+        assert_eq!(roomy.lines().next().unwrap().len(), HEADER_MAX);
+        assert!(roomy.contains("head line 0000"), "{roomy}");
     }
 
     #[test]
