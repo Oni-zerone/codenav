@@ -1,5 +1,5 @@
 //! Per-file extraction: parses a source file with tree-sitter and turns query matches
-//! into raw facts (definitions, impl blocks, references, imports). No cross-file
+//! into raw facts (definitions, impl blocks, references, imports, members). No cross-file
 //! resolution happens here.
 
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
 use crate::lang::Lang;
+use crate::members::{Members, members_of};
 
 #[derive(Debug, Clone)]
 pub struct Def {
@@ -88,6 +89,9 @@ pub struct FileFacts {
     pub is_module: bool,
     /// JS/TS: names bound by `import { a } from 'p'` / `import a from 'p'`, with `p`.
     pub import_bindings: Vec<(String, String)>,
+    /// Fields and constant keys declared, and where names are used as members. Empty for
+    /// languages without a member query.
+    pub members: Members,
 }
 
 /// How a name is used as a member or key (see the member queries in `lang.rs`). The
@@ -196,6 +200,33 @@ pub fn member_uses(
     source: &[u8],
     only: Option<&str>,
 ) -> Result<Vec<MemberUse>> {
+    let nodes = member_nodes(tree, lang, source, only)?;
+    Ok(nodes
+        .into_iter()
+        .map(|m| MemberUse {
+            name: m.name.utf8_text(source).unwrap_or("").to_string(),
+            kind: m.kind,
+            byte: m.name.start_byte(),
+            line: m.name.start_position().row as u32 + 1,
+        })
+        .collect())
+}
+
+/// A name used as a member or key, as a node of the tree.
+pub(crate) struct MemberNode<'t> {
+    pub name: Node<'t>,
+    pub kind: MemberUseKind,
+    /// The whole access (`x.name`), when it is parsed as one.
+    pub access: Option<Node<'t>>,
+}
+
+/// The nodes `member_uses` reports, for it and for the members kept in the facts.
+pub(crate) fn member_nodes<'t>(
+    tree: &'t Tree,
+    lang: Lang,
+    source: &[u8],
+    only: Option<&str>,
+) -> Result<Vec<MemberNode<'t>>> {
     let Some(query) = member_query_for(lang)? else {
         return Ok(Vec::new());
     };
@@ -222,8 +253,7 @@ pub fn member_uses(
         let Some(name) = name else {
             continue;
         };
-        let text = name.utf8_text(source).unwrap_or("");
-        if only.is_some_and(|o| o != text) {
+        if only.is_some_and(|o| o != name.utf8_text(source).unwrap_or("")) {
             continue;
         }
         let kind = match (access, kind) {
@@ -234,15 +264,10 @@ pub fn member_uses(
             (None, Some(kind)) => kind,
             (None, None) => continue,
         };
-        uses.push(MemberUse {
-            name: text.to_string(),
-            kind,
-            byte: name.start_byte(),
-            line: name.start_position().row as u32 + 1,
-        });
+        uses.push(MemberNode { name, kind, access });
     }
-    uses.sort_by_key(|u| (u.byte, u.kind));
-    uses.dedup_by_key(|u| u.byte);
+    uses.sort_by_key(|u| (u.name.start_byte(), u.kind));
+    uses.dedup_by_key(|u| u.name.start_byte());
     Ok(uses)
 }
 
@@ -364,6 +389,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         has_exports: false,
         is_module: false,
         import_bindings: Vec::new(),
+        members: Members::default(),
     };
     let mut export_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     // name -> byte ranges of the functions where a local binding shadows it
@@ -546,6 +572,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
     facts
         .refs
         .retain(|r| r.kind != RefKind::TypeRef || !bases.contains(&r.byte));
+    facts.members = members_of(&tree, lang, source, &facts.defs, bound_at)?;
     Ok(facts)
 }
 
@@ -672,7 +699,11 @@ fn dedupe_defs(defs: &mut Vec<Def>) {
 }
 
 fn signature_of(node: Node, source: &[u8]) -> String {
-    let body = &source[node.start_byte()..node.end_byte()];
+    signature_text(&source[node.start_byte()..node.end_byte()])
+}
+
+/// The first line of a declaration, without the brace opening its body.
+pub(crate) fn signature_text(body: &[u8]) -> String {
     let first = String::from_utf8_lossy(body.split(|&b| b == b'\n').next().unwrap_or(b""))
         .trim()
         .trim_end_matches('{')

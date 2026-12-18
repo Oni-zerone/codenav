@@ -26,6 +26,8 @@ pub mod live;
 #[cfg(feature = "indexer")]
 pub mod mcp;
 #[cfg(feature = "indexer")]
+pub mod members;
+#[cfg(feature = "indexer")]
 pub mod output;
 #[cfg(feature = "indexer")]
 pub mod query;

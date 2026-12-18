@@ -14,7 +14,7 @@
 //! - `@typeref`: a reference to a type name.
 //!
 //! The member queries (`member_query_source`) find where a name is used as a member or
-//! key, for `find_usages`; their captures are the name itself:
+//! key, for `find_usages` and the members in the facts; their captures are the name itself:
 //! - `@member.field`: a field, property or enum member declared in a type, class or enum
 //!   (also a TS constructor parameter property, `constructor(public code: number)`).
 //! - `@member.access` + `@name`: a member access (`x.name`, `x["name"]`); whether it is
