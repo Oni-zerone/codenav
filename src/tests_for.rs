@@ -49,7 +49,7 @@ pub fn is_test_file(path: &str) -> bool {
 
 /// A test node: anything in a test file, or a symbol inside a module named `tests` /
 /// `test` (Rust's `#[cfg(test)] mod tests`).
-fn is_test_node(g: &Graph, i: usize) -> bool {
+pub fn is_test_node(g: &Graph, i: usize) -> bool {
     let n = &g.nodes[i];
     if n.kind == SymKind::External {
         return false;

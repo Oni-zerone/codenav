@@ -1612,32 +1612,35 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// Runs git in `root` with a throwaway identity and returns its trimmed stdout.
+fn git_in(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 #[test]
 fn diff_impact_maps_changes_to_symbols() {
     let repo = TempRepo::new("diffimpact", &[]);
     copy_tree(fixture(), &repo.0);
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&repo.0)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    let git = |args: &[&str]| git_in(&repo.0, args);
     let diff = |args: Value| -> Value {
         let mut args = args;
         args["format"] = json!("json");
@@ -1775,6 +1778,107 @@ fn diff_impact_maps_changes_to_symbols() {
         let (ok, text) = tool_text_in(&repo.0, "diff_impact", args);
         assert!(!ok && text.contains(expected), "{text}");
     }
+}
+
+#[test]
+fn diff_impact_too_long_for_the_budget_starts_with_a_summary() {
+    // 12 feature directories of 8 files with 4 functions each, a page per feature calling
+    // it, a test of one feature and a test of the pages.
+    let mut files: Vec<(String, String)> = Vec::new();
+    for d in 0..12 {
+        for i in 0..8 {
+            let body: String = ["a", "b", "c", "d"]
+                .iter()
+                .map(|s| {
+                    format!("export function feat{d}_{i}_{s}(x: number) {{ return x + 1; }}\n")
+                })
+                .collect();
+            files.push((format!("src/feat{d}/m{i}.ts"), body));
+        }
+        files.push((
+            format!("src/app/page{d}.ts"),
+            format!(
+                "import {{ feat{d}_0_a }} from \"../feat{d}/m0\";\n\
+                 export function page{d}() {{ return feat{d}_0_a(1); }}\n"
+            ),
+        ));
+    }
+    files.push((
+        "test/feat.test.ts".into(),
+        "import { feat0_0_a } from \"../src/feat0/m0\";\n\
+         export function checksFeature() { return feat0_0_a(1); }\n"
+            .into(),
+    ));
+    files.push((
+        "test/app.test.ts".into(),
+        "import { page0 } from \"../src/app/page0\";\n\
+         export function checksPage() { return page0(); }\n"
+            .into(),
+    ));
+    files.push((".gitignore".into(), ".codenav/\n".into()));
+    let refs: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    let repo = TempRepo::new("diff-summary", &refs);
+    let git = |args: &[&str]| git_in(&repo.0, args);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    // A branch changing every feature function: 96 files, 384 symbols.
+    git(&["checkout", "-q", "-b", "feature"]);
+    for (path, body) in files.iter().filter(|(p, _)| p.starts_with("src/feat")) {
+        std::fs::write(repo.0.join(path), body.replace("x + 1", "x + 2")).unwrap();
+    }
+    git(&["commit", "-q", "-am", "feature"]);
+
+    let (ok, text) = tool_text_in(&repo.0, "diff_impact", json!({ "base": "main" }));
+    assert!(ok, "{text}");
+    let notice = text.lines().next().unwrap();
+    assert!(
+        notice.starts_with("[!] TRUNCATED")
+            && notice.contains("cut: ")
+            && notice.contains("changed"),
+        "{notice}"
+    );
+    assert!(text.contains("changed_files: 96"), "{text}");
+    assert!(text.contains("changed_symbols: 384"), "{text}");
+    for d in 0..12 {
+        assert!(
+            text.contains(&format!("src/feat{d}: 8 files, 32 symbols")),
+            "feat{d}: {text}"
+        );
+    }
+    assert!(text.contains("direct: {test: feat.test.ts}"), "{text}");
+    assert!(text.contains("indirect: {test: app.test.ts}"), "{text}");
+    assert!(text.contains("affected_by_directory:"), "{text}");
+    assert!(text.contains("src/app: 12 files, 12 symbols"), "{text}");
+    // What is cut is the changed list, at the end.
+    assert!(!text.contains("feat11_7_d (function)"), "{text}");
+
+    // `path` narrows a second call to one directory, whole within the budget.
+    let (ok, narrow) = tool_text_in(
+        &repo.0,
+        "diff_impact",
+        json!({ "base": "main", "path": "src/feat3" }),
+    );
+    assert!(ok, "{narrow}");
+    assert!(!narrow.starts_with("[!] TRUNCATED"), "{narrow}");
+    assert!(narrow.contains("path: src/feat3"), "{narrow}");
+    assert!(narrow.contains("changed_files: 8"), "{narrow}");
+    assert!(narrow.contains("feat3_7_d (function)"), "{narrow}");
+    assert!(
+        !narrow.contains("src/feat4/") && !narrow.contains("src/app/"),
+        "{narrow}"
+    );
+
+    // JSON keeps its shape.
+    let (ok, json_text) = tool_text_in(
+        &repo.0,
+        "diff_impact",
+        json!({ "base": "main", "format": "json" }),
+    );
+    assert!(ok);
+    let v: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(v["changed"].as_object().unwrap().len(), 96);
+    assert!(v.get("changed_by_directory").is_none(), "{v:#}");
 }
 
 #[test]

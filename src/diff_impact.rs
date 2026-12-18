@@ -13,6 +13,7 @@ use crate::extract;
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::lang::Lang;
 use crate::query;
+use crate::tests_for;
 
 /// Which changes to analyse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,14 +201,38 @@ fn git_diff(root: &Path, source: &DiffSource) -> Result<String> {
     git(root, &args)
 }
 
+/// How far and how wide to look.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    pub depth: u32,
+    /// Affected nodes listed.
+    pub limit: usize,
+    pub min: Confidence,
+    /// Only the changed and affected files under this directory (repo-relative).
+    pub path: Option<&'a str>,
+}
+
+/// Whether `file` is under the directory `dir` (everything when there is none).
+fn within(file: &str, dir: Option<&str>) -> bool {
+    let Some(dir) = dir.map(normalize_dir).filter(|d| !d.is_empty()) else {
+        return true;
+    };
+    file.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `./a/b/` → `a/b`; `.` → `` (the whole repository).
+fn normalize_dir(dir: &str) -> &str {
+    let dir = dir.trim_start_matches("./").trim_end_matches('/');
+    if dir == "." { "" } else { dir }
+}
+
 pub fn diff_impact(
     g: &Graph,
     root: &Path,
     source: &DiffSource,
-    depth: u32,
-    limit: usize,
-    min: Confidence,
-) -> Result<Value> {
+    opts: &Options,
+) -> Result<DiffImpact> {
     let mut diff = parse_diff(&git_diff(root, source)?);
     if *source == DiffSource::WorkingTree {
         // Untracked files are uncommitted too (and the index includes them).
@@ -234,7 +259,7 @@ pub fn diff_impact(
         _ => "HEAD".to_string(),
     };
     let old_source = |path: &str| git(root, &["show", &format!("{old_rev}:./{path}")]).ok();
-    let mut v = impact_of(g, source, &diff, &old_source, depth, limit, min);
+    let mut impact = impact_of(g, source, &diff, &old_source, opts);
 
     if let DiffSource::Base(_) = source {
         // The graph reflects the working tree: uncommitted edits shift its lines.
@@ -242,48 +267,76 @@ pub fn diff_impact(
             root,
             &["diff", "--name-only", "--relative", "HEAD", "--", "."],
         )?;
-        let overlap: Vec<&str> = dirty.lines().filter(|p| diff.contains_key(*p)).collect();
+        let overlap: Vec<&str> = dirty
+            .lines()
+            .filter(|p| impact.changed_files.contains(*p))
+            .collect();
         if !overlap.is_empty() {
-            v["warning"] = json!(format!(
+            impact.warning = Some(format!(
                 "uncommitted edits in {}: changed lines are matched against the working tree, \
                  so symbols there may be off",
                 overlap.join(", ")
             ));
         }
     }
-    Ok(v)
+    Ok(impact)
 }
 
-/// The analysis on a parsed diff. `old_source` returns the old content of a path.
+/// What a diff changes and what depends on it, rendered whole (`full`) or summary first
+/// (`summary`, for a text answer too long for its budget).
+pub struct DiffImpact {
+    describe: String,
+    path: Option<String>,
+    changed_files: BTreeSet<String>,
+    changed: BTreeSet<usize>,
+    /// Everything that depends on the changed symbols, closest first.
+    hits: Vec<query::Dependent>,
+    limit: usize,
+    added: Vec<String>,
+    deleted: Vec<String>,
+    renamed: Vec<String>,
+    removed: Vec<String>,
+    not_indexed: Vec<String>,
+    /// Set when the changed lines may not match the graph's.
+    pub warning: Option<String>,
+}
+
+/// Tells the reader that the callers of removed code are not listed.
+const GONE_NOTE: &str = "removed or moved code has no node in the updated graph, so its callers \
+                         are not listed: search its names (search_symbols, grep) for code that \
+                         may break";
+
+/// The analysis on a parsed diff, limited to `opts.path`. `old_source` returns the old
+/// content of a path.
 pub fn impact_of(
     g: &Graph,
     source: &DiffSource,
     diff: &BTreeMap<String, FileDiff>,
     old_source: &dyn Fn(&str) -> Option<String>,
-    depth: u32,
-    limit: usize,
-    min: Confidence,
-) -> Value {
+    opts: &Options,
+) -> DiffImpact {
     let mut changed: BTreeSet<usize> = BTreeSet::new();
+    let mut changed_files = BTreeSet::new();
     let mut not_indexed = Vec::new();
     let mut added = Vec::new();
     let mut deleted = Vec::new();
     let mut renamed = Vec::new();
     let mut removed: Vec<String> = Vec::new();
-    for (path, fd) in diff {
+    for (path, fd) in diff.iter().filter(|(p, _)| within(p, opts.path)) {
+        changed_files.insert(path.clone());
         if let Some(from) = &fd.renamed_from {
             renamed.push(format!("{from} → {path}"));
         }
         removed.extend(removed_symbols(g, path, fd, old_source));
         if fd.deleted {
-            deleted.push(path.as_str());
+            deleted.push(path.clone());
             continue;
         }
         if fd.added {
-            added.push(path.as_str());
+            added.push(path.clone());
         }
         let Some(&file) = g.by_file.get(path) else {
-            not_indexed.push(path.as_str());
+            not_indexed.push(path.clone());
             continue;
         };
         let syms: Vec<usize> = (0..g.nodes.len())
@@ -300,103 +353,220 @@ pub fn impact_of(
     }
 
     let changed_list: Vec<usize> = changed.iter().copied().collect();
-    let seeds = query::seeds_with_overrides(g, &changed_list, min);
-    let hits = query::dependents(g, &seeds, depth, min);
-    let by_file = query::dependents_by_file(g, &hits, limit);
+    let seeds = query::seeds_with_overrides(g, &changed_list, opts.min);
+    let mut hits = query::dependents(g, &seeds, opts.depth, opts.min);
+    hits.retain(|h| within(&g.nodes[h.0].file, opts.path));
+    DiffImpact {
+        describe: source.describe(),
+        path: opts
+            .path
+            .map(normalize_dir)
+            .filter(|d| !d.is_empty())
+            .map(str::to_string),
+        changed_files,
+        changed,
+        hits,
+        limit: opts.limit,
+        added,
+        deleted,
+        renamed,
+        removed,
+        not_indexed,
+        warning: None,
+    }
+}
 
-    // Communities and modules touched by the change or its impact, most nodes first.
-    let touched: Vec<usize> = changed
-        .iter()
-        .copied()
-        .chain(hits.iter().map(|h| h.0))
-        .collect();
-    let rank = |keys: Vec<String>| -> Vec<String> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for k in keys {
-            *counts.entry(k).or_default() += 1;
+/// The nodes among `nodes` that are symbols, not files.
+fn symbols<'a>(
+    g: &'a Graph,
+    nodes: impl Iterator<Item = usize> + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    nodes.filter(|&n| g.nodes[n].kind != SymKind::File)
+}
+
+/// Distinct `keys`, the most frequent first.
+fn rank(keys: impl Iterator<Item = String>) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for k in keys {
+        *counts.entry(k).or_default() += 1;
+    }
+    let mut v: Vec<(String, usize)> = counts.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.into_iter().map(|(k, _)| k).collect()
+}
+
+/// Opens the summary: what comes first and what gets cut.
+const SUMMARY_NOTE: &str = "summary first (too long for the budget): changed and affected \
+                            directories and tests, then affected and changed symbols file by \
+                            file; what is cut is at the end";
+
+impl DiffImpact {
+    /// The diff analysed and how much it changes.
+    fn head(&self, g: &Graph) -> Value {
+        let mut out = json!({ "diff": self.describe });
+        if let Some(path) = &self.path {
+            out["path"] = json!(path);
         }
-        let mut v: Vec<(String, usize)> = counts.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v.into_iter().map(|(k, _)| k).collect()
-    };
-    let communities = rank(
-        touched
-            .iter()
-            .filter_map(|&n| g.nodes[n].community)
-            .filter_map(|c| g.communities.get(c as usize))
-            .map(|c| c.label.clone())
-            .collect(),
-    );
-    let modules = rank(
-        touched
-            .iter()
-            .map(|&n| query::component(&g.nodes[n].file, 2))
-            .collect(),
-    );
-
-    let mut changed_by_file: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for &c in &changed {
-        let n = &g.nodes[c];
-        let label = if n.kind == SymKind::File {
-            "(top-level code)".to_string()
-        } else {
-            format!(
-                "{} ({}) L{}-{}",
-                g.qualified_name(c),
-                n.kind.as_str(),
-                n.line,
-                n.end_line
-            )
-        };
-        changed_by_file
-            .entry(n.file.as_str())
-            .or_default()
-            .push(label);
+        out["changed_files"] = json!(self.changed_files.len());
+        out["changed_symbols"] = json!(symbols(g, self.changed.iter().copied()).count());
+        out
     }
 
-    let mut out = json!({
-        "diff": source.describe(),
-        "changed_files": diff.len(),
-        "changed_symbols": changed.iter().filter(|&&c| g.nodes[c].kind != SymKind::File).count(),
-        "changed": changed_by_file,
-    });
-    let lists: [(&str, Vec<String>); 5] = [
-        ("new_files", added.iter().map(|s| s.to_string()).collect()),
-        (
-            "deleted_files",
-            deleted.iter().map(|s| s.to_string()).collect(),
-        ),
-        ("renamed_files", renamed),
-        ("removed_symbols", removed),
-        (
-            "not_indexed",
-            not_indexed.iter().map(|s| s.to_string()).collect(),
-        ),
-    ];
-    let mut gone = false;
-    for (key, list) in lists {
-        if !list.is_empty() {
-            gone |= matches!(key, "deleted_files" | "renamed_files" | "removed_symbols");
+    /// Counts of the affected side, over the first `limit` dependents for the files.
+    fn affected(&self, g: &Graph, out: &mut Value) -> BTreeMap<String, Vec<Value>> {
+        let by_file = query::dependents_by_file(g, &self.hits, self.limit);
+        out["affected_symbols"] = json!(symbols(g, self.hits.iter().map(|h| h.0)).count());
+        out["affected_files"] = json!(by_file.len());
+        out["truncated"] = json!(self.hits.len() > self.limit);
+        by_file
+    }
+
+    /// The changed nodes per file: `Name (kind) L3-9`, or `(top-level code)` for a file.
+    fn changed_by_file<'a>(&self, g: &'a Graph) -> BTreeMap<&'a str, Vec<String>> {
+        let mut by_file: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for &c in &self.changed {
+            let n = &g.nodes[c];
+            let label = if n.kind == SymKind::File {
+                "(top-level code)".to_string()
+            } else {
+                format!(
+                    "{} ({}) L{}-{}",
+                    g.qualified_name(c),
+                    n.kind.as_str(),
+                    n.line,
+                    n.end_line
+                )
+            };
+            by_file.entry(n.file.as_str()).or_default().push(label);
+        }
+        by_file
+    }
+
+    /// The file and symbol lists that have entries, by key.
+    fn lists(&self) -> impl Iterator<Item = (&'static str, &Vec<String>)> {
+        [
+            ("new_files", &self.added),
+            ("deleted_files", &self.deleted),
+            ("renamed_files", &self.renamed),
+            ("removed_symbols", &self.removed),
+            ("not_indexed", &self.not_indexed),
+        ]
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+    }
+
+    /// Whether some code was removed or moved, so its callers cannot be listed.
+    fn gone(&self) -> bool {
+        !(self.deleted.is_empty() && self.renamed.is_empty() && self.removed.is_empty())
+    }
+
+    /// Communities and modules touched by the change or its impact, most nodes first.
+    fn touched(&self, g: &Graph) -> (Vec<String>, Vec<String>) {
+        let touched = || {
+            self.changed
+                .iter()
+                .copied()
+                .chain(self.hits.iter().map(|h| h.0))
+        };
+        let communities = rank(
+            touched()
+                .filter_map(|n| g.nodes[n].community)
+                .filter_map(|c| g.communities.get(c as usize))
+                .map(|c| c.label.clone()),
+        );
+        let modules = rank(touched().map(|n| query::component(&g.nodes[n].file, 2)));
+        (communities, modules)
+    }
+
+    /// Everything, the changed symbols first.
+    pub fn full(&self, g: &Graph) -> Value {
+        let mut out = self.head(g);
+        out["changed"] = json!(self.changed_by_file(g));
+        for (key, list) in self.lists() {
             out[key] = json!(list);
         }
+        if self.gone() {
+            out["note"] = json!(GONE_NOTE);
+        }
+        let (communities, modules) = self.touched(g);
+        out["communities"] = json!(communities);
+        out["modules"] = json!(modules);
+        let by_file = self.affected(g, &mut out);
+        out["by_file"] = json!(by_file);
+        if let Some(w) = &self.warning {
+            out["warning"] = json!(w);
+        }
+        out
     }
-    if gone {
-        out["note"] = json!(
-            "removed or moved code has no node in the updated graph, so its callers are not \
-             listed: search its names (search_symbols, grep) for code that may break"
-        );
+
+    /// For a text answer too long for its budget: the whole picture first (changed files
+    /// per directory, the tests to run, affected symbols per directory), then removed code,
+    /// then the affected and the changed symbols file by file, which is what gets cut.
+    /// Over the same first `limit` dependents as `full`.
+    pub fn summary(&self, g: &Graph) -> Value {
+        let mut out = self.head(g);
+        let by_file = self.affected(g, &mut out);
+        out["note"] = json!(if self.gone() {
+            format!("{SUMMARY_NOTE}. {GONE_NOTE}")
+        } else {
+            SUMMARY_NOTE.to_string()
+        });
+        if let Some(w) = &self.warning {
+            out["warning"] = json!(w);
+        }
+        let files: BTreeSet<&str> = self.changed_files.iter().map(String::as_str).collect();
+        let symbol_files: Vec<&str> = symbols(g, self.changed.iter().copied())
+            .map(|n| g.nodes[n].file.as_str())
+            .collect();
+        out["changed_by_directory"] = query::files_by_directory(&files, &symbol_files);
+        out["test_files"] = self.tests(g);
+        let shown = &self.hits[..self.hits.len().min(self.limit)];
+        out["affected_by_directory"] = query::nodes_by_directory(g, shown.iter().map(|h| h.0));
+        for (key, list) in self.lists().filter(|(key, _)| *key != "new_files") {
+            out[key] = json!(list);
+        }
+        out["communities"] = json!(self.touched(g).0);
+        out["by_file"] = json!(by_file);
+        if !self.added.is_empty() {
+            out["new_files"] = json!(self.added);
+        }
+        out["changed"] = json!(self.changed_by_file(g));
+        out
     }
-    out["communities"] = json!(communities);
-    out["modules"] = json!(modules);
-    out["affected_symbols"] = json!(
-        hits.iter()
-            .filter(|h| g.nodes[h.0].kind != SymKind::File)
-            .count()
-    );
-    out["affected_files"] = json!(by_file.len());
-    out["truncated"] = json!(hits.len() > limit);
-    out["by_file"] = json!(by_file);
-    out
+
+    /// Test files to run, one line per directory: `direct` holds changed tests and tests
+    /// depending on the change directly, `indirect` those reaching it through other code.
+    fn tests(&self, g: &Graph) -> Value {
+        let test_file = |n: usize| tests_for::is_test_node(g, n).then(|| g.nodes[n].file.as_str());
+        let mut direct: BTreeSet<&str> =
+            self.changed.iter().filter_map(|&c| test_file(c)).collect();
+        let mut indirect = BTreeSet::new();
+        for &(n, depth, _, _) in &self.hits {
+            if let Some(file) = test_file(n) {
+                if depth <= 1 {
+                    direct.insert(file);
+                } else {
+                    indirect.insert(file);
+                }
+            }
+        }
+        indirect.retain(|f| !direct.contains(f));
+        json!({ "direct": names_by_dir(&direct), "indirect": names_by_dir(&indirect) })
+    }
+}
+
+/// File names joined per directory (`.` for top-level files): `dir: a.ts, b.ts`, so a
+/// long list of files takes a line per directory.
+fn names_by_dir<'a>(files: &BTreeSet<&'a str>) -> BTreeMap<&'a str, String> {
+    let mut by_dir: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for f in files {
+        let (dir, name) = f.rsplit_once('/').unwrap_or((".", f));
+        by_dir.entry(dir).or_default().push(name);
+    }
+    by_dir
+        .into_iter()
+        .map(|(dir, names)| (dir, names.join(", ")))
+        .collect()
 }
 
 /// Nodes a changed range belongs to: each symbol (or the file, for top-level code) with
@@ -515,6 +685,171 @@ fn removed_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::{Edge, EdgeKind, Node};
+
+    /// Files with one function each (lines 2-4), and `(caller, callee)` calls between
+    /// those functions, by file.
+    fn graph(files: &[&str], calls: &[(&str, &str)]) -> Graph {
+        let mut g = Graph::new(Path::new("/repo"));
+        let node = |id: String, kind, file: &str, line, end_line, parent| Node {
+            name: id.rsplit("::").next().unwrap().into(),
+            id,
+            kind,
+            file: file.into(),
+            lang: None,
+            line,
+            end_line,
+            signature: String::new(),
+            doc: None,
+            parent,
+            community: None,
+        };
+        for file in files {
+            let at = g.nodes.len();
+            g.nodes
+                .push(node(file.to_string(), SymKind::File, file, 1, 10, None));
+            let name = format!("{file}::f");
+            g.nodes
+                .push(node(name, SymKind::Function, file, 2, 4, Some(at)));
+        }
+        let function = |file: &str| 2 * files.iter().position(|f| f == &file).unwrap() + 1;
+        for &(from, to) in calls {
+            g.edges.push(Edge {
+                from: function(from),
+                to: function(to),
+                kind: EdgeKind::Calls,
+                count: 1,
+                confidence: Confidence::Exact,
+                line: 3,
+                lines: Vec::new(),
+            });
+        }
+        g.build_indexes();
+        g
+    }
+
+    /// The impact of changing line 3 (the function) of each of `changed`.
+    fn impact(g: &Graph, changed: &[&str], path: Option<&str>) -> DiffImpact {
+        let diff: BTreeMap<String, FileDiff> = changed
+            .iter()
+            .map(|f| {
+                let fd = FileDiff {
+                    ranges: vec![Range::Lines(3, 3)],
+                    ..FileDiff::default()
+                };
+                (f.to_string(), fd)
+            })
+            .collect();
+        let opts = Options {
+            depth: 3,
+            limit: 200,
+            min: Confidence::Ambiguous,
+            path,
+        };
+        impact_of(g, &DiffSource::WorkingTree, &diff, &|_| None, &opts)
+    }
+
+    fn sample() -> Graph {
+        graph(
+            &[
+                "a/x.rs",
+                "a/z.rs",
+                "b/w.rs",
+                "b/y.rs",
+                "tests/t.rs",
+                "tests/u.rs",
+            ],
+            &[
+                ("a/z.rs", "a/x.rs"),
+                ("b/y.rs", "a/x.rs"),
+                ("tests/u.rs", "a/x.rs"),
+                ("tests/t.rs", "b/y.rs"),
+            ],
+        )
+    }
+
+    #[test]
+    fn summary_puts_directories_and_tests_before_the_per_file_lists() {
+        let g = sample();
+        let v = impact(&g, &["a/x.rs", "b/w.rs"], None).summary(&g);
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "diff",
+                "changed_files",
+                "changed_symbols",
+                "affected_symbols",
+                "affected_files",
+                "truncated",
+                "note",
+                "changed_by_directory",
+                "test_files",
+                "affected_by_directory",
+                "communities",
+                "by_file",
+                "changed",
+            ]
+        );
+        assert_eq!(
+            v["changed_by_directory"],
+            json!({ "a": "1 file, 1 symbol", "b": "1 file, 1 symbol" })
+        );
+        // `u` calls the changed function, `t` calls one of its callers.
+        assert_eq!(
+            v["test_files"],
+            json!({ "direct": { "tests": "u.rs" }, "indirect": { "tests": "t.rs" } })
+        );
+        assert_eq!(
+            v["affected_by_directory"],
+            json!({ "tests": "2 files, 2 symbols", "a": "1 file, 1 symbol", "b": "1 file, 1 symbol" })
+        );
+        // The full view keeps today's shape.
+        let full = impact(&g, &["a/x.rs", "b/w.rs"], None).full(&g);
+        assert!(full.get("changed_by_directory").is_none(), "{full:#}");
+        assert_eq!(full["changed"]["a/x.rs"], json!(["f (function) L2-4"]));
+    }
+
+    #[test]
+    fn a_changed_test_is_a_direct_test() {
+        let g = sample();
+        let v = impact(&g, &["tests/t.rs"], None).summary(&g);
+        assert_eq!(
+            v["test_files"],
+            json!({ "direct": { "tests": "t.rs" }, "indirect": {} })
+        );
+    }
+
+    #[test]
+    fn path_limits_the_changed_and_the_affected_side() {
+        let g = sample();
+        let v = impact(&g, &["a/x.rs", "b/w.rs"], Some("./a/")).full(&g);
+        assert_eq!(v["path"], "a");
+        assert_eq!(v["changed_files"], 1);
+        assert_eq!(v["changed"], json!({ "a/x.rs": ["f (function) L2-4"] }));
+        // Callers outside `a` are left out.
+        assert_eq!(
+            v["by_file"],
+            json!({ "a/z.rs": ["f (function) via called_by [depth 1]"] })
+        );
+        assert_eq!(v["affected_symbols"], 1);
+        // The whole repository.
+        let all = impact(&g, &["a/x.rs", "b/w.rs"], Some(".")).full(&g);
+        assert!(all.get("path").is_none());
+        assert_eq!(all["changed_files"], 2);
+    }
+
+    #[test]
+    fn within_matches_whole_directory_names() {
+        assert!(within("a/b.rs", None));
+        assert!(within("a/b.rs", Some("a")));
+        assert!(within("a/b.rs", Some("./a/")));
+        assert!(within("a/b.rs", Some(".")));
+        assert!(within("a/b.rs", Some("a/b.rs")));
+        assert!(within("a/c/b.rs", Some("a/c")));
+        assert!(!within("ab/c.rs", Some("a")));
+        assert!(!within("b/a.rs", Some("a")));
+    }
 
     #[test]
     fn parses_hunks_new_deleted_and_renamed_files() {

@@ -75,7 +75,7 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | How are A and B connected? | `find_paths` |
 | What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
 | What breaks if I change X? | `impact_analysis` |
-| What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index) |
+| What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index, `path` for one directory); a large diff starts with changed and affected directories and the tests to run |
 | Which tests should I run? | `tests_for` |
 | Are there dependency cycles? | `find_cycles` (`level: "module"` for directories) |
 | Which parts form a real component? | `get_community` |
