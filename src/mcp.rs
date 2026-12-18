@@ -465,15 +465,19 @@ impl Server {
         self.notes.clear();
         let v = self.run_tool(name, a)?;
         let notes = std::mem::take(&mut self.notes);
-        let summary = self.summary.take().map(|s| with_notes(s, &notes));
-        Ok(match with_notes(v, &notes) {
+        let summary = self.summary.take();
+        Ok(match v {
             Value::String(text) => text,
-            v if format == "json" => serde_json::to_string(&v)?,
-            v => match output::whole_value(&v, budget) {
-                Some(text) => text,
-                // Too long: the tool's summary, if it has one, so what gets cut matters least.
-                None => output::fit_value(summary.as_ref().unwrap_or(&v), budget, hint),
-            },
+            v if format == "json" => serde_json::to_string(&with_notes(v, &notes))?,
+            v => {
+                let text = noted_lines(&v, &notes).join("\n");
+                if output::fits_whole(text.len(), budget) {
+                    text
+                } else {
+                    // Too long: the tool's summary, if it has one, so what gets cut matters least.
+                    fit_noted(summary.as_ref().unwrap_or(&v), &notes, budget, hint)
+                }
+            }
         })
     }
 
@@ -787,7 +791,47 @@ fn node_arg(g: &Graph, a: &Value, key: &str, notes: &mut Vec<String>) -> Result<
     Ok(found.node)
 }
 
-/// A tool's answer with `notes` as its first field, before any note of its own.
+/// A tool's answer as lines of text, after one `note:` line for `notes`. A note of the
+/// answer itself stays where it is, on its own line.
+fn noted_lines(v: &Value, notes: &[String]) -> Vec<String> {
+    noted_sections(v, notes)
+        .into_iter()
+        .flat_map(|s| s.lines)
+        .collect()
+}
+
+/// A tool's answer cut to `budget` by sections (`output::fit_sections`), with the
+/// `note:` line for `notes` as the first one, so it stays first under the notice.
+fn fit_noted(v: &Value, notes: &[String], budget: usize, hint: &str) -> String {
+    if notes.is_empty() {
+        return output::fit_value(v, budget, hint);
+    }
+    output::fit_sections("", &noted_sections(v, notes), budget, hint)
+}
+
+/// The sections of a tool's answer: one `resolution` section with the `note:` line for
+/// `notes`, if any, then a section per top-level field (or the whole answer if it is
+/// not an object).
+fn noted_sections(v: &Value, notes: &[String]) -> Vec<output::Section> {
+    let mut sections = Vec::new();
+    if !notes.is_empty() {
+        sections.push(output::Section {
+            name: "resolution".into(),
+            lines: output::to_lines(&json!({ "note": notes.join("; ") })),
+        });
+    }
+    match v {
+        Value::Object(m) => sections.extend(output::sections(m)),
+        v => sections.push(output::Section {
+            name: "result".into(),
+            lines: output::to_lines(v),
+        }),
+    }
+    sections
+}
+
+/// A tool's JSON answer with `notes` as its first field. An object has one `note`: a
+/// note of the answer itself follows them in that field.
 fn with_notes(v: Value, notes: &[String]) -> Value {
     let mut fields = match v {
         Value::Object(fields) if !notes.is_empty() => fields,
@@ -1274,7 +1318,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notes_come_first_and_keep_the_answers_own_note() {
+    fn text_notes_come_first_and_leave_the_answers_own_note_in_place() {
+        let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
+        let v = json!({ "target": "f", "note": "summary first", "count": 2 });
+        assert_eq!(
+            noted_lines(&v, &notes),
+            [
+                "note: resolved to b.ts::f (not in a.ts)",
+                "target: f",
+                "note: summary first",
+                "count: 2"
+            ]
+        );
+        let both = ["moved a".to_string(), "moved b".to_string()];
+        assert_eq!(noted_lines(&v, &both)[0], "note: moved a; moved b");
+        assert_eq!(noted_lines(&v, &[]), output::to_lines(&v));
+    }
+
+    #[test]
+    fn a_cut_answer_keeps_its_note_first_and_drops_whole_sections() {
+        let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
+        let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("line {i:04}")).collect() };
+        let v = json!({ "target": "f", "direct": lines(30), "indirect": lines(200) });
+        let out = fit_noted(&v, &notes, 300, "narrow");
+        let mut rows = out.lines();
+        let notice = rows.next().unwrap();
+        assert!(notice.starts_with("[!] TRUNCATED: showing "), "{notice}");
+        assert!(notice.contains("; cut: indirect. "), "{notice}");
+        assert_eq!(rows.next(), Some("note: resolved to b.ts::f (not in a.ts)"));
+        assert_eq!(rows.next(), Some("target: f"));
+        // The lines counted are the lines written, the note included.
+        let written = out.lines().count() - 1;
+        assert!(
+            notice.contains(&format!("showing {written} of 234 lines")),
+            "{notice}"
+        );
+        assert!(out.len() <= 300 * output::CHARS_PER_TOKEN, "{}", out.len());
+        // The suggested budget shows everything, note and all.
+        let whole = noted_lines(&v, &notes).join("\n");
+        let needed = whole.len().div_ceil(output::CHARS_PER_TOKEN);
+        assert!(notice.contains(&format!("token_budget={needed} would show all")));
+        assert_eq!(fit_noted(&v, &notes, needed, "narrow"), whole);
+        // Without notes, the answer is cut as any other value.
+        assert_eq!(
+            fit_noted(&v, &[], 300, "narrow"),
+            output::fit_value(&v, 300, "narrow")
+        );
+    }
+
+    #[test]
+    fn json_notes_come_first_and_keep_the_answers_own_note() {
         let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
         let v = with_notes(json!({ "target": "f", "truncated": false }), &notes);
         assert_eq!(

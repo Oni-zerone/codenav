@@ -88,8 +88,10 @@ works. When the name is ambiguous the tool answers with the candidate ids.
 
 A `<file>::<name>` with the wrong file still answers when one symbol has that name: the result
 starts with `note: resolved to <id> (not in <file>)`, so check the note before trusting the file
-you assumed. With several namesakes the error lists them (`did you mean:`, nearest file first);
+you assumed. When the symbol is in that file after all (a path given by its tail, a member given
+without its owner) the note is just `resolved to <id>`. With several namesakes the error lists them (`did you mean:`, nearest file first);
 when the file exists but the name is defined nowhere, it lists the closest names in that file.
+Only a wrong file is replaced: `Client::run` is never answered with `Server::run`, just suggested.
 
 ## Working well with the results
 

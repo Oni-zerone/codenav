@@ -21,7 +21,8 @@ pub struct Resolved {
 
 /// Accepts an exact id, a file path, a qualified suffix (`Graph::load`) or a bare name.
 /// A `<file>::<name>` that matches nothing resolves to the only symbol with that name,
-/// with a note; with several, or none, the error lists what to pass.
+/// with a note; with several, or none, or when the first segment is not a file, the
+/// error lists what to pass.
 pub fn resolve(g: &Graph, query: &str) -> Result<Resolved> {
     let query = query.trim();
     if query.is_empty() {
@@ -53,11 +54,7 @@ pub fn resolve(g: &Graph, query: &str) -> Result<Resolved> {
 pub fn strict(g: &Graph, query: &str) -> Result<usize> {
     let found = resolve(g, query)?;
     if found.note.is_some() {
-        bail!(
-            "no node matches `{}`; did you mean: {}",
-            query.trim(),
-            g.nodes[found.node].id
-        );
+        bail!("{}", did_you_mean(g, query.trim(), &[found.node]));
     }
     Ok(found.node)
 }
@@ -76,39 +73,65 @@ fn named(g: &Graph, query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `<place>::<name>` with no such node: the symbol called `name`, wherever it is.
+/// `<place>::<name>` with no such node: the symbol called `name`, wherever it is, when
+/// `place` is a file (or empty). Any other `place` is an owner (`Client::run`): the
+/// same name under another owner is another symbol, so it is only suggested.
 fn relocated(g: &Graph, query: &str) -> Result<Resolved> {
     let Some((place, name)) = query.split_once("::") else {
         bail!("no node matches `{query}`; use search_symbols to find valid ids");
     };
-    let mut cands = symbols_named(g, name);
-    // A member given without its owner (`<file>::run` for `<file>::Server::run`).
-    let in_place = cands.iter().any(|&i| g.nodes[i].file == place);
-    if in_place {
-        cands.retain(|&i| g.nodes[i].file == place);
+    if query.ends_with("::") {
+        bail!("malformed id `{query}`: no name after `::`; pass `<file>::<name>` or a file path");
     }
-    match cands.len() {
-        0 => bail!("{}", missing(g, query, place, name)),
-        1 => {
-            let id = &g.nodes[cands[0]].id;
-            let note = if in_place {
+    let mut cands = symbols_named(g, name);
+    // The file given by the end of its path, or a member given without its owner
+    // (`<file>::run` for `<file>::Server::run`).
+    let in_place = cands.iter().any(|&i| is_file(place, &g.nodes[i].file));
+    if in_place {
+        cands.retain(|&i| is_file(place, &g.nodes[i].file));
+    }
+    match cands[..] {
+        [] => bail!("{}", missing(g, query, place, name)),
+        [node] if place.is_empty() || is_path(g, place) => {
+            let id = &g.nodes[node].id;
+            let note = if in_place || place.is_empty() {
                 format!("resolved to {id}")
             } else {
                 format!("resolved to {id} (not in {place})")
             };
             Ok(Resolved {
-                node: cands[0],
+                node,
                 note: Some(note),
             })
         }
         _ => {
             cands.sort_by_key(|&i| (path_distance(place, &g.nodes[i].file), &g.nodes[i].id));
-            bail!(
-                "no node matches `{query}`; did you mean:\n{}",
-                id_list(g, &cands)
-            )
+            bail!("{}", did_you_mean(g, query, &cands))
         }
     }
+}
+
+/// Whether `place` names `file`: its path, or the end of it from a directory boundary.
+fn is_file(place: &str, file: &str) -> bool {
+    file.strip_suffix(place)
+        .is_some_and(|dirs| !place.is_empty() && (dirs.is_empty() || dirs.ends_with('/')))
+}
+
+/// Whether the first segment of an id is a file path rather than the owner of a member:
+/// an indexed file, or something with a directory or a file extension.
+fn is_path(g: &Graph, place: &str) -> bool {
+    g.by_file.contains_key(place)
+        || place.contains('/')
+        || std::path::Path::new(place).extension().is_some()
+}
+
+/// The error that names the symbols a reference may have meant.
+fn did_you_mean(g: &Graph, query: &str, cands: &[usize]) -> String {
+    let sep = if cands.len() == 1 { " " } else { "\n" };
+    format!(
+        "no node matches `{query}`; did you mean:{sep}{}",
+        id_list(g, cands)
+    )
 }
 
 /// Symbols (not files) called `name`, which may be qualified (`Server::run`).
@@ -302,6 +325,69 @@ mod tests {
             found.note.as_deref(),
             Some("resolved to b.rs::Client::run (not in a.rs)")
         );
+    }
+
+    #[test]
+    fn the_note_names_the_file_given_only_when_the_symbol_is_elsewhere() {
+        let g = graph(&["src/types.ts", "src/use.ts", "src/use.ts::isFixed"]);
+        // The end of the right file's path, or no file at all: nothing to deny.
+        for query in ["use.ts::isFixed", "::isFixed"] {
+            let found = resolve(&g, query).unwrap();
+            assert_eq!(found.node, 2, "{query}");
+            assert_eq!(
+                found.note.as_deref(),
+                Some("resolved to src/use.ts::isFixed"),
+                "{query}"
+            );
+        }
+        // Not a path boundary: another file.
+        let found = resolve(&g, "se.ts::isFixed").unwrap();
+        assert_eq!(
+            found.note.as_deref(),
+            Some("resolved to src/use.ts::isFixed (not in se.ts)")
+        );
+    }
+
+    #[test]
+    fn an_owner_that_is_not_a_file_is_only_suggested() {
+        let g = graph(&[
+            "src/mcp.rs",
+            "src/mcp.rs::Server::run_tool",
+            "src/output.rs::fit_value",
+            "a.rs::Left::load",
+            "b.rs::Right::load",
+        ]);
+        // The method of another type, or of a crate, is not this symbol moved.
+        assert_eq!(
+            error(&g, "Client::run_tool"),
+            "no node matches `Client::run_tool`; did you mean: src/mcp.rs::Server::run_tool"
+        );
+        assert_eq!(
+            error(&g, "serde_json::fit_value"),
+            "no node matches `serde_json::fit_value`; did you mean: src/output.rs::fit_value"
+        );
+        assert_eq!(
+            error(&g, "Middle::load"),
+            "no node matches `Middle::load`; did you mean:\na.rs::Left::load\nb.rs::Right::load"
+        );
+        // A directory or an extension makes the first segment a path, indexed or not.
+        for place in ["src/mcp.rs", "lib/gone", "gone.rs"] {
+            let found = resolve(&g, &format!("{place}::fit_value")).unwrap();
+            assert_eq!(found.node, 2, "{place}");
+        }
+    }
+
+    #[test]
+    fn an_id_without_a_name_is_malformed() {
+        let g = graph(&["src/types.ts", "src/types.ts::Machine"]);
+        for query in ["src/types.ts::", "src/types.ts::Machine::", "::"] {
+            assert_eq!(
+                error(&g, query),
+                format!(
+                    "malformed id `{query}`: no name after `::`; pass `<file>::<name>` or a file path"
+                )
+            );
+        }
     }
 
     #[test]

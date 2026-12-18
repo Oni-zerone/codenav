@@ -238,7 +238,10 @@ not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths`
 - with several symbols of that name, fail with `did you mean:` and their ids, nearest file first;
 - when the file exists and the name is defined nowhere, fail with the closest names in that file.
 
-`explore` seeds and `file_outline` do not redirect: their error names the symbol found.
+Only a file is replaced: when the first segment is the owner of a member (`Client::run` when the
+only `run` is `Server::run`), the same name under another owner is another symbol, and the error
+suggests it with `did you mean:`. `explore` seeds and `file_outline` do not redirect either: their
+error names the symbol found.
 
 ## Client configuration
 

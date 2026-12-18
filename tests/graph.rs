@@ -3401,6 +3401,116 @@ fn an_id_with_the_wrong_file_resolves_with_a_note() {
     assert_eq!(paths["paths"].as_array().unwrap().len(), 1, "{paths}");
 }
 
+/// `shared` of `src/core.ts` called from forty files: answers about it exceed a small
+/// budget. `src/types.ts` does not define it.
+fn crowded_repo(name: &str) -> TempRepo {
+    let mut files = vec![
+        (
+            "src/types.ts".to_string(),
+            "export type Id = string\n".to_string(),
+        ),
+        (
+            "src/core.ts".to_string(),
+            "export function shared() { return 1 }\n".to_string(),
+        ),
+    ];
+    for i in 0..40 {
+        files.push((
+            format!("src/area{}/caller{i}.ts", i % 4),
+            format!(
+                "import {{ shared }} from \"../core\";\n\
+                 export function caller{i}() {{ return shared() }}\n"
+            ),
+        ));
+    }
+    let files: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    TempRepo::new(name, &files)
+}
+
+#[test]
+fn a_cut_answer_keeps_the_resolution_note_first() {
+    let repo = crowded_repo("relocated-cut");
+    let note = "note: resolved to src/core.ts::shared (not in src/types.ts)";
+    let cut = |tool: &str, id: &str| {
+        let (ok, text) = tool_text_in(&repo.0, tool, json!({ "id": id, "token_budget": 300 }));
+        assert!(ok, "{tool}: {text}");
+        assert!(text.starts_with("[!] TRUNCATED: showing"), "{tool}: {text}");
+        text
+    };
+
+    // With and without a summary for long answers: the note is the first line shown.
+    for tool in ["impact_analysis", "get_neighbors", "get_symbol"] {
+        let text = cut(tool, "src/types.ts::shared");
+        assert_eq!(text.lines().nth(1), Some(note), "{tool}: {text}");
+    }
+
+    // The summary keeps its own note and its data: the answer for the right id, after
+    // the resolution note.
+    let wrong = cut("impact_analysis", "src/types.ts::shared");
+    let right = cut("impact_analysis", "src/core.ts::shared");
+    let shown = |text: &str| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
+    let (wrong, right) = (shown(&wrong), shown(&right));
+    assert!(wrong[1].starts_with("target:"), "{wrong:?}");
+    assert!(
+        wrong.iter().any(|l| l.starts_with("note: summary first")),
+        "{wrong:?}"
+    );
+    assert!(wrong.len() > 5, "{wrong:?}");
+    // The same lines as the right id, as far as the budget goes after the note.
+    assert_eq!(wrong[1..], right[..wrong.len() - 1], "{wrong:?}\n{right:?}");
+}
+
+#[test]
+fn an_owner_that_is_not_a_file_is_suggested_not_resolved() {
+    let repo = TempRepo::new(
+        "relocated-owner",
+        &[(
+            "src/server.ts",
+            "export class Server {\n  run() { return 1 }\n}\n".into(),
+        )],
+    );
+    for (tool, args) in id_tools("Client::run") {
+        // The other end of a path does not exist here: the unknown id fails first or alone.
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        if tool != "find_paths" {
+            assert!(
+                text.contains(
+                    "no node matches `Client::run`; did you mean: src/server.ts::Server::run"
+                ),
+                "{tool}: {text}"
+            );
+        }
+    }
+    // The member without its owner, in the file given, still resolves.
+    let v = json_in(&repo, "get_symbol", json!({ "id": "src/server.ts::run" }));
+    assert_eq!(v["note"], "resolved to src/server.ts::Server::run", "{v}");
+    assert_eq!(v["id"], "src/server.ts::Server::run", "{v}");
+}
+
+#[test]
+fn notes_do_not_deny_the_file_the_symbol_is_in() {
+    let repo = relocation_repo("relocated-tail");
+    for id in ["use.ts::isFixed", "::isFixed"] {
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!(v["note"], "resolved to src/use.ts::isFixed", "{id}: {v}");
+    }
+}
+
+#[test]
+fn an_id_without_a_name_is_refused_as_malformed() {
+    let repo = relocation_repo("malformed");
+    for (tool, args) in id_tools("src/types.ts::") {
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        assert!(
+            text.contains("malformed id `src/types.ts::`: no name after `::`"),
+            "{tool}: {text}"
+        );
+        assert!(!text.contains("closest names"), "{tool}: {text}");
+    }
+}
+
 #[test]
 fn right_ids_and_bare_names_resolve_without_a_note() {
     let repo = relocation_repo("unrelocated");
