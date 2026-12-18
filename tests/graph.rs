@@ -2948,15 +2948,21 @@ fn every_structured_tool_respects_token_budget() {
         let (ok, text) = tool_text_in(repo, name, args.clone());
         assert!(ok, "{name}: {text}");
         let text = text.trim_end();
+        // Small outputs may fit, up to the soft margin; the others must announce the cut
+        // and stay within the budget itself.
+        let Some(notice) = text.lines().find(|l| l.starts_with("[!] TRUNCATED")) else {
+            assert!(
+                text.len() <= 200 * 3 * 5 / 4,
+                "{name}: {} bytes\n{text}",
+                text.len()
+            );
+            continue;
+        };
         assert!(
             text.len() <= 200 * 3,
             "{name}: {} bytes\n{text}",
             text.len()
         );
-        // Small outputs may fit; the others must announce the cut.
-        let Some(notice) = text.lines().find(|l| l.starts_with("[!] TRUNCATED")) else {
-            continue;
-        };
         truncated += 1;
 
         // The suggested budget really shows everything.
@@ -2977,6 +2983,71 @@ fn every_structured_tool_respects_token_budget() {
         truncated >= 6,
         "only {truncated} tools were cut at a 200-token budget"
     );
+}
+
+/// The budget is soft: an answer up to 25% over it comes back whole, a longer one is cut.
+#[test]
+fn near_miss_results_are_returned_whole() {
+    // An outline and a line range that are both about 15% over the default budget.
+    let handlers: String = (0..67)
+        .map(|i| format!("def handler_{i}(request):\n    return request\n\n"))
+        .collect();
+    let totals: String = (0..150)
+        .map(|i| format!("total_{i:03} = add(first_{i:03}, second_{i:03})\n"))
+        .collect();
+    let repo = TempRepo::new(
+        "soft-budget",
+        &[("handlers.py", handlers), ("totals.py", totals)],
+    );
+    let run = |name: &str, mut args: Value, budget: Option<usize>| {
+        if let Some(b) = budget {
+            args["token_budget"] = json!(b);
+        }
+        let (ok, text) = tool_text_in(&repo.0, name, args);
+        assert!(ok, "{name}: {text}");
+        text.trim_end().to_string()
+    };
+    let calls = [
+        ("file_outline", json!({ "path": "handlers.py" })),
+        (
+            "read_code",
+            json!({ "file": "totals.py", "start_line": 1, "end_line": 150 }),
+        ),
+    ];
+    for (name, args) in calls {
+        let full = run(name, args.clone(), Some(100_000));
+        // With the default budget: over it, within the margin, whole.
+        assert!(
+            full.len() > 2000 * 3 && full.len() <= 2000 * 3 * 5 / 4,
+            "{name}: {} bytes",
+            full.len()
+        );
+        assert_eq!(run(name, args.clone(), None), full, "{name}");
+        // The near misses of the issue: 6%, 10%, 12% and 21% over the budget.
+        for percent in [6, 10, 12, 21] {
+            let budget = full.len() * 100 / (100 + percent) / 3;
+            assert!(full.len() > budget * 3);
+            assert_eq!(
+                run(name, args.clone(), Some(budget)),
+                full,
+                "{name} {percent}%"
+            );
+        }
+        // 30% over: cut within the budget, with the notice and a budget that shows all.
+        let budget = full.len() * 100 / 130 / 3;
+        let cut = run(name, args.clone(), Some(budget));
+        let notice = cut.lines().find(|l| l.starts_with("[!] TRUNCATED"));
+        let notice = notice.unwrap_or_else(|| panic!("{name}: not cut\n{cut}"));
+        assert!(cut.len() <= budget * 3, "{name}: {} bytes", cut.len());
+        let suggested = format!("token_budget={} would show all", full.len().div_ceil(3));
+        assert!(notice.contains(&suggested), "{name}: {notice}");
+        // A structured answer names the section the cut fell in.
+        assert_eq!(
+            notice.contains("; cut: symbols ("),
+            name == "file_outline",
+            "{name}: {notice}"
+        );
+    }
 }
 
 #[test]

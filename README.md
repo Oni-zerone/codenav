@@ -171,9 +171,13 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `reindex` | Rebuilds the graph from scratch (reads every file again) |
 
 Every tool returning structured data answers by default in **compact text** (YAML-like, without
-quotes or braces) cut to `token_budget` (default 2000, from 200 to 100000). When the output is
-cut, the first line says so and gives the `token_budget` needed to see everything, plus a hint to
-narrow the request. With `format: "json"` you get the full JSON result instead, with no budget.
+quotes or braces) cut to `token_budget` (default 2000, from 200 to 100000). The budget is soft: an
+output up to 25% over it is returned whole, since asking again for the last few lines would cost
+more than the cut saves (the 100000 maximum stays a hard limit). When the output is cut, the first
+line says so and gives the `token_budget` needed to see everything, plus a hint to narrow the
+request. A cut drops whole trailing sections of the result where it can, and the notice names what
+was left out (`; cut: indirect, tests`). With `format: "json"` you get the full JSON result
+instead, with no budget.
 
 ### Synonyms in `explore` (optional)
 
