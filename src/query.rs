@@ -686,8 +686,7 @@ fn outline_entry(g: &Graph, file: usize, i: usize, detail: Detail) -> Value {
             v["doc"] = json!(doc);
         }
     } else {
-        let python = g.nodes[file].lang == Some(Lang::Python);
-        v["signature"] = json!(short_signature(&n.signature, n.kind, python));
+        v["signature"] = json!(short_signature(&n.signature, n.kind, g.nodes[file].lang));
     }
     v
 }
@@ -695,9 +694,9 @@ fn outline_entry(g: &Graph, file: usize, i: usize, detail: Detail) -> Value {
 /// `sig` without the body a one-line definition carries, clipped to
 /// `OUTLINE_SIGNATURE_MAX`: a function's ends with its parameters and return type. A
 /// final `;` goes too: it says nothing, and it keeps the entry from fitting on one line.
-fn short_signature(sig: &str, kind: SymKind, python: bool) -> String {
+fn short_signature(sig: &str, kind: SymKind, lang: Option<Lang>) -> String {
     let sig = if matches!(kind, SymKind::Function | SymKind::Method) {
-        without_body(sig, python)
+        without_body(sig, lang)
     } else {
         sig
     };
@@ -709,15 +708,16 @@ fn short_signature(sig: &str, kind: SymKind, python: bool) -> String {
 /// first `{` that does not open a type, `=>`, ` = ` (or Python's `:`) outside brackets
 /// and generics. Without a parameter list (`x => x + 1`) only at `=>`. String literals
 /// are skipped.
-fn without_body(sig: &str, python: bool) -> &str {
-    let params_end = params_start(sig).and_then(|p| closing_paren(sig, p));
+fn without_body(sig: &str, lang: Option<Lang>) -> &str {
+    let lifetimes = lang == Some(Lang::Rust);
+    let params_end = params_start(sig, lifetimes).and_then(|p| closing_paren(sig, p, lifetimes));
     let (from, markers): (usize, &[&str]) = match params_end {
-        Some(end) if python => (end, &["{", "=>", " = ", ":"]),
+        Some(end) if lang == Some(Lang::Python) => (end, &["{", "=>", " = ", ":"]),
         Some(end) => (end, &["{", "=>", " = "]),
         None => (0, &["=>"]),
     };
     let mut nesting = Nesting::default();
-    for (i, c) in code_chars(&sig[from..]) {
+    for (i, c) in code_chars(&sig[from..], lifetimes) {
         let (before, rest) = sig.split_at(from + i);
         let body = markers.iter().any(|m| rest.starts_with(m)) && !(c == '{' && opens_type(before));
         if nesting.is_top() && body {
@@ -730,9 +730,9 @@ fn without_body(sig: &str, python: bool) -> &str {
 
 /// Where the parameter list of `sig` opens: its first `(` outside generics
 /// (`<T extends (a: number) => R>(fn: T)`), unless an `=>` comes first (`x => (x)`).
-fn params_start(sig: &str) -> Option<usize> {
+fn params_start(sig: &str, lifetimes: bool) -> Option<usize> {
     let mut nesting = Nesting::default();
-    for (i, c) in code_chars(sig) {
+    for (i, c) in code_chars(sig, lifetimes) {
         if nesting.is_top() {
             if c == '(' {
                 return Some(i);
@@ -747,9 +747,9 @@ fn params_start(sig: &str) -> Option<usize> {
 }
 
 /// The index just past the parenthesis that closes the one at `open`.
-fn closing_paren(s: &str, open: usize) -> Option<usize> {
+fn closing_paren(s: &str, open: usize, lifetimes: bool) -> Option<usize> {
     let mut depth = 0usize;
-    for (i, c) in code_chars(&s[open..]) {
+    for (i, c) in code_chars(&s[open..], lifetimes) {
         match c {
             '(' => depth += 1,
             ')' => {
@@ -800,16 +800,17 @@ fn opens_type(before: &str) -> bool {
     before.ends_with([':', '<', '|', '&', ',']) || matches!(word, "struct" | "interface")
 }
 
-/// The characters of `s` outside string literals, with their index. A `'` followed by a
-/// name that no `'` closes is a Rust lifetime (`&'a str`), not a string.
-fn code_chars(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+/// The characters of `s` outside string literals, with their index. With `lifetimes`
+/// (Rust), a `'` followed by a name that no `'` closes is a lifetime (`&'a str`), not a
+/// string; elsewhere `'` always opens one (`'utf-8'`).
+fn code_chars(s: &str, lifetimes: bool) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut chars = s.char_indices();
     std::iter::from_fn(move || {
         loop {
             let (i, c) = chars.next()?;
             let quote = match c {
                 '"' | '`' => c,
-                '\'' if !is_lifetime(&s[i + 1..]) => c,
+                '\'' if !(lifetimes && is_lifetime(&s[i + 1..])) => c,
                 _ => return Some((i, c)),
             };
             while let Some((_, c)) = chars.next() {
@@ -1770,7 +1771,7 @@ mod tests {
 
     #[test]
     fn outline_signatures_stop_where_the_body_starts() {
-        let function = |sig: &str| short_signature(sig, SymKind::Function, false);
+        let function = |sig: &str| short_signature(sig, SymKind::Function, None);
         let cases = [
             // Arrow functions, also with function types in the parameters and the result.
             (
@@ -1831,14 +1832,6 @@ mod tests {
                 "genericArrow = <T extends (a: number) => string>(fn: T, x: number): string",
             ),
             (
-                "fn iter(&self) -> impl Iterator<Item = u8> + '_ { self.0.iter() }",
-                "fn iter(&self) -> impl Iterator<Item = u8> + '_",
-            ),
-            (
-                "fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str { x }",
-                "fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str",
-            ),
-            (
                 "on = (m: Map<string, () => void>): void => m.clear()",
                 "on = (m: Map<string, () => void>): void",
             ),
@@ -1855,14 +1848,39 @@ mod tests {
         for (sig, short) in cases {
             assert_eq!(function(sig), short, "{sig}");
         }
-        let python = |sig: &str| short_signature(sig, SymKind::Method, true);
+        // Lifetimes are not strings in Rust; elsewhere `'` always opens a string, even
+        // before a word and a non-word character (`'utf-8'`).
+        let rust = |sig: &str| short_signature(sig, SymKind::Function, Some(Lang::Rust));
+        assert_eq!(
+            rust("fn iter(&self) -> impl Iterator<Item = u8> + '_ { self.0.iter() }"),
+            "fn iter(&self) -> impl Iterator<Item = u8> + '_"
+        );
+        assert_eq!(
+            rust("fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str { x }"),
+            "fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str"
+        );
+        let typescript =
+            |sig: &str| short_signature(sig, SymKind::Function, Some(Lang::TypeScript));
+        assert_eq!(
+            typescript("function setMode(mode: 'read-only' | 'edit') { return mode; }"),
+            "function setMode(mode: 'read-only' | 'edit')"
+        );
+        assert_eq!(
+            typescript("function contentType(type = 'text/plain'): string { return type; }"),
+            "function contentType(type = 'text/plain'): string"
+        );
+        let python = |sig: &str| short_signature(sig, SymKind::Method, Some(Lang::Python));
         assert_eq!(
             python("def f(x: int) -> int: return x"),
             "def f(x: int) -> int"
         );
         assert_eq!(python("def g(a=(1, 2)):"), "def g(a=(1, 2))");
+        assert_eq!(
+            python("def load(path, encoding='utf-8'): return open(path, encoding=encoding)"),
+            "def load(path, encoding='utf-8')"
+        );
         // Not a function: only the final `;` and the width go.
-        let constant = |sig: &str| short_signature(sig, SymKind::Constant, false);
+        let constant = |sig: &str| short_signature(sig, SymKind::Constant, None);
         assert_eq!(constant("const X: &str = \"a\";"), "const X: &str = \"a\"");
         let long = format!("TABLE = [{}]", "1, ".repeat(60));
         let clipped = constant(&long);
