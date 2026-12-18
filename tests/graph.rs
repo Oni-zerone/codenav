@@ -2783,7 +2783,8 @@ fn runtime_globals_are_nodes_and_explore_starts_from_their_users() {
         assert!(seeds.contains(&format!("::{user}")), "{seeds}");
     }
     // `session` alone (in `sessionStorage`) no longer pulls in the session state names.
-    for unrelated in ["sessionState", "SessionState", "SessionUserState"] {
+    // `SessionState` comes back through its field until fields weigh less (#66).
+    for unrelated in ["sessionState", "SessionUserState"] {
         assert!(
             !seeds.contains(&format!("::{unrelated},"))
                 && !seeds.ends_with(&format!("::{unrelated}")),
@@ -3185,7 +3186,8 @@ fn outline_text(repo: &TempRepo, path: &str, detail: Option<&str>) -> String {
 #[test]
 fn file_outline_names_symbols_relative_to_the_file() {
     let repo = outline_fixture("outline-names");
-    let text = outline_text(&repo, "src/shapes.ts", None);
+    // Asked for: with a line per field the default is cut to the size of the file (#66).
+    let text = outline_text(&repo, "src/shapes.ts", Some("signatures"));
     // The path is written in the header and in the line saying how ids are made, not
     // once per symbol; the other files keep their paths.
     assert!(
@@ -3209,7 +3211,7 @@ fn file_outline_names_symbols_relative_to_the_file() {
     let (ok, json_text) = tool_text_in(
         &repo.0,
         "file_outline",
-        json!({ "path": "src/shapes.ts", "format": "json" }),
+        json!({ "path": "src/shapes.ts", "detail": "signatures", "format": "json" }),
     );
     assert!(ok, "{json_text}");
     let v: Value = serde_json::from_str(&json_text).unwrap();
@@ -3219,11 +3221,25 @@ fn file_outline_names_symbols_relative_to_the_file() {
         (&polygon["name"], &polygon["kind"]),
         (&json!("Polygon"), &json!("class"))
     );
-    assert_eq!(polygon["members"][3]["name"], "Polygon::moved");
-    assert!(
-        polygon.get("id").is_none() && v.get("note").is_none(),
-        "{v}"
+    // Its fields and its methods, in source order.
+    let members: Vec<&str> = polygon["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "Polygon::name",
+            "Polygon::points",
+            "Polygon::constructor",
+            "Polygon::corners",
+            "Polygon::area",
+            "Polygon::moved"
+        ]
     );
+    assert!(polygon.get("id").is_none(), "{v}");
 }
 
 #[test]
@@ -3231,10 +3247,10 @@ fn file_outline_detail_levels_and_short_signatures() {
     let repo = outline_fixture("outline-detail");
     // Signatures (the default) stop before the body of one-line definitions and
     // leave the docs out.
-    let signatures = outline_text(&repo, "src/shapes.ts", None);
+    let signatures = outline_text(&repo, "src/shapes.ts", Some("signatures"));
     assert_eq!(
-        outline_text(&repo, "src/shapes.ts", Some("signatures")),
-        signatures
+        outline_text(&repo, "src/render.ts", Some("signatures")),
+        outline_text(&repo, "src/render.ts", None)
     );
     for line in [
         "  - name: circleArea; kind: function; lines: 7-7; signature: circleArea = (r: number): number",
@@ -3246,7 +3262,7 @@ fn file_outline_detail_levels_and_short_signatures() {
             "{line}\n{signatures}"
         );
     }
-    for body in ["square(r)", "reduce(", "this.points", "white", "doc:"] {
+    for body in ["square(r)", "reduce(", "this.points", "doc:"] {
         assert!(!signatures.contains(body), "{body}\n{signatures}");
     }
     // A long constant is clipped at a fixed width.
@@ -3254,7 +3270,10 @@ fn file_outline_detail_levels_and_short_signatures() {
         .lines()
         .find(|l| l.contains("signature: PALETTE = {"))
         .unwrap();
-    assert!(palette.ends_with('…'), "{palette}");
+    assert!(
+        palette.ends_with('…') && !palette.contains("white"),
+        "{palette}"
+    );
 
     // Names: no signatures.
     let names = outline_text(&repo, "src/shapes.ts", Some("names"));
@@ -3402,10 +3421,9 @@ fn file_outline_is_never_larger_than_a_small_file() {
         "{v}"
     );
     assert_eq!(v["imported_by"], json!(["src/shapes.ts"]), "{v}");
-    // Files larger than their outline get no note.
-    for path in ["src/render.ts", "src/shapes.ts"] {
-        assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
-    }
+    // Files larger than their outline get no note (`src/shapes.ts` gets one only until its
+    // fields are listed on one line, #66).
+    assert!(!outline_text(&repo, "src/render.ts", None).contains("note:"));
 }
 
 #[test]
@@ -4279,16 +4297,83 @@ fn find_usages_counts_constructor_parameter_properties_as_fields() {
 }
 
 #[test]
+fn impact_analysis_starts_from_a_field() {
+    let repo = usages_repo("field-impact");
+    let impact = |id: &str| {
+        let (ok, text) = tool_text_in(&repo.0, "impact_analysis", json!({ "id": id }));
+        assert!(ok, "{text}");
+        text
+    };
+    let still = impact("src/types.ts::Machine::still");
+    assert!(
+        still.contains("build (function) via written_by [depth 1, inferred]")
+            && still.contains("isFixed (function) via read_by [depth 1, inferred]")
+            && still.contains("affected_symbols: 2"),
+        "{still}"
+    );
+    let key = impact("src/types.ts::SHEETS::pullup_bar");
+    assert!(
+        key.contains("barSheet (function) via read_by [depth 1]")
+            && key.contains("affected_symbols: 1"),
+        "{key}"
+    );
+}
+
+#[test]
+fn audit_edges_lists_field_accesses() {
+    let repo = usages_repo("field-audit");
+    let audit = |confidence: &str| {
+        let (ok, text) = tool_text_in(
+            &repo.0,
+            "audit_edges",
+            json!({ "confidence": confidence, "edge_kinds": ["reads", "writes"], "format": "json" }),
+        );
+        assert!(ok, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let inferred = audit("inferred");
+    assert_eq!(
+        inferred["totals_by_kind"]["reads"],
+        json!({ "exact": 1, "inferred": 1 }),
+        "{inferred:#}"
+    );
+    assert_eq!(
+        inferred["by_file"],
+        json!({ "src/use.ts": [
+            "L2 isFixed reads → src/types.ts::Machine::still",
+            "L4 build writes → src/types.ts::Machine::name",
+            "L4 build writes → src/types.ts::Machine::still"
+        ] })
+    );
+    assert_eq!(
+        audit("exact")["by_file"],
+        json!({ "src/use.ts": ["L3 barSheet reads → src/types.ts::SHEETS::pullup_bar"] })
+    );
+}
+
+#[test]
 fn explore_points_to_find_usages_for_members() {
     let repo = usages_repo("usages-explore");
     let (ok, text) = tool_text_in(
         &repo.0,
         "explore",
-        json!({ "question": "who reads the still field" }),
+        json!({ "question": "where are the waves" }),
     );
     assert!(!ok, "{text}");
     assert!(
-        text.contains("; \"still\" is used as a member, key or string: see find_usages"),
+        text.contains("; \"waves\" is used as a member, key or string: see find_usages"),
+        "{text}"
+    );
+    // A declared field is a starting point, with the code using it.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "explore",
+        json!({ "question": "who reads the still field" }),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("seeds: src/types.ts::Machine::still")
+            && text.contains("read_by ← src/use.ts::isFixed (inferred)"),
         "{text}"
     );
     // A question naming nothing used anywhere gets no pointer.
@@ -4325,12 +4410,19 @@ fn find_usages_reads_the_files_as_they_are_now() {
 #[test]
 fn search_symbols_points_to_find_usages_for_members() {
     let repo = usages_repo("usages-search");
-    let (ok, text) = tool_text_in(&repo.0, "search_symbols", json!({ "query": "still" }));
+    let (ok, text) = tool_text_in(&repo.0, "search_symbols", json!({ "query": "waves" }));
     assert!(ok, "{text}");
     assert!(
         text.contains(
-            "note: no symbol named \"still\"; no matches; \"still\" is used as a member, key or string: see find_usages"
+            "note: no symbol named \"waves\"; no matches; \"waves\" is used as a member, key or string: see find_usages"
         ),
+        "{text}"
+    );
+    // A declared field is found.
+    let (ok, text) = tool_text_in(&repo.0, "search_symbols", json!({ "query": "still" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("src/types.ts::Machine::still") && !text.contains("find_usages"),
         "{text}"
     );
     // A name used nowhere gets no pointer.

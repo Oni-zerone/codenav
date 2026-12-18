@@ -26,6 +26,8 @@ use crate::lang::Lang;
 use crate::packages::{self, PackageKind};
 use crate::vcs;
 
+mod fields;
+
 /// Project-specific exclusions, same syntax as `.gitignore`.
 pub const IGNORE_FILE: &str = ".codenavignore";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -621,10 +623,11 @@ struct Builder<'a> {
     dirname_ids: HashMap<String, u32>,
     /// node (definition or file) -> byte ranges of the definitions nested directly in it
     child_ranges: FastMap<usize, Vec<(usize, usize)>>,
-    /// file index -> name or qualifier -> byte offsets of the refs using it
-    /// file index -> (byte, name or qualifier) of its refs, sorted by byte; built on
-    /// first use (only files with common-method calls need it)
+    /// file index -> (byte, name or qualifier) of its refs that name a type, sorted by byte;
+    /// built on first use
     mentions: Vec<std::cell::OnceCell<Vec<(usize, &'a str)>>>,
+    /// The names of the types in the repository, and `Self`.
+    type_names: FastSet<&'a str>,
     /// local npm packages: name -> index in `packages`, entry file
     npm_packages: HashMap<String, (usize, Option<usize>)>,
     /// local crates: name -> (module root directory, lib file)
@@ -655,6 +658,7 @@ struct Builder<'a> {
     /// JS/TS file index -> names imported from sources we cannot resolve to a repo file
     /// (workspace packages, tsconfig paths, npm packages).
     unresolved_imports: Vec<HashSet<String>>,
+    fields: fields::Fields<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -695,17 +699,20 @@ impl<'a> Builder<'a> {
             def_parents: Vec::new(),
             child_ranges: FastMap::default(),
             mentions: Vec::new(),
+            type_names: FastSet::default(),
             npm_packages: HashMap::new(),
             crates: HashMap::new(),
             packages: packages::from_manifests(root, manifests),
             script_files: HashSet::new(),
             reexports: HashMap::new(),
             unresolved_imports: Vec::new(),
+            fields: fields::Fields::default(),
         }
     }
 
     fn build(mut self) -> Graph {
         self.add_files_and_defs();
+        self.add_fields();
         self.map_packages();
         self.collect_imported_files();
         self.resolve_owners();
@@ -714,6 +721,7 @@ impl<'a> Builder<'a> {
         self.resolve_imports();
         self.resolve_impls();
         self.resolve_refs();
+        self.resolve_field_uses();
         self.graph.packages = self
             .packages
             .iter()
@@ -1452,9 +1460,16 @@ impl<'a> Builder<'a> {
         self.mentions = (0..self.facts.len())
             .map(|_| std::cell::OnceCell::new())
             .collect();
+        let defs = self.facts.iter().flat_map(|f| &f.defs);
+        self.type_names = defs
+            .filter(|d| d.kind.is_type())
+            .map(|d| d.name.as_str())
+            .chain(["Self"])
+            .collect();
     }
 
-    /// Names and qualifiers used in file `fi` within `range`, outside `excluded`.
+    /// Names and qualifiers used in file `fi` within `range`, outside `excluded`: only those
+    /// that some type has (and `Self`), as callers look for types.
     fn names_in<'s>(
         &'s self,
         fi: usize,
@@ -1463,12 +1478,14 @@ impl<'a> Builder<'a> {
     ) -> impl Iterator<Item = &'a str> + 's {
         let all = self.mentions[fi].get_or_init(|| {
             let f: &'a FileFacts = self.facts[fi];
-            let mut v: Vec<(usize, &'a str)> = Vec::with_capacity(f.refs.len());
+            let mut v: Vec<(usize, &'a str)> = Vec::new();
             for r in &f.refs {
-                v.push((r.byte, r.name.as_str()));
-                if let Some(q) = &r.qualifier {
-                    v.push((r.byte, q.as_str()));
-                }
+                let names = std::iter::once(&r.name).chain(&r.qualifier);
+                v.extend(
+                    names
+                        .filter(|n| self.type_names.contains(n.as_str()))
+                        .map(|n| (r.byte, n.as_str())),
+                );
             }
             v.sort_unstable();
             v
@@ -1500,6 +1517,12 @@ impl<'a> Builder<'a> {
                 continue;
             };
             file[i] = f;
+            // A file comes before what it contains.
+            if f < i {
+                (dir[i], krate[i]) = (dir[f], krate[f]);
+                (stem[i], dirname[i]) = (stem[f], dirname[f]);
+                continue;
+            }
             dir[i] = intern(&mut dirs, parent_dir(path));
             krate[i] = intern(&mut crates, crate_root(path));
             let mut parts = path.rsplit('/');
@@ -1554,13 +1577,7 @@ impl<'a> Builder<'a> {
         for fi in 0..self.facts.len() {
             let f = self.facts[fi];
             let is_js = f.lang.family() == Lang::JavaScript.family();
-            let imported: Vec<usize> = self
-                .imported
-                .get(&self.file_nodes[fi])
-                .map_or_else(Vec::new, |set| set.iter().copied().collect());
-            for &file in &imported {
-                self.imports_file[file] = true;
-            }
+            self.mark_imported_files(fi, true);
             for r in &f.refs {
                 if is_js
                     && r.kind == RefKind::Call
@@ -1602,9 +1619,19 @@ impl<'a> Builder<'a> {
                     self.add_edge(scope, t, kind, r.line, conf, Some(fi));
                 }
             }
-            for &file in &imported {
-                self.imports_file[file] = false;
-            }
+            self.mark_imported_files(fi, false);
+        }
+    }
+
+    /// Sets `imports_file` for the files that file `fi` imports.
+    fn mark_imported_files(&mut self, fi: usize, imported: bool) {
+        for &file in self
+            .imported
+            .get(&self.file_nodes[fi])
+            .into_iter()
+            .flatten()
+        {
+            self.imports_file[file] = imported;
         }
     }
 
@@ -1686,7 +1713,7 @@ impl<'a> Builder<'a> {
             all.iter()
                 .filter(|&&(n, elsewhere)| {
                     if self.node_file[n] == file_node {
-                        self.js_visible(fi, scope, n, r)
+                        self.js_visible(fi, scope, n, &r.name, false)
                     } else {
                         elsewhere
                     }
@@ -1696,7 +1723,7 @@ impl<'a> Builder<'a> {
         } else {
             all.iter()
                 .map(|&(n, _)| n)
-                .filter(|&n| self.js_visible(fi, scope, n, r))
+                .filter(|&n| self.js_visible(fi, scope, n, &r.name, true))
                 .collect()
         };
         drop(cache);
@@ -1810,26 +1837,8 @@ impl<'a> Builder<'a> {
             }
         };
 
-        let file_node = self.file_nodes[fi];
-        let (dir, krate) = (self.node_dir[file_node], self.node_crate[file_node]);
         let is_rust = self.facts[fi].lang == Lang::Rust;
-        // The nearest of: same file, an imported file (a unique hit there is exact), same
-        // directory, same Rust crate.
-        let tier_of = |n: usize| -> u8 {
-            let file = self.node_file[n];
-            if file == file_node {
-                0
-            } else if file != NONE && self.imports_file[file] {
-                1
-            } else if self.node_dir[n] == dir {
-                2
-            } else if is_rust && self.node_crate[n] == krate {
-                3
-            } else {
-                4
-            }
-        };
-        let tiers: Vec<u8> = cands.iter().map(|&n| tier_of(n)).collect();
+        let tiers: Vec<u8> = cands.iter().map(|&n| self.tier_of(file_node, n)).collect();
         let nearest = tiers.iter().copied().min().unwrap_or(4);
         if nearest < 4 {
             let hits: Vec<usize> = (0..cands.len())
@@ -1857,6 +1866,26 @@ impl<'a> Builder<'a> {
             1 => (cands, unique(false, false)),
             k if k <= MAX_AMBIGUOUS => (cands, Confidence::Ambiguous),
             _ => none,
+        }
+    }
+
+    /// How near definition `n` is to the file whose references are being resolved: 0 same
+    /// file, 1 a file it imports (a unique hit there is exact), 2 same directory, 3 same
+    /// Rust crate, 4 anywhere else.
+    fn tier_of(&self, file_node: usize, n: usize) -> u8 {
+        let file = self.node_file[n];
+        if file == file_node {
+            0
+        } else if file != NONE && self.imports_file[file] {
+            1
+        } else if self.node_dir[n] == self.node_dir[file_node] {
+            2
+        } else if self.lang_of_node[file_node] == Lang::Rust
+            && self.node_crate[n] == self.node_crate[file_node]
+        {
+            3
+        } else {
+            4
         }
     }
 
@@ -1896,14 +1925,14 @@ impl<'a> Builder<'a> {
     }
 
     /// JS/TS module scoping: can code in file `fi`, inside `scope`, see definition `n`
-    /// through reference `r`? In its own file a definition nested in a function is visible
-    /// only inside that function. From another file a top-level definition must be
-    /// exported and, for a bare name (`f()`, `new C()`, `x: T`), imported: from its file
-    /// (or a barrel re-exporting it), or from a source we cannot resolve; a plain script's
-    /// top-level definitions are globals. Members of classes and namespaces are reachable
-    /// through an instance or a qualifier, exported or not (instances escape).
-    fn js_visible(&self, fi: usize, scope: usize, n: usize, r: &extract::Ref) -> bool {
-        let bare = r.qualifier.is_none();
+    /// through a reference to `name`, `bare` or qualified (`x.name`)? In its own file
+    /// a definition nested in a function is visible only inside that function. From another
+    /// file a top-level definition must be exported and, for a bare name (`f()`, `new C()`,
+    /// `x: T`), imported: from its file (or a barrel re-exporting it), or from a source we
+    /// cannot resolve; a plain script's top-level definitions are globals. Members of
+    /// classes and namespaces are reachable through an instance or a qualifier, exported or
+    /// not (instances escape).
+    fn js_visible(&self, fi: usize, scope: usize, n: usize, name: &str, bare: bool) -> bool {
         let nodes = &self.graph.nodes;
         let Some(parent) = nodes[n].parent else {
             return true;
@@ -1924,7 +1953,7 @@ impl<'a> Builder<'a> {
             && parent_kind == SymKind::File
             && (self.script_files.contains(&file)
                 || (!self.hidden.contains(&n)
-                    && (self.imports_file[file] || self.unresolved_imports[fi].contains(&r.name))))
+                    && (self.imports_file[file] || self.unresolved_imports[fi].contains(name))))
     }
 
     /// `js_visible` for a qualified reference (`x.f()`) from another file than `n`'s.
@@ -2236,6 +2265,47 @@ pub(crate) mod tests {
         assert_eq!(comparable(&incremental), comparable(&full));
         assert!(full.by_id.contains_key("e.py::moved") && !full.by_id.contains_key("c.py::gone"));
         assert_eq!(cache.files.len(), 5, "removed files leave the cache");
+    }
+
+    #[test]
+    fn incremental_index_follows_fields_and_their_uses() {
+        let types = "export interface Machine { name: string; still: boolean }\n";
+        let uses = "import { Machine } from './types';\nimport { SHEETS } from './sheets';\n\
+                    export const fixed = (m: Machine) => m.still;\nexport const bar = () => SHEETS.bar;\n";
+        let repo = TempRepo::new(
+            "incremental-fields",
+            &[
+                ("types.ts", types),
+                ("sheets.ts", "export let SHEETS = { bar: 1 };\n"),
+                ("use.ts", uses),
+            ],
+        );
+        let opts = IndexOptions::default();
+        let mut cache = FactsCache::default();
+        index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+        let mut update = |path: &str, text: &str| -> Vec<String> {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(repo.0.join(path), text).unwrap();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{path}");
+            let reads = full.edges.iter().filter(|e| e.kind == EdgeKind::Reads);
+            reads.map(|e| full.nodes[e.to].id.clone()).collect()
+        };
+
+        let (still, bar) = ("types.ts::Machine::still", "sheets.ts::SHEETS::bar");
+        // The file declaring the field loses it, then has it back with another one above.
+        assert_eq!(
+            update("types.ts", "export interface Machine { name: string }\n"),
+            [bar]
+        );
+        let longer = types.replace("{ name", "{ id: string; name");
+        assert_eq!(update("types.ts", &longer), [still, bar]);
+        // The file using it reads another one.
+        assert_eq!(
+            update("use.ts", &uses.replace("m.still", "m.name")),
+            ["types.ts::Machine::name", bar]
+        );
     }
 
     #[test]

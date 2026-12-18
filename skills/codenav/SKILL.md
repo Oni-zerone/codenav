@@ -10,9 +10,10 @@ codenav indexes a repository into a graph and serves it over MCP. One graph quer
 many rounds of grep and file reads when the question is about how code relates. Answers are
 compact and cut to a token budget.
 
-Prefer it for questions about **structure**. Fields, object keys and string literals are not
-graph nodes, but `find_usages` finds them in TypeScript/JavaScript, Python and Rust and says
-which symbol each use is in. Keep using grep and plain reads for comments, partial strings,
+Prefer it for questions about **structure**. In TypeScript/JavaScript, Python and Rust the fields
+of types and the keys of constants are nodes too (`<file>::<Owner>::<field>`), and `find_usages`
+finds any field, object key or string literal by name and says which symbol each use is in. Keep
+using grep and plain reads for comments, partial strings,
 config files and languages it does not parse.
 
 ## Setup
@@ -77,7 +78,7 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | What does X depend on? | `get_neighbors` with `direction: "out"`, `depth: 2` |
 | How are A and B connected? | `find_paths` |
 | What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
-| What breaks if I change X? | `impact_analysis` |
+| What breaks if I change X? | `impact_analysis` (X can be a field: `<file>::<Owner>::<field>`) |
 | What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index, `path` for one directory, its tests included wherever they are); a large diff starts with changed and affected directories and the tests to run |
 | Which tests should I run? | `tests_for` |
 | Are there dependency cycles? | `find_cycles` (`level: "module"` for directories) |
@@ -124,7 +125,9 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   its lines, then the declaring symbols in `declared_in`. It matches by name only, so `x.name`
   counts whatever `x` is; pass `of` with the type or constant that declares the name to keep
   only the files that reference it. `search_symbols` and `explore` say so when a name they
-  cannot find is used as a member or key.
+  cannot find is used as a member or key. The `reads` and `writes` edges to a field are fewer but
+  surer: a use gets one only when the code around it names the type or constant declaring the
+  field.
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass

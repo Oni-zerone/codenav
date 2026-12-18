@@ -13,17 +13,18 @@ repo ──walk (.gitignore)──▶ tree-sitter parse (parallel) ──▶ fac
 ```
 
 - **Nodes**: files, symbols (`class`, `struct`, `enum`, `interface` = trait/protocol, `type`,
-  `function`, `method`, `module`, `constant`, `macro`), external packages (`ext:requests`) and, in
+  `function`, `method`, `module`, `constant`, `macro`), `field`s (fields of types and keys of
+  constants, in TypeScript/JavaScript, Python and Rust), external packages (`ext:requests`) and, in
   JS/TS, the runtime global APIs the code uses (`global:localStorage`, `global:fetch`,
   `document`, `window`, `navigator`, `sessionStorage`, `indexedDB`, `globalThis`, `process`), so
-  that "who uses localStorage" has an answer (`get_neighbors`, `explore`). The format also has
-  `field` (fields of types, keys of constants), which the indexer does not produce yet.
+  that "who uses localStorage" has an answer (`get_neighbors`, `explore`).
 - **Edges**: `contains`, `imports`, `calls`, `inherits` (extends/implements/conformance),
-  `references` (use of a type), and for fields `reads` and `writes` (not produced yet). Every
+  `references` (use of a type), and to a field `reads` and `writes`. Every
   edge has an occurrence count, the lines where it occurs (`call_sites` for calls, shown by
   `get_symbol`, `get_neighbors` and `explore`) and a confidence (`exact`, `inferred`,
   `ambiguous`).
-- **Stable, readable ids**: `src/graph.rs::Graph::load`, `py/app/models.py::User`.
+- **Stable, readable ids**: `src/graph.rs::Graph::load`, `py/app/models.py::User`,
+  `src/types.ts::Machine::still` (a field; nested keys follow: `src/theme.ts::COLORS::dark::ink`).
 
 Supported languages: **Rust, Python, TypeScript/TSX, JavaScript/JSX, Go, Swift**.
 
@@ -56,6 +57,19 @@ priority: same file → imported files → same directory → same crate (Rust) 
   nodes, and the identifiers using them become `references` edges (except those shadowed by a
   parameter or a local variable with the same name, and names inside `import`/`export`).
 
+A field is linked to the code using it, `reads` (accesses, destructuring, calls of a function in a
+field) or `writes` (assignments, object, dict and struct literal keys, Python keyword arguments),
+when the code says whose field it is:
+
+- `this.still` / `self.still`: the field of the type around, or of one it inherits from;
+- `SHEETS.pullup_bar`, `Color.Red`: the field of the type or constant with that name, unless a
+  parameter or local variable has it too;
+- `m.still`, `{ still: true }`: the type of the value is not known, so the field of the types
+  named by the code around (its annotations, constructors, and the fields of its class) that
+  declare `still`: `inferred` if there is one, `ambiguous` if they are two or three.
+
+With no such type there is no edge, and only `find_usages` finds the use.
+
 When the way the graph is extracted or resolved changes, indexes built by earlier versions are
 considered out of date and rebuilt automatically.
 
@@ -63,8 +77,8 @@ Every edge says how sure the link is (`confidence`):
 
 | Confidence | When |
 |---|---|
-| `exact` | containment and imports; a single candidate in the same file, in an imported file, or named by a qualifier (`self.foo()`, `Store::new()`, `store.New()`) |
-| `inferred` | a single candidate found by proximity (same directory or crate) or unique in the repository, or a unique method called on a value of unknown type (`x.save()`) |
+| `exact` | containment and imports; a single candidate in the same file, in an imported file, or named by a qualifier (`self.foo()`, `Store::new()`, `store.New()`, `SHEETS.bench`) |
+| `inferred` | a single candidate found by proximity (same directory or crate) or unique in the repository, or a unique method or field used on a value of unknown type (`x.save()`, `x.still`), or an inherited field |
 | `ambiguous` | one of several same-named candidates, or a common method on a value of unknown type: it may be a false positive |
 
 When the same relation occurs several times, one sure occurrence is enough to make it sure.
@@ -163,7 +177,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
 | `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string) |
-| `find_usages` | Where a name is used as a member or key, which are not graph nodes: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
+| `find_usages` | Where a name is used as a member or key, whatever declares it: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
 | `get_symbol` | Details of a node: signature, doc, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
@@ -185,8 +199,9 @@ instead, with no budget.
 
 ### Member usages (`find_usages`)
 
-Fields, object keys and string literals are not nodes of the graph. `find_usages` answers "who
-reads this field" or "where is this key used" with the enclosing symbol instead of raw lines:
+The graph links a field only to the code that names its owner. `find_usages` answers "who reads
+this field" or "where is this key used" for every use of the name, with the enclosing symbol
+instead of raw lines:
 
 ```
 codenav tool find_usages '{"name":"still","of":"Machine"}'
@@ -210,7 +225,7 @@ parameter properties, interface and type-literal properties, enum members, JSX a
 strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class attributes,
 strings) and Rust (fields, `.field` also inside macro arguments, struct literals and patterns,
 strings); Go and Swift files are not searched. A string literal counts only when it is exactly
-the name. When `search_symbols` or `explore` find no symbol for a name used as a member or key,
+the name. When `search_symbols` or `explore` find no node for a name used as a member or key,
 they point to `find_usages`.
 
 ### Synonyms in `explore` (optional)
@@ -321,9 +336,10 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 |---|---|
 | `src/lang.rs` | Supported languages, tree-sitter grammars and queries (the capture convention is documented at the top) |
 | `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
-| `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier (not in the graph yet) |
+| `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
+| `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
 | `src/usages.rs` | `find_usages`: member and key uses of a name (parsed on demand), grouped by enclosing symbol |
@@ -334,7 +350,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
 
 Adding a language: the grammar in `Cargo.toml`, a variant in `Lang`, a query following the
-capture convention in `lang.rs` (optionally a member query, for `find_usages`), and possibly
+capture convention in `lang.rs` (optionally a member query, for fields and `find_usages`), and possibly
 import resolution in `indexer.rs`.
 `codenav ast file.ext` helps to find the node names.
 
@@ -346,9 +362,9 @@ import resolution in `indexer.rs`.
   whole repository (about 17 ms for one file in a 360-file repository, 50 ms with 13k symbols, in
   the background); resolving only what a change affects would make it faster on large
   repositories.
-- Members (fields, object keys) are not graph nodes: `find_usages` finds them by name only, and
-  not in Go or Swift files. Member nodes with read/write edges would let `impact_analysis` start
-  from a field.
+- Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
+  Go or Swift; not for Python attributes only set in methods (`self.x = …`), Rust enum variants
+  and inline parameter types.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.

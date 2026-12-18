@@ -28,13 +28,14 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "codenav exposes a pre-built graph of this repository. \
 Nodes are files, symbols (classes, structs, interfaces/traits/protocols, functions, methods, ...) \
+with their fields (of types, and keys of constants: `<file>::<Owner>::<field>`), \
 external packages and JS/TS runtime globals (global:localStorage, global:fetch, ...: who uses them); \
-edges are contains, imports, calls, inherits and references. \
+edges are contains, imports, calls, inherits, references, and reads and writes of a field. \
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
-Fields, object keys and string literals are not nodes: find_usages lists where a name is used as \
-a member, key or string, by enclosing symbol (search_symbols points to it when that is the case). \
+reads and writes are only there when the code names the field's owner: find_usages lists every place where a name \
+is used as a member, key or string, by enclosing symbol (search_symbols points to it when no node has the name). \
 An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
 saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
@@ -593,7 +594,7 @@ impl Server {
                     },
                 )
                 .map_err(|e| {
-                    // No node matches: the question may name a field or key, not a node.
+                    // No node matches: the question may name a member nothing indexed declares.
                     if !e.is::<explore::NoMatch>() {
                         return e;
                     }
@@ -618,7 +619,7 @@ impl Server {
                     a.get("path").and_then(Value::as_str),
                     uint(a, "limit", 20)?,
                 );
-                // No symbol has the name: it may be a field or key, which are not nodes.
+                // No node has the name: it may be a member nothing indexed declares.
                 if let Some(note) = v["note"].as_str()
                     && let Some(pointer) = usages::pointer(g, self.cur.root(), &[q.trim()])
                 {
@@ -1249,7 +1250,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_usages",
-            "description": "Where a name is used as a member or key, which are not graph nodes: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
+            "description": "Where a name is used as a member or key, whatever declares it: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
             "inputSchema": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`." },
                 "of": { "type": "string", "description": "Owner (id, unique name or path), e.g. the interface or constant declaring the field: only uses in its file and the files that reference it; declared_in only inside it." },

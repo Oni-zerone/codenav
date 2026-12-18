@@ -179,7 +179,9 @@ fn group(g: &Graph, found: &[FileUses]) -> Vec<Group> {
         .collect();
     let mut syms: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, n) in g.nodes.iter().enumerate() {
-        if n.kind != SymKind::File && files.contains(n.file.as_str()) {
+        // A field is what is searched for: its uses and declaration are in the symbol around.
+        let is_symbol = !matches!(n.kind, SymKind::File | SymKind::Field);
+        if is_symbol && files.contains(n.file.as_str()) {
             syms.entry(n.file.as_str()).or_default().push(i);
         }
     }
