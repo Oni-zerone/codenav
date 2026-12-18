@@ -34,4 +34,6 @@ pub mod resolve;
 #[cfg(feature = "indexer")]
 pub mod tests_for;
 #[cfg(feature = "indexer")]
+pub mod usages;
+#[cfg(feature = "indexer")]
 pub mod vcs;

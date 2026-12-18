@@ -12,6 +12,16 @@
 //! - `@import.mod` + `@path`: Rust `mod foo;` declaration.
 //! - `@base`: a supertype in an inheritance/conformance clause.
 //! - `@typeref`: a reference to a type name.
+//!
+//! The member queries (`member_query_source`) find where a name is used as a member or
+//! key, for `find_usages`; their captures are the name itself:
+//! - `@member.field`: a field, property or enum member declared in a type, class or enum.
+//! - `@member.access` + `@name`: a member access (`x.name`, `x["name"]`); whether it is
+//!   read, written or called is read from the parents of the `@member.access` node.
+//! - `@member.key`: a key in an object, dict or struct literal.
+//! - `@member.pattern`: a key in a destructuring pattern.
+//! - `@member.argument`: a keyword argument or JSX attribute.
+//! - `@member.string`: a whole string literal (kept only when equal to the name).
 
 use std::path::Path;
 
@@ -69,6 +79,18 @@ impl Lang {
             Lang::Go => GO_QUERY.to_string(),
             Lang::Swift => SWIFT_QUERY.to_string(),
         }
+    }
+
+    /// The query finding member and key uses, for languages that have one.
+    pub fn member_query_source(self) -> Option<String> {
+        Some(match self {
+            Lang::Rust => RUST_MEMBERS.to_string(),
+            Lang::Python => PYTHON_MEMBERS.to_string(),
+            Lang::JavaScript => format!("{JS_COMMON_MEMBERS}\n{JS_ONLY_MEMBERS}\n{JSX_MEMBERS}"),
+            Lang::TypeScript => format!("{JS_COMMON_MEMBERS}\n{TS_MEMBERS}"),
+            Lang::Tsx => format!("{JS_COMMON_MEMBERS}\n{TS_MEMBERS}\n{JSX_MEMBERS}"),
+            Lang::Go | Lang::Swift => return None,
+        })
     }
 
     /// Languages whose symbols can reference each other.
@@ -282,4 +304,53 @@ const SWIFT_QUERY: &str = r#"
 (inheritance_specifier inherits_from: (user_type (type_identifier) @base))
 
 (user_type (type_identifier) @typeref)
+"#;
+
+const RUST_MEMBERS: &str = r#"
+(field_declaration name: (field_identifier) @member.field)
+(field_expression field: (field_identifier) @name) @member.access
+(field_initializer field: (field_identifier) @member.key)
+(shorthand_field_initializer (identifier) @member.key)
+(field_pattern name: (field_identifier) @member.pattern)
+(field_pattern name: (shorthand_field_identifier) @member.pattern)
+(string_literal . (string_content) @member.string .)
+"#;
+
+const PYTHON_MEMBERS: &str = r#"
+(class_definition body: (block (expression_statement (assignment left: (identifier) @member.field))))
+(attribute attribute: (identifier) @name) @member.access
+(subscript subscript: (string (string_start) . (string_content) @name . (string_end))) @member.access
+(pair key: (string (string_start) . (string_content) @member.key . (string_end)))
+(keyword_argument name: (identifier) @member.argument)
+(string (string_start) . (string_content) @member.string . (string_end))
+"#;
+
+/// Shared by JavaScript, TypeScript and TSX.
+const JS_COMMON_MEMBERS: &str = r#"
+(member_expression property: (property_identifier) @name) @member.access
+(subscript_expression index: (string (string_fragment) @name)) @member.access
+(pair key: (property_identifier) @member.key)
+(pair key: (string (string_fragment) @member.key))
+(shorthand_property_identifier) @member.key
+(shorthand_property_identifier_pattern) @member.pattern
+(pair_pattern key: (property_identifier) @member.pattern)
+(pair_pattern key: (string (string_fragment) @member.pattern))
+(string . (string_fragment) @member.string .)
+(template_string . (string_fragment) @member.string .)
+"#;
+
+const JS_ONLY_MEMBERS: &str = r#"
+(field_definition property: (property_identifier) @member.field)
+"#;
+
+const TS_MEMBERS: &str = r#"
+(property_signature name: (property_identifier) @member.field)
+(property_signature name: (string (string_fragment) @member.field))
+(public_field_definition name: (property_identifier) @member.field)
+(enum_body name: (property_identifier) @member.field)
+(enum_assignment name: (property_identifier) @member.field)
+"#;
+
+const JSX_MEMBERS: &str = r#"
+(jsx_attribute (property_identifier) @member.argument)
 "#;

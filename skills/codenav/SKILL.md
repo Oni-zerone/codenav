@@ -1,6 +1,6 @@
 ---
 name: codenav
-description: Navigate a repository as a code graph (files, symbols, calls, imports, inheritance) through the codenav MCP server. Use for architecture questions, "who calls X", "how are A and B connected", the impact of a change, which tests to run after it, and dependency cycles, in Rust, Python, TypeScript/JavaScript, Go and Swift repositories. Also use when the user asks to install or set up codenav.
+description: Navigate a repository as a code graph (files, symbols, calls, imports, inheritance) through the codenav MCP server. Use for architecture questions, "who calls X", "how are A and B connected", "who reads this field or object key", the impact of a change, which tests to run after it, and dependency cycles, in Rust, Python, TypeScript/JavaScript, Go and Swift repositories. Also use when the user asks to install or set up codenav.
 license: MIT
 ---
 
@@ -10,8 +10,10 @@ codenav indexes a repository into a graph and serves it over MCP. One graph quer
 many rounds of grep and file reads when the question is about how code relates. Answers are
 compact and cut to a token budget.
 
-Prefer it for questions about **structure**. Keep using grep and plain reads for string
-literals, comments, config files and languages it does not parse.
+Prefer it for questions about **structure**. Fields, object keys and string literals are not
+graph nodes, but `find_usages` finds them in TypeScript/JavaScript, Python and Rust and says
+which symbol each use is in. Keep using grep and plain reads for comments, partial strings,
+config files and languages it does not parse.
 
 ## Setup
 
@@ -71,6 +73,7 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | Where is X defined? What is its node id? | `search_symbols` |
 | What is this symbol: signature, doc, relations, source? | `get_symbol` |
 | Who calls X? | `get_neighbors` with `id`, `direction: "in"`, `edge_kinds: ["calls"]` |
+| Who reads or writes this field? Where is this object key or string used? | `find_usages` with `name` (and `of`: the type or constant declaring it) |
 | What does X depend on? | `get_neighbors` with `direction: "out"`, `depth: 2` |
 | How are A and B connected? | `find_paths` |
 | What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
@@ -115,6 +118,12 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `impact_analysis`, `explore` or `diff_impact` to follow only surer edges. `tests_for` and
   `find_cycles` already default to `inferred`. Before stating an `ambiguous` link as fact, check
   it with `read_code`.
+- **Members instead of grep.** For a field, key or string, call `find_usages` rather than
+  grep followed by reading the files: each use comes with its enclosing symbol, its kind
+  (`read`, `write`, `write (object literal)`, `read (destructuring)`, `call`, `string`, ...) and
+  its lines. It matches by name only, so `x.name` counts whatever `x` is; pass `of` with the
+  type or constant that declares the name to keep only the files that reference it.
+  `search_symbols` says so when a name it cannot find is used as a member or key.
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass

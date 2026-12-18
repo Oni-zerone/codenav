@@ -3998,3 +3998,208 @@ fn tools_without_a_note_name_the_relocated_symbol() {
     assert!(ok, "{text}");
     assert!(text.contains("did you mean: src/use.ts::isFixed"), "{text}");
 }
+
+/// The repository of issue #66, plus a file using a `still` that is not `Machine`'s.
+fn usages_repo(name: &str) -> TempRepo {
+    TempRepo::new(
+        name,
+        &[
+            (
+                "src/types.ts",
+                "export interface Machine { name: string; still: boolean }\n\
+                 export const SHEETS = { pullup_bar: \"bar.png\", bench: \"bench.png\" };\n"
+                    .into(),
+            ),
+            (
+                "src/use.ts",
+                "import { Machine, SHEETS } from \"./types\";\n\
+                 export function isFixed(m: Machine) { return m.still === true; }\n\
+                 export function barSheet() { return SHEETS.pullup_bar; }\n\
+                 export function build(): Machine { return { name: \"leg press\", still: true }; }\n"
+                    .into(),
+            ),
+            (
+                "src/water.ts",
+                "export function calm(w: { still: boolean }) {\n  const { still } = w;\n  return still ? \"still\" : \"waves\";\n}\n"
+                    .into(),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn find_usages_groups_member_uses_by_symbol() {
+    let repo = usages_repo("usages");
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "still" }));
+    assert!(ok, "{text}");
+    assert_eq!(
+        text.trim_end(),
+        "name: still\n\
+         declared_in:\n  \
+           - in: src/types.ts::Machine; lines: 1\n  \
+           - in: src/water.ts::calm; lines: 1\n\
+         usages:\n  \
+           - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
+           - in: src/use.ts::build; kind: write (object literal); lines: 4\n  \
+           - in: src/water.ts::calm; kind: read (destructuring); lines: 2\n  \
+           - in: src/water.ts::calm; kind: string; lines: 3"
+    );
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "pullup_bar" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("declared_in:\n  - in: src/types.ts::SHEETS; lines: 2\n")
+            && text.contains("usages:\n  - in: src/use.ts::barSheet; kind: read; lines: 3\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn find_usages_of_an_owner_keeps_the_files_that_reference_it() {
+    let repo = usages_repo("usages-of");
+    // `calm` does not reference Machine: its `still` is left out.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "still", "of": "Machine" }),
+    );
+    assert!(ok, "{text}");
+    assert_eq!(
+        text.trim_end(),
+        "name: still\n\
+         of: src/types.ts::Machine\n\
+         declared_in:\n  \
+           - in: src/types.ts::Machine; lines: 1\n\
+         usages:\n  \
+           - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
+           - in: src/use.ts::build; kind: write (object literal); lines: 4"
+    );
+    // An owner named in the wrong file resolves, with the note first.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "pullup_bar", "of": "src/use.ts::SHEETS" }),
+    );
+    assert!(ok, "{text}");
+    assert!(text.starts_with("note: "), "{text}");
+    assert!(text.contains("src/types.ts::SHEETS"), "{text}");
+    // A name the owner does not declare: said, with the uses in the referencing files.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "name", "of": "SHEETS", "format": "json" }),
+    );
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["note"],
+        "\"name\" is not declared in src/types.ts::SHEETS: these are uses in the files that reference it"
+    );
+    assert_eq!(
+        v["usages"],
+        json!([{ "in": "src/use.ts::build", "kind": "write (object literal)", "lines": "4" }])
+    );
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "nowhere" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("note: \"nowhere\" is not used as a member, key or string in JS/TS, Python and Rust files\nusages: []"),
+        "{text}"
+    );
+}
+
+#[test]
+fn find_usages_in_python_and_rust() {
+    let repo = TempRepo::new(
+        "usages-py-rs",
+        &[
+            (
+                "m.py",
+                "class Config:\n    still: bool = False\n\n    def load(self, raw):\n        self.still = raw[\"still\"]\n        return dict(still=self.still)\n\n\
+                 def dump(c):\n    return {\"still\": c.still}\n"
+                    .into(),
+            ),
+            (
+                "lib.rs",
+                "pub struct Pose { pub still: bool }\n\nimpl Pose {\n    pub fn new() -> Pose { Pose { still: true } }\n    pub fn moving(&self) -> bool { !self.still }\n}\n"
+                    .into(),
+            ),
+        ],
+    );
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "still" }));
+    assert!(ok, "{text}");
+    assert_eq!(
+        text.trim_end(),
+        "name: still\n\
+         declared_in:\n  \
+           - in: lib.rs::Pose; lines: 1\n  \
+           - in: m.py::Config; lines: 2\n\
+         usages:\n  \
+           - in: lib.rs::Pose::new; kind: write (struct literal); lines: 4\n  \
+           - in: lib.rs::Pose::moving; kind: read; lines: 5\n  \
+           - in: m.py::Config::load; kind: write; lines: 5\n  \
+           - in: m.py::Config::load; kind: read; lines: 5, 6\n  \
+           - in: m.py::Config::load; kind: keyword argument; lines: 6\n  \
+           - in: m.py::dump; kind: write (dict literal); lines: 9\n  \
+           - in: m.py::dump; kind: read; lines: 9"
+    );
+}
+
+#[test]
+fn find_usages_lists_at_most_limit_groups() {
+    let src: String = (0..5)
+        .map(|i| format!("export function f{i}(o: any) {{ return o.still; }}\n"))
+        .collect();
+    let repo = TempRepo::new("usages-limit", &[("a.ts", src)]);
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "still", "limit": 2, "format": "json" }),
+    );
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["usages"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        v["note"],
+        "showing 2 of 5 usage groups: pass `of` or raise limit"
+    );
+}
+
+#[test]
+fn find_usages_reads_the_files_as_they_are_now() {
+    let repo = usages_repo("usages-edit");
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "bench" }));
+    assert!(ok, "{text}");
+    assert!(!text.contains("usages:\n  -"), "{text}");
+    // A use added after the index is found, in the symbol the re-index gives it.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(
+        repo.0.join("src/sheet.ts"),
+        "import { SHEETS } from \"./types\";\nexport function benchSheet() {\n  return SHEETS.bench;\n}\n",
+    )
+    .unwrap();
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "bench" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("usages:\n  - in: src/sheet.ts::benchSheet; kind: read; lines: 3"),
+        "{text}"
+    );
+}
+
+#[test]
+fn search_symbols_points_to_find_usages_for_members() {
+    let repo = usages_repo("usages-search");
+    let (ok, text) = tool_text_in(&repo.0, "search_symbols", json!({ "query": "still" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains(
+            "note: no symbol named \"still\"; no matches; \"still\" is used as a member, key or string: see find_usages"
+        ),
+        "{text}"
+    );
+    // A name used nowhere gets no pointer.
+    let (ok, text) = tool_text_in(&repo.0, "search_symbols", json!({ "query": "gravel" }));
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("note: no symbol named \"gravel\"; no matches\n"),
+        "{text}"
+    );
+}

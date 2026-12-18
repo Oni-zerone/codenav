@@ -20,6 +20,7 @@ use crate::packages;
 use crate::query::{self, Direction, EdgeFilter};
 use crate::resolve;
 use crate::tests_for;
+use crate::usages;
 use crate::vcs;
 use std::sync::Arc;
 
@@ -32,6 +33,8 @@ edges are contains, imports, calls, inherits and references. \
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
+Fields, object keys and string literals are not nodes: find_usages lists where a name is used as \
+a member, key or string, by enclosing symbol (search_symbols points to it when that is the case). \
 An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
 saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
@@ -488,9 +491,10 @@ impl Server {
         if name == "list_projects" {
             return Ok(json!({ "projects": self.list_projects() }));
         }
-        // diff_impact matches diff lines to the graph's: it must reflect the current files.
-        // Other tools answer from the latest graph, refreshed in the background.
-        if name == "diff_impact" {
+        // diff_impact and find_usages match lines of the current files to the graph's: it
+        // must reflect them. Other tools answer from the latest graph, refreshed in the
+        // background.
+        if matches!(name, "diff_impact" | "find_usages") {
             self.cur.live.refresh()?;
         }
         self.cur.sync();
@@ -590,12 +594,38 @@ impl Server {
                     .iter()
                     .map(|k| SymKind::parse(k).ok_or_else(|| anyhow!("unknown kind `{k}`")))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(query::search(
+                let q = a.get("query").and_then(Value::as_str).unwrap_or("");
+                let mut v = query::search(
                     g,
-                    a.get("query").and_then(Value::as_str).unwrap_or(""),
+                    q,
                     &kinds,
                     a.get("path").and_then(Value::as_str),
                     uint(a, "limit", 20)?,
+                );
+                // No symbol has the name: it may be a field or key, which are not nodes.
+                if let Some(note) = v["note"].as_str()
+                    && usages::occurs(g, self.cur.root(), q.trim())
+                {
+                    v["note"] = json!(format!(
+                        "{note}; \"{}\" is used as a member, key or string: see find_usages",
+                        q.trim()
+                    ));
+                }
+                Ok(v)
+            }
+            "find_usages" => {
+                let name = string(a, "name")?;
+                anyhow::ensure!(!name.trim().is_empty(), "`name` must not be empty");
+                let of = match opt_str(a, "of")? {
+                    Some(_) => Some(node_arg(g, a, "of", &mut self.notes)?),
+                    None => None,
+                };
+                Ok(usages::find_usages(
+                    g,
+                    self.cur.root(),
+                    name.trim(),
+                    of,
+                    uint(a, "limit", 100)?.max(1),
                 ))
             }
             "get_symbol" => {
@@ -879,6 +909,7 @@ fn narrow_hint(tool: &str) -> &'static str {
         "insights" => "lower top",
         "diff_impact" => "narrow with path, lower depth or limit, or raise min_confidence",
         "find_paths" => "lower max_paths or restrict edge_kinds",
+        "find_usages" => "pass `of` or lower limit",
         _ => "narrow the request",
     }
 }
@@ -1203,6 +1234,15 @@ fn base_tool_definitions() -> Value {
                 "path": { "type": "string", "description": "Only nodes whose file path contains this string." },
                 "limit": { "type": "integer", "description": "Default 20." }
             }, "required": ["query"] }
+        },
+        {
+            "name": "find_usages",
+            "description": "Where a name is used as a member or key, which are not graph nodes: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`." },
+                "of": { "type": "string", "description": "Owner (id, unique name or path), e.g. the interface or constant declaring the field: only uses in its file and the files that reference it; declared_in only inside it." },
+                "limit": { "type": "integer", "description": "Usage groups listed (default 100)." }
+            }, "required": ["name"] }
         },
         {
             "name": "get_symbol",

@@ -90,22 +90,83 @@ pub struct FileFacts {
     pub import_bindings: Vec<(String, String)>,
 }
 
-fn query_for(lang: Lang) -> Result<&'static Query> {
-    static QUERIES: OnceLock<HashMap<Lang, Result<Query, String>>> = OnceLock::new();
-    let map = QUERIES.get_or_init(|| {
-        Lang::ALL
-            .iter()
-            .map(|&l| {
-                let q = Query::new(&l.grammar(), &l.query_source()).map_err(|e| format!("{e:?}"));
-                (l, q)
-            })
-            .collect()
-    });
-    match map.get(&lang) {
-        Some(Ok(q)) => Ok(q),
-        Some(Err(e)) => Err(anyhow!("invalid {lang:?} query: {e}")),
-        None => Err(anyhow!("no query for {lang:?}")),
+/// How a name is used as a member or key (see the member queries in `lang.rs`). The
+/// order is the priority when one name matches several patterns (a dict key is also a
+/// string): the first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberUseKind {
+    /// A field, property or enum member declared in a type, class or enum, or a key of
+    /// the literal a top-level constant is initialised with.
+    Declaration,
+    /// A key in an object, dict or struct literal.
+    Key,
+    /// A key in a destructuring pattern.
+    Pattern,
+    /// A keyword argument or JSX attribute.
+    Argument,
+    Write,
+    Call,
+    Read,
+    /// A string literal equal to the name.
+    Text,
+}
+
+impl MemberUseKind {
+    fn of_capture(capture: &str) -> Option<MemberUseKind> {
+        Some(match capture {
+            "member.field" => MemberUseKind::Declaration,
+            "member.key" => MemberUseKind::Key,
+            "member.pattern" => MemberUseKind::Pattern,
+            "member.argument" => MemberUseKind::Argument,
+            "member.string" => MemberUseKind::Text,
+            _ => return None,
+        })
     }
+}
+
+/// A use of a name as a member or key: where the name itself is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberUse {
+    pub name: String,
+    pub kind: MemberUseKind,
+    pub byte: usize,
+    pub line: u32,
+}
+
+/// One query per language (`Lang::ALL` order), compiled on first use: a tool call that
+/// parses a few files compiles only their languages' queries. `None`: no query.
+type Compiled = [OnceLock<Option<Result<Query, String>>>; Lang::ALL.len()];
+
+/// `lang`'s query in `cache`, compiled from `source` the first time.
+fn compiled(
+    cache: &'static Compiled,
+    lang: Lang,
+    source: impl FnOnce(Lang) -> Option<String>,
+    what: &str,
+) -> Result<Option<&'static Query>> {
+    let slot = Lang::ALL.iter().position(|&l| l == lang);
+    let slot = &cache[slot.expect("every language is in Lang::ALL")];
+    let query = slot.get_or_init(|| {
+        let source = source(lang)?;
+        Some(Query::new(&lang.grammar(), &source).map_err(|e| format!("{e:?}")))
+    });
+    match query {
+        Some(Ok(q)) => Ok(Some(q)),
+        Some(Err(e)) => Err(anyhow!("invalid {lang:?} {what}: {e}")),
+        None => Ok(None),
+    }
+}
+
+fn query_for(lang: Lang) -> Result<&'static Query> {
+    static QUERIES: Compiled = [const { OnceLock::new() }; Lang::ALL.len()];
+    compiled(&QUERIES, lang, |l| Some(l.query_source()), "query")?
+        .ok_or_else(|| anyhow!("no query for {lang:?}"))
+}
+
+/// The member query of `lang`, if it has one.
+fn member_query_for(lang: Lang) -> Result<Option<&'static Query>> {
+    static QUERIES: Compiled = [const { OnceLock::new() }; Lang::ALL.len()];
+    compiled(&QUERIES, lang, Lang::member_query_source, "member query")
 }
 
 /// Validates all built-in queries.
@@ -113,16 +174,137 @@ fn query_for(lang: Lang) -> Result<&'static Query> {
 pub fn check_queries() -> Vec<(Lang, Result<()>)> {
     Lang::ALL
         .iter()
-        .map(|&l| (l, query_for(l).map(|_| ())))
+        .map(|&l| (l, query_for(l).and(member_query_for(l)).map(|_| ())))
         .collect()
 }
 
-pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar())?;
-    let tree = parser
+    parser
         .parse(source, None)
-        .with_context(|| format!("failed to parse {path}"))?;
+        .with_context(|| format!("failed to parse {path}"))
+}
+
+/// Where a name is used as a member or key in a file, in source order: member accesses,
+/// literal and pattern keys, field declarations, keyword arguments and string literals
+/// equal to it. Only uses of `only` when given. Empty for languages without a member
+/// query.
+pub fn member_uses(
+    path: &str,
+    lang: Lang,
+    source: &[u8],
+    only: Option<&str>,
+) -> Result<Vec<MemberUse>> {
+    let Some(query) = member_query_for(lang)? else {
+        return Ok(Vec::new());
+    };
+    let tree = parse(path, lang, source)?;
+    let names = query.capture_names();
+    let mut uses = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), source);
+    while let Some(m) = matches.next() {
+        let (mut access, mut name, mut kind) = (None, None, None);
+        for c in m.captures() {
+            match names[c.index as usize] {
+                "member.access" => access = Some(c.node),
+                "name" => name = Some(c.node),
+                capture => {
+                    kind = MemberUseKind::of_capture(capture);
+                    name = Some(c.node);
+                }
+            }
+        }
+        let Some(name) = name else {
+            continue;
+        };
+        let text = name.utf8_text(source).unwrap_or("");
+        if only.is_some_and(|o| o != text) {
+            continue;
+        }
+        let kind = match (access, kind) {
+            (Some(access), _) => access_kind(access),
+            (None, Some(MemberUseKind::Key)) if declares_constant_key(name) => {
+                MemberUseKind::Declaration
+            }
+            (None, Some(kind)) => kind,
+            (None, None) => continue,
+        };
+        uses.push(MemberUse {
+            name: text.to_string(),
+            kind,
+            byte: name.start_byte(),
+            line: name.start_position().row as u32 + 1,
+        });
+    }
+    uses.sort_by_key(|u| (u.byte, u.kind));
+    uses.dedup_by_key(|u| u.byte);
+    Ok(uses)
+}
+
+/// Whether a member access (`x.name`, `x["name"]`) is written, called or read.
+fn access_kind(access: Node) -> MemberUseKind {
+    let Some(parent) = access.parent() else {
+        return MemberUseKind::Read;
+    };
+    let is = |field: &str| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|c| c.id() == access.id())
+    };
+    match parent.kind() {
+        "assignment_expression"
+        | "augmented_assignment_expression"
+        | "assignment"
+        | "augmented_assignment"
+        | "compound_assignment_expr"
+            if is("left") =>
+        {
+            MemberUseKind::Write
+        }
+        "update_expression" | "delete_statement" => MemberUseKind::Write,
+        "unary_expression" if parent.child(0).is_some_and(|op| op.kind() == "delete") => {
+            MemberUseKind::Write
+        }
+        "call_expression" | "call" if is("function") => MemberUseKind::Call,
+        _ => MemberUseKind::Read,
+    }
+}
+
+/// A key of the literal a top-level constant is initialised with (`const SHEETS = { a: 1 }`,
+/// also `as const`, in JS/TS; `SHEETS = {"a": 1}` in Python), nested keys included: the
+/// constant declares it. A literal given a type (`: T`, `as T`, `satisfies T`) writes the
+/// fields of that type instead.
+fn declares_constant_key(key: Node) -> bool {
+    let mut cur = key.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "pair" | "object" | "dictionary" | "string" | "parenthesized_expression" => {
+                cur = n.parent()
+            }
+            // `x as const` has no type child.
+            "as_expression" if n.named_child_count() == 1 => cur = n.parent(),
+            "variable_declarator" => {
+                return n.child_by_field_name("type").is_none()
+                    && n.parent()
+                        .and_then(|d| d.parent())
+                        .is_some_and(|p| matches!(p.kind(), "program" | "export_statement"));
+            }
+            "assignment" => {
+                return n
+                    .parent()
+                    .and_then(|s| s.parent())
+                    .is_some_and(|p| p.kind() == "module");
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+    let tree = parse(path, lang, source)?;
     let query = query_for(lang)?;
     let names = query.capture_names();
 
@@ -604,6 +786,132 @@ mod tests {
         for (lang, res) in check_queries() {
             assert!(res.is_ok(), "{lang:?}: {:?}", res.err());
         }
+    }
+
+    /// `(line, kind)` of each use of `name` in `source`.
+    fn uses(lang: Lang, source: &str, name: &str) -> Vec<(u32, MemberUseKind)> {
+        member_uses("x", lang, source.as_bytes(), Some(name))
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.line, u.kind))
+            .collect()
+    }
+
+    use MemberUseKind::*;
+
+    #[test]
+    fn typescript_member_uses() {
+        let src = "interface M { still: boolean; other: number }\n\
+                   class C { still = 1; f() { this.still = 2; this.still += 1; this.still++; delete o.still; } }\n\
+                   export const SHEETS = { still: true, nested: { still: 1 } } as const;\n\
+                   function g() { const { still, b: { still: s } } = m; return { still }; }\n\
+                   f(m[\"still\"], m?.still, m.still(), \"still\", `still`, \"stillness\", `${a}still`);\n\
+                   function h() { let t: { still: boolean } = { \"still\": true }; }\n\
+                   enum E { still, B = 2 }\n";
+        assert_eq!(
+            uses(Lang::TypeScript, src, "still"),
+            [
+                (1, Declaration),
+                (2, Declaration),
+                (2, Write),
+                (2, Write),
+                (2, Write),
+                (2, Write),
+                (3, Declaration),
+                (3, Declaration),
+                (4, Pattern),
+                (4, Pattern),
+                (4, Key),
+                (5, Read),
+                (5, Read),
+                (5, Call),
+                (5, Text),
+                (5, Text),
+                (6, Declaration),
+                (6, Key),
+                (7, Declaration),
+            ]
+        );
+        // `other` is declared once and never used.
+        assert_eq!(uses(Lang::TypeScript, src, "other"), [(1, Declaration)]);
+    }
+
+    #[test]
+    fn typed_constant_literals_write_their_type_fields() {
+        let src = "const A = { k: 1 } as const;\nconst B: T = { k: 1 };\n\
+                   const C = { k: 1 } as T;\nconst D = { k: 1 } satisfies T;\n";
+        assert_eq!(
+            uses(Lang::TypeScript, src, "k"),
+            [(1, Declaration), (2, Key), (3, Key), (4, Key)]
+        );
+    }
+
+    #[test]
+    fn javascript_fields_and_jsx_attributes() {
+        let src = "class A { still = 1 }\nconst e = <X still={1} />;\n";
+        assert_eq!(
+            uses(Lang::JavaScript, src, "still"),
+            [(1, Declaration), (2, Argument)]
+        );
+        assert_eq!(
+            uses(Lang::Tsx, "const e = <X still={1} />;\n", "still"),
+            [(1, Argument)]
+        );
+    }
+
+    #[test]
+    fn python_member_uses() {
+        let src = "class C:\n    still: bool = True\n    def f(self):\n        self.still = 1\n\
+                   \x20       self.still += 1\n        x = o.still\n        o.still()\n\
+                   \x20       d = {\"still\": 1}\n        d[\"still\"] = 2\n        y = d['still']\n\
+                   \x20       g(still=3)\n        z = \"still\"\n        del d[\"still\"]\n\
+                   SHEETS = {\"still\": 1}\n";
+        assert_eq!(
+            uses(Lang::Python, src, "still"),
+            [
+                (2, Declaration),
+                (4, Write),
+                (5, Write),
+                (6, Read),
+                (7, Call),
+                (8, Key),
+                (9, Write),
+                (10, Read),
+                (11, Argument),
+                (12, Text),
+                (13, Write),
+                (14, Declaration),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_member_uses() {
+        let src = "struct S { still: bool }\n\
+                   fn f(s: &mut S) {\n    let a = s.still;\n    s.still = true;\n    s.still += 1;\n\
+                   \x20   s.still();\n    let t = S { still: true };\n    let u = S { still };\n\
+                   \x20   let S { still, .. } = s;\n    let S { still: q } = s;\n    let z = \"still\";\n}\n";
+        assert_eq!(
+            uses(Lang::Rust, src, "still"),
+            [
+                (1, Declaration),
+                (3, Read),
+                (4, Write),
+                (5, Write),
+                (6, Call),
+                (7, Key),
+                (8, Key),
+                (9, Pattern),
+                (10, Pattern),
+                (11, Text),
+            ]
+        );
+    }
+
+    #[test]
+    fn languages_without_a_member_query_have_no_uses() {
+        let src = "package p\ntype S struct { Still bool }\nfunc f(s S) bool { return s.Still }\n";
+        assert!(uses(Lang::Go, src, "Still").is_empty());
     }
 
     #[test]

@@ -159,7 +159,8 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `tests_for` | Tests to run after a change: test files (by path convention, never by name similarity) that depend on the symbol or file, direct and indirect, with distance and path |
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
-| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for |
+| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string) |
+| `find_usages` | Where a name is used as a member or key, which are not graph nodes: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
 | `get_symbol` | Details of a node: signature, doc, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
@@ -178,6 +179,32 @@ line says so and gives the `token_budget` needed to see everything, plus a hint 
 request. A cut drops whole trailing sections of the result where it can, and the notice names what
 was left out (`; cut: indirect, tests`). With `format: "json"` you get the full JSON result
 instead, with no budget.
+
+### Member usages (`find_usages`)
+
+Fields, object keys and string literals are not nodes of the graph. `find_usages` answers "who
+reads this field" or "where is this key used" with the enclosing symbol instead of raw lines:
+
+```
+codenav tool find_usages '{"name":"still","of":"Machine"}'
+
+name: still
+of: src/types.ts::Machine
+declared_in:
+  - in: src/types.ts::Machine; lines: 1
+usages:
+  - in: src/use.ts::isFixed; kind: read; lines: 2
+  - in: src/use.ts::build; kind: write (object literal); lines: 4
+```
+
+It is lexical: the files containing the name are parsed when the tool is called, with no type
+resolution, so `x.still` counts whatever `x` is. `of` only narrows the search to the owner's file
+and the files that reference it (and `declared_in` to the owner). It covers TypeScript/JavaScript
+(member accesses, object keys, destructuring, class fields, interface and type-literal properties,
+enum members, JSX attributes, strings), Python (attributes, dict keys and `d["key"]`, keyword
+arguments, class attributes, strings) and Rust (fields, `.field`, struct literals and patterns,
+strings); Go and Swift files are not searched. A string literal counts only when it is exactly
+the name.
 
 ### Synonyms in `explore` (optional)
 
@@ -286,10 +313,11 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | File | Role |
 |---|---|
 | `src/lang.rs` | Supported languages, tree-sitter grammars and queries (the capture convention is documented at the top) |
-| `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types |
+| `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
+| `src/usages.rs` | `find_usages`: member and key uses of a name (parsed on demand), grouped by enclosing symbol |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
@@ -297,7 +325,8 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
 
 Adding a language: the grammar in `Cargo.toml`, a variant in `Lang`, a query following the
-capture convention in `lang.rs`, and possibly import resolution in `indexer.rs`.
+capture convention in `lang.rs` (optionally a member query, for `find_usages`), and possibly
+import resolution in `indexer.rs`.
 `codenav ast file.ext` helps to find the node names.
 
 ## Known limits and roadmap
@@ -308,6 +337,9 @@ capture convention in `lang.rs`, and possibly import resolution in `indexer.rs`.
   whole repository (about 17 ms for one file in a 360-file repository, 50 ms with 13k symbols, in
   the background); resolving only what a change affects would make it faster on large
   repositories.
+- Members (fields, object keys) are not graph nodes: `find_usages` finds them by name only, and
+  not in Go or Swift files. Member nodes with read/write edges would let `impact_analysis` start
+  from a field.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.
