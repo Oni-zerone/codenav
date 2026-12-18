@@ -1236,10 +1236,10 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "file_outline",
-            "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only the symbol names are listed, if even they fit.",
+            "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only what fits within the file's size is kept: the importers, then the symbol names.",
             "inputSchema": { "type": "object", "properties": {
                 "path": { "type": "string", "description": "Repo-relative file path." },
-                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (up to 25, otherwise 10)." }
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
             }, "required": ["path"] }
         },
         {

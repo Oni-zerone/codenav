@@ -491,10 +491,8 @@ const OUTLINE_SIGNATURE_MAX: usize = 100;
 /// Nesting levels of members shown under a symbol.
 const OUTLINE_DEPTH: u32 = 4;
 
-/// The files an outline lists as interacting most with its file: by default only those
-/// it neither imports nor is imported by, with `Detail::Full` all of them.
-const RELATED_FILES: usize = 10;
-const RELATED_FILES_FULL: usize = 25;
+/// How many files an outline lists as interacting most with its file.
+const RELATED_FILES: usize = 25;
 
 /// The outline of `file`, `file_bytes` long on disk (`None` if unknown), at `detail`
 /// (`None`: the default, signatures).
@@ -502,7 +500,7 @@ const RELATED_FILES_FULL: usize = 25;
 /// An outline larger than the file costs more than reading it: a `note` says so. With an
 /// explicit `detail` the outline is returned anyway; with the default one the answer is
 /// only what fits within the file's size: the header, the note and, if they fit, the
-/// names of the symbols.
+/// importers (which `read_code` cannot tell) and the names of the symbols.
 pub fn file_outline(
     g: &Graph,
     file: usize,
@@ -525,20 +523,48 @@ pub fn file_outline(
         "file is {} lines: read_code is cheaper",
         g.nodes[file].end_line
     );
-    if let Some(detail) = detail {
-        return outline(Some(&note), detail);
+    match detail {
+        Some(detail) => outline(Some(&note), detail),
+        None => short_outline(g, file, &note, bytes),
     }
-    let mut short = outline_header(g, file);
-    short["note"] = json!(format!("{note}; detail=signatures shows the whole outline"));
+}
+
+/// The outline of a file larger than its `bytes`: the header, the `note` and, if they fit
+/// within `bytes`, its importers and the names of its symbols. When only one of the two
+/// fits, the importers: the names are in the file `read_code` shows, the importers are not.
+fn short_outline(g: &Graph, file: usize, note: &str, bytes: usize) -> Value {
     let symbols = outline_symbols(g, file, file, Detail::Names, 0);
-    if !symbols.is_empty() {
-        let mut named = short.clone();
-        add_symbols(&mut named, g, file, symbols);
-        if rendered_len(&named) <= bytes {
-            return named;
+    let imported_by = importers(g, file);
+    let short = |with_names: bool, with_importers: bool| {
+        let mut v = outline_header(g, file);
+        v["note"] = json!(format!("{note}; detail=signatures shows the whole outline"));
+        if with_names {
+            add_symbols(&mut v, g, file, symbols.clone());
         }
-    }
-    short
+        if with_importers {
+            v["imported_by"] = json!(imported_by);
+        }
+        v
+    };
+    let (names, importers) = (!symbols.is_empty(), !imported_by.is_empty());
+    [(names, importers), (false, importers), (names, false)]
+        .into_iter()
+        .filter(|&(n, i)| n || i)
+        .map(|(n, i)| short(n, i))
+        .find(|v| rendered_len(v) <= bytes)
+        .unwrap_or_else(|| short(false, false))
+}
+
+/// The files that import `file`, sorted.
+fn importers(g: &Graph, file: usize) -> Vec<&str> {
+    let mut imported_by: Vec<&str> = g.in_edges[file]
+        .iter()
+        .map(|&e| &g.edges[e])
+        .filter(|e| e.kind == EdgeKind::Imports)
+        .map(|e| g.nodes[e.from].id.as_str())
+        .collect();
+    imported_by.sort();
+    imported_by
 }
 
 /// Adds to `v` the symbols defined in `file` (nested), its imports, importers and the
@@ -552,13 +578,7 @@ fn add_outline(v: &mut Value, g: &Graph, file: usize, detail: Detail) {
         .filter(|e| e.kind == EdgeKind::Imports)
         .map(|e| g.nodes[e.to].id.as_str())
         .collect();
-    let mut imported_by: Vec<&str> = g.in_edges[file]
-        .iter()
-        .map(|&e| &g.edges[e])
-        .filter(|e| e.kind == EdgeKind::Imports)
-        .map(|e| g.nodes[e.from].id.as_str())
-        .collect();
-    imported_by.sort();
+    let imported_by = importers(g, file);
     let related = related_files(g, file, detail, |f| {
         imports.contains(&f) || imported_by.contains(&f)
     });
@@ -598,15 +618,10 @@ fn related_files(
     }
     let mut related: Vec<(&str, (u32, u32))> = related.into_iter().collect();
     related.sort_by_key(|(f, (o, i))| (std::cmp::Reverse(o + i), *f));
-    let full = detail == Detail::Full;
     related
         .iter()
-        .filter(|(f, _)| full || !listed(f))
-        .take(if full {
-            RELATED_FILES_FULL
-        } else {
-            RELATED_FILES
-        })
+        .filter(|(f, _)| detail == Detail::Full || !listed(f))
+        .take(RELATED_FILES)
         .map(|(f, (o, i))| json!({ "file": f, "uses": o, "used_by": i }))
         .collect()
 }
@@ -691,38 +706,50 @@ fn short_signature(sig: &str, kind: SymKind, python: bool) -> String {
 }
 
 /// A function signature cut where its body starts: after the parameter list, at the
-/// first `{`, `=>`, ` = ` (or Python's `:`) outside brackets. Without a parameter list
-/// (`x => x + 1`) only at `=>`.
+/// first `{` that does not open a type, `=>`, ` = ` (or Python's `:`) outside brackets
+/// and generics. Without a parameter list (`x => x + 1`) only at `=>`. String literals
+/// are skipped.
 fn without_body(sig: &str, python: bool) -> &str {
-    let arrow = sig.find("=>");
-    let params_end = sig
-        .find('(')
-        .filter(|&p| arrow.is_none_or(|a| p < a))
-        .and_then(|p| closing_paren(sig, p));
+    let params_end = params_start(sig).and_then(|p| closing_paren(sig, p));
     let (from, markers): (usize, &[&str]) = match params_end {
         Some(end) if python => (end, &["{", "=>", " = ", ":"]),
         Some(end) => (end, &["{", "=>", " = "]),
         None => (0, &["=>"]),
     };
-    let mut depth = 0usize;
-    for (i, c) in sig[from..].char_indices() {
-        let rest = &sig[from + i..];
-        if depth == 0 && markers.iter().any(|m| rest.starts_with(m)) {
-            return sig[..from + i].trim_end();
+    let mut nesting = Nesting::default();
+    for (i, c) in code_chars(&sig[from..]) {
+        let (before, rest) = sig.split_at(from + i);
+        let body = markers.iter().any(|m| rest.starts_with(m)) && !(c == '{' && opens_type(before));
+        if nesting.is_top() && body {
+            return before.trim_end();
         }
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+        nesting.step(before, c);
     }
     sig
+}
+
+/// Where the parameter list of `sig` opens: its first `(` outside generics
+/// (`<T extends (a: number) => R>(fn: T)`), unless an `=>` comes first (`x => (x)`).
+fn params_start(sig: &str) -> Option<usize> {
+    let mut nesting = Nesting::default();
+    for (i, c) in code_chars(sig) {
+        if nesting.is_top() {
+            if c == '(' {
+                return Some(i);
+            }
+            if sig[i..].starts_with("=>") {
+                return None;
+            }
+        }
+        nesting.step(&sig[..i], c);
+    }
+    None
 }
 
 /// The index just past the parenthesis that closes the one at `open`.
 fn closing_paren(s: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (i, c) in s[open..].char_indices() {
+    for (i, c) in code_chars(&s[open..]) {
         match c {
             '(' => depth += 1,
             ')' => {
@@ -735,6 +762,73 @@ fn closing_paren(s: &str, open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// The nesting of brackets while scanning a signature: `(…)`, `[…]`, the `{…}` of types
+/// and the `<…>` of generics, whose `>` is not the one of `=>` or `->`.
+#[derive(Default)]
+struct Nesting {
+    brackets: usize,
+    angles: usize,
+}
+
+impl Nesting {
+    fn is_top(&self) -> bool {
+        self.brackets == 0 && self.angles == 0
+    }
+
+    /// Steps past `c`, which comes after `before`. Every `{` nests: a scan that looks
+    /// for the body stops before the one that opens it.
+    fn step(&mut self, before: &str, c: char) {
+        match c {
+            '(' | '[' | '{' => self.brackets += 1,
+            ')' | ']' | '}' => self.brackets = self.brackets.saturating_sub(1),
+            '<' => self.angles += 1,
+            '>' if !before.ends_with(['=', '-']) => self.angles = self.angles.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a `{` after `before` opens a type rather than a body: it follows `:`, `<`, `|`,
+/// `&` or `,` (`): { id: string } {`), or Go's `struct` or `interface`.
+fn opens_type(before: &str) -> bool {
+    let before = before.trim_end();
+    let word = before
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(before, |i| &before[i + 1..]);
+    before.ends_with([':', '<', '|', '&', ',']) || matches!(word, "struct" | "interface")
+}
+
+/// The characters of `s` outside string literals, with their index. A `'` followed by a
+/// name that no `'` closes is a Rust lifetime (`&'a str`), not a string.
+fn code_chars(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = s.char_indices();
+    std::iter::from_fn(move || {
+        loop {
+            let (i, c) = chars.next()?;
+            let quote = match c {
+                '"' | '`' => c,
+                '\'' if !is_lifetime(&s[i + 1..]) => c,
+                _ => return Some((i, c)),
+            };
+            while let Some((_, c)) = chars.next() {
+                if c == '\\' {
+                    chars.next();
+                } else if c == quote {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Whether `rest`, after a `'`, is the name of a lifetime: a name not closed by `'`.
+fn is_lifetime(rest: &str) -> bool {
+    let name = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    name > 0 && !rest[name..].starts_with('\'')
 }
 
 /// The length of `v` rendered as text, as tools answer by default.
@@ -1708,6 +1802,54 @@ mod tests {
             (
                 "function f(x: string): string;",
                 "function f(x: string): string",
+            ),
+            // Braces that open a return type are not the body.
+            (
+                "function objectReturn(id: string): { id: string; ok: boolean } { return { id }; }",
+                "function objectReturn(id: string): { id: string; ok: boolean }",
+            ),
+            (
+                "function load(id: string): Promise<{ id: string }> { return get(id); }",
+                "function load(id: string): Promise<{ id: string }>",
+            ),
+            (
+                "function pick(): A | { b: number } & { c: string } { return x; }",
+                "function pick(): A | { b: number } & { c: string }",
+            ),
+            (
+                "func Anon() struct{ X int } { return struct{ X int }{1} }",
+                "func Anon() struct{ X int }",
+            ),
+            (
+                "func Any() interface{} { return nil }",
+                "func Any() interface{}",
+            ),
+            ("func Ret() mystruct { return x }", "func Ret() mystruct"),
+            // Generics: their `=>`, `->`, `=` and parentheses are not the body.
+            (
+                "genericArrow = <T extends (a: number) => string>(fn: T, x: number): string => fn(x)",
+                "genericArrow = <T extends (a: number) => string>(fn: T, x: number): string",
+            ),
+            (
+                "fn iter(&self) -> impl Iterator<Item = u8> + '_ { self.0.iter() }",
+                "fn iter(&self) -> impl Iterator<Item = u8> + '_",
+            ),
+            (
+                "fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str { x }",
+                "fn get<'a, F: Fn(u8) -> u8>(x: &'a str, f: F) -> &'a str",
+            ),
+            (
+                "on = (m: Map<string, () => void>): void => m.clear()",
+                "on = (m: Map<string, () => void>): void",
+            ),
+            // Brackets, `=>` and quotes inside string literals do not count.
+            (
+                "parenInString = (s = \")\", t = \"=>\"): string => s + t",
+                "parenInString = (s = \")\", t = \"=>\"): string",
+            ),
+            (
+                "quoted = (s = ')', t = `{`): string => s + t",
+                "quoted = (s = ')', t = `{`): string",
             ),
         ];
         for (sig, short) in cases {

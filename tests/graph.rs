@@ -3196,18 +3196,23 @@ fn file_outline_detail_levels_and_short_signatures() {
 
 #[test]
 fn file_outline_lists_fewer_related_files_by_default() {
-    // Twelve files call `core.py` without importing it.
+    // Thirty files call `core.py` without importing it; one imports it too.
     let mut files = vec![(
         "core.py",
         "def shared_helper(value):\n    \"\"\"Doubles the value.\"\"\"\n    result = value * 2\n    \
          return result\n"
             .to_string(),
     )];
-    let callers: Vec<String> = (0..12).map(|i| format!("caller_{i:02}.py")).collect();
+    let callers: Vec<String> = (0..30).map(|i| format!("caller_{i:02}.py")).collect();
     for (i, name) in callers.iter().enumerate() {
         let body = format!("def use_{i}():\n    return shared_helper({i})\n");
         files.push((name.as_str(), body));
     }
+    files.push((
+        "importer.py",
+        "from core import shared_helper\n\ndef twice():\n    return shared_helper(shared_helper(1))\n"
+            .to_string(),
+    ));
     let repo = TempRepo::new("outline-related", &files);
     let related = |detail: &str| -> Vec<String> {
         let (ok, text) = tool_text_in(
@@ -3222,8 +3227,12 @@ fn file_outline_lists_fewer_related_files_by_default() {
             .map(|f| f["file"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(related("full"), callers);
-    assert_eq!(related("signatures"), callers[..10]);
+    // Up to 25 either way; by default without the file already among the importers.
+    let full = related("full");
+    assert_eq!(full.len(), 25);
+    assert_eq!(full[0], "importer.py");
+    assert_eq!(full[1..], callers[..24]);
+    assert_eq!(related("signatures"), callers[..25]);
 }
 
 #[test]
@@ -3244,13 +3253,14 @@ fn file_outline_is_never_larger_than_a_small_file() {
         );
     }
 
-    // Too small for an outline: the header and the note, which says how to get it.
+    // Too small for an outline: the header, the note, which says how to get it, and the
+    // importers, which reading the file does not tell; the names do not fit too.
     let geometry = outline_text(&repo, "src/geometry.ts", None);
     let note = "read_code is cheaper; detail=signatures shows the whole outline";
     assert!(
         geometry.starts_with("file: src/geometry.ts\nlines: ")
             && geometry.contains("\nnote: file is ")
-            && geometry.ends_with(note),
+            && geometry.ends_with(&format!("{note}\nimported_by: [src/shapes.ts]")),
         "{geometry}"
     );
     assert!(!geometry.contains("symbols"), "{geometry}");
@@ -3284,10 +3294,63 @@ fn file_outline_is_never_larger_than_a_small_file() {
         v.get("symbols").is_none() && v.get("imports").is_none(),
         "{v}"
     );
+    assert_eq!(v["imported_by"], json!(["src/shapes.ts"]), "{v}");
     // Files larger than their outline get no note.
     for path in ["src/render.ts", "src/shapes.ts"] {
         assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
     }
+}
+
+#[test]
+fn file_outline_of_a_small_file_prefers_importers_to_names() {
+    let pad = format!("// {}\n", "-".repeat(85));
+    let repo = TempRepo::new(
+        "outline-importers",
+        &[
+            (
+                "lib.ts",
+                format!("{pad}{pad}export const inc = (a: number): number => a + 1;\n"),
+            ),
+            (
+                "wide.ts",
+                format!(
+                    "{pad}{pad}export const wide = (first: number, second: number, third: number, \
+                     fourth: number): number => first;\n"
+                ),
+            ),
+            (
+                "consumers/a_rather_long_importer_name.ts",
+                "import { inc } from \"../lib\";\nimport { wide } from \"../wide\";\n\n\
+                 export const two = () => wide(inc(inc(0)), 0, 0, 0);\n"
+                    .to_string(),
+            ),
+        ],
+    );
+    let size = |path: &str| std::fs::read_to_string(repo.0.join(path)).unwrap().len();
+    let importers = "\nimported_by: [consumers/a_rather_long_importer_name.ts]";
+
+    // Room for the importers or the names, not both: the importers, which the file does
+    // not tell.
+    let lib = outline_text(&repo, "lib.ts", None);
+    let names = "\nsymbol_ids: lib.ts::<name>\nsymbols:\n  - name: inc; kind: function; lines: 3-3";
+    assert!(
+        lib.ends_with(importers) && !lib.contains("symbols"),
+        "{lib}"
+    );
+    assert!(lib.len() <= size("lib.ts"), "{lib}");
+    assert!(lib.len() - importers.len() + names.len() <= size("lib.ts"));
+    assert!(lib.len() + names.len() > size("lib.ts"));
+
+    // Room for both: the names, then the importers, as in the whole outline.
+    let wide = outline_text(&repo, "wide.ts", None);
+    assert!(
+        wide.contains("shows the whole outline\nsymbol_ids: wide.ts::<name>\n")
+            && wide.ends_with(&format!(
+                "  - name: wide; kind: function; lines: 3-3{importers}"
+            )),
+        "{wide}"
+    );
+    assert!(wide.len() <= size("wide.ts"), "{wide}");
 }
 
 #[test]
