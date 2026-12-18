@@ -446,7 +446,11 @@ impl Server {
     /// Runs a tool and renders its result: plain text tools as is, structured ones as
     /// compact text cut to `token_budget`, or as full JSON with `format: "json"`.
     pub fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
-        self.render_tool(name, a, narrow_hint(name))
+        let hint = match name {
+            "find_usages" => usages::shorter_hint(matches!(opt_str(a, "of"), Ok(Some(_)))),
+            _ => narrow_hint(name),
+        };
+        self.render_tool(name, a, hint)
     }
 
     /// A tool's answer as text (or JSON); `hint` says how to get a smaller one when cut.
@@ -918,7 +922,6 @@ fn narrow_hint(tool: &str) -> &'static str {
         "insights" => "lower top",
         "diff_impact" => "narrow with path, lower depth or limit, or raise min_confidence",
         "find_paths" => "lower max_paths or restrict edge_kinds",
-        "find_usages" => "pass `of` or lower limit",
         _ => "narrow the request",
     }
 }

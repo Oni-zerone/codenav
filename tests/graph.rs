@@ -4159,8 +4159,45 @@ fn find_usages_lists_at_most_limit_groups() {
     assert_eq!(v["usages"].as_array().unwrap().len(), 2, "{v}");
     assert_eq!(
         v["note"],
-        "showing 2 of 5 usage groups: pass `of` or raise limit"
+        "showing 2 of 5 usage groups: raise limit for more, or pass `of` to narrow"
     );
+}
+
+/// `Machine` declaring `still`, and `n` functions reading it.
+fn machine_users_repo(name: &str, n: usize) -> TempRepo {
+    let src: String =
+        std::iter::once("export interface Machine { still: boolean }\n".to_string())
+            .chain((0..n).map(|i| {
+                format!("export function useMachine{i}(m: Machine) {{ return m.still; }}\n")
+            }))
+            .collect();
+    TempRepo::new(name, &[("a.ts", src)])
+}
+
+#[test]
+fn find_usages_with_of_does_not_suggest_it() {
+    let repo = machine_users_repo("usages-limit-of", 5);
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "still", "of": "Machine", "limit": 2, "format": "json" }),
+    );
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["note"],
+        "showing 2 of 5 usage groups: raise limit for more"
+    );
+
+    let repo = machine_users_repo("usages-cut-of", 200);
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "still", "of": "Machine", "token_budget": 1000 }),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("would show all; or lower limit"), "{text}");
+    assert!(!text.contains("pass `of`"), "{text}");
 }
 
 /// A name declared by many types: `n` interfaces declaring `id`, and `n` functions using it.
@@ -4188,7 +4225,7 @@ fn find_usages_limits_declarations_too() {
     assert_eq!(v["declared_in"].as_array().unwrap().len(), 2, "{v}");
     assert_eq!(
         v["note"],
-        "showing 2 of 3 usage groups and 2 of 3 declaring symbols: pass `of` or raise limit"
+        "showing 2 of 3 usage groups and 2 of 3 declaring symbols: raise limit for more, or pass `of` to narrow"
     );
 }
 
@@ -4203,6 +4240,10 @@ fn a_cut_find_usages_drops_declarations_before_usages() {
     assert!(ok, "{text}");
     assert!(text.contains("), declared_in."), "{text}");
     assert!(!text.contains("declared_in:"), "{text}");
+    assert!(
+        text.contains("would show all; or lower limit, or pass `of` to narrow"),
+        "{text}"
+    );
     assert!(
         text.contains("usages:\n  - in: b_uses.ts::readRecord0; kind: read; lines: 1\n"),
         "{text}"

@@ -277,11 +277,11 @@ fn access_kind(access: Node) -> MemberUseKind {
 
 /// An identifier among a macro's tokens (Rust `format!("{}", x.name)`), which are not
 /// parsed as expressions: a member access when it follows a `.`, called when a
-/// parenthesised token tree follows it, read otherwise. `None`: not after a `.`.
+/// parenthesised token tree follows it (after a turbofish, `x.collect::<Vec<_>>()`), read
+/// otherwise. `None`: not after a `.`.
 fn token_access_kind(token: Node) -> Option<MemberUseKind> {
     token.prev_sibling().filter(|p| p.kind() == ".")?;
-    let called = token
-        .next_sibling()
+    let called = skip_turbofish(token.next_sibling())
         .filter(|n| n.kind() == "token_tree")
         .and_then(|n| n.child(0))
         .is_some_and(|open| open.kind() == "(");
@@ -290,6 +290,31 @@ fn token_access_kind(token: Node) -> Option<MemberUseKind> {
     } else {
         MemberUseKind::Read
     })
+}
+
+/// The token after a macro's `::<…>` turbofish starting at `token`, or `token` itself
+/// when no turbofish starts there.
+fn skip_turbofish(token: Option<Node>) -> Option<Node> {
+    let open = token
+        .filter(|t| t.kind() == "::")
+        .and_then(|colons| colons.next_sibling())
+        .filter(|t| t.kind() == "<");
+    let Some(open) = open else { return token };
+    let mut depth = 0usize;
+    let mut cur = Some(open);
+    while let Some(t) = cur {
+        match t.kind() {
+            "<" => depth += 1,
+            ">" => depth = depth.saturating_sub(1),
+            ">>" => depth = depth.saturating_sub(2),
+            _ => {}
+        }
+        cur = t.next_sibling();
+        if depth == 0 {
+            return cur;
+        }
+    }
+    None
 }
 
 /// A key of the literal a top-level constant is initialised with (`const SHEETS = { a: 1 }`,
@@ -933,20 +958,31 @@ mod tests {
     fn rust_member_uses_inside_macros() {
         // Macro arguments are tokens, not expressions: `.still` is an access after a `.`.
         let src = "fn f(s: &S) {\n    println!(\"{}\", s.still);\n    assert!(a.b.still > still);\n\
-                   \x20   let v = json!({ \"k\": s.still() });\n    m!(still, ..still);\n}\n";
+                   \x20   let v = json!({ \"k\": s.still() });\n    m!(still, ..still);\n\
+                   \x20   vec![x.still::<Vec<_>>()];\n    m!(x.still::<HashMap<K, Vec<V>>>(), x.still::<T>);\n}\n";
         assert_eq!(
             uses(Lang::Rust, src, "still"),
-            [(2, Read), (3, Read), (4, Call)]
+            [
+                (2, Read),
+                (3, Read),
+                (4, Call),
+                (6, Call),
+                (7, Call),
+                (7, Read)
+            ]
         );
     }
 
     #[test]
     fn typescript_constructor_parameter_properties_are_fields() {
         let src = "class E {\n  constructor(m: string, public code: number, readonly hint?: string,\n\
-                   \x20   private readonly z = 1) {}\n}\nfunction f(code: number) { return code; }\n";
+                   \x20   private readonly z = 1, readonly x: number, public y?: number) {}\n}\n\
+                   function f(code: number) { return code; }\n";
         assert_eq!(uses(Lang::TypeScript, src, "code"), [(2, Declaration)]);
         assert_eq!(uses(Lang::TypeScript, src, "hint"), [(2, Declaration)]);
         assert_eq!(uses(Lang::TypeScript, src, "z"), [(3, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "x"), [(3, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "y"), [(3, Declaration)]);
         assert!(uses(Lang::TypeScript, src, "m").is_empty());
     }
 

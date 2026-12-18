@@ -18,6 +18,19 @@ use crate::lang::Lang;
 /// The languages searched, for the answers that find nothing.
 const SEARCHED: &str = "JS/TS, Python and Rust files";
 
+/// How to keep only the uses of one declaration, suggested while `of` is not given.
+const NARROW: &str = ", or pass `of` to narrow";
+
+/// How to get a shorter answer when it is cut to the token budget: fewer groups, or
+/// only the uses of one declaration while `of` is not given.
+pub fn shorter_hint(of_given: bool) -> &'static str {
+    if of_given {
+        "lower limit"
+    } else {
+        "lower limit, or pass `of` to narrow"
+    }
+}
+
 /// The uses found in one file.
 struct FileUses {
     file: usize,
@@ -274,8 +287,9 @@ fn note(
         .map(|(n, what)| format!("{limit} of {n} {what}"))
         .collect();
     if !shown.is_empty() {
+        let narrow = if of.is_some() { "" } else { NARROW };
         parts.push(format!(
-            "showing {}: pass `of` or raise limit",
+            "showing {}: raise limit for more{narrow}",
             shown.join(" and ")
         ));
     }
