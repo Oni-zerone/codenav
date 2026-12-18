@@ -1,6 +1,9 @@
 //! Tool output for LLMs: a compact YAML-like rendering of JSON results and a cut to an
 //! approximate token budget, with the truncation notice at the top so a reader cannot
 //! mistake a cut for an absence.
+//!
+//! The budget is soft: an output that misses it by a small margin is returned whole,
+//! because repeating the call for the last few lines costs more than the cut saves.
 
 use serde_json::{Map, Value};
 
@@ -8,8 +11,17 @@ pub const CHARS_PER_TOKEN: usize = 3;
 pub const DEFAULT_TOKEN_BUDGET: usize = 2000;
 pub const MIN_TOKEN_BUDGET: usize = 200;
 pub const MAX_TOKEN_BUDGET: usize = 100_000;
+/// An output up to this much over its budget is returned whole instead of being cut.
+pub const SOFT_MARGIN_PERCENT: usize = 25;
 /// Room kept for the truncation notice when the output has to be cut.
 const NOTICE_RESERVE: usize = 300;
+/// The names of the cut sections take at most this much of the notice.
+const CUT_NAMES_MAX: usize = 100;
+/// Section names longer than this are clipped in the notice.
+const SECTION_NAME_MAX: usize = 40;
+/// A section is cut line by line only while less than `1/PARTIAL_SHARE` of the room
+/// is used; past that it is dropped whole, so the output does not stop mid-list.
+const PARTIAL_SHARE: usize = 2;
 /// Room kept for the `… N more lines cut` marker of a partially shown block.
 const MARKER_RESERVE: usize = 40;
 /// Headers longer than this are clipped, so they cannot eat the budget.
@@ -17,12 +29,41 @@ const HEADER_MAX: usize = 400;
 /// Collections of scalars shorter than this are written on one line.
 const INLINE_MAX: usize = 200;
 
+/// Whether an output of `len` bytes is returned whole for `token_budget`: within the
+/// budget plus the soft margin. The margin never takes an output past the maximum
+/// budget, which stays a hard limit.
+pub fn fits_whole(len: usize, token_budget: usize) -> bool {
+    let hard = token_budget.saturating_mul(CHARS_PER_TOKEN);
+    let margin = (hard as u128 * SOFT_MARGIN_PERCENT as u128 / 100) as usize;
+    let ceiling = hard.max(MAX_TOKEN_BUDGET * CHARS_PER_TOKEN);
+    len <= hard.saturating_add(margin).min(ceiling)
+}
+
+/// The notice that opens a cut output: what is shown (`shown`, then `cut` for what was
+/// left out, possibly empty), and the budget that shows all `full` bytes.
+fn truncation_notice(
+    shown: &str,
+    cut: &str,
+    full: usize,
+    token_budget: usize,
+    hint: &str,
+) -> String {
+    let needed = full.div_ceil(CHARS_PER_TOKEN);
+    let advice = if needed <= MAX_TOKEN_BUDGET {
+        format!("token_budget={needed} would show all; or {hint}")
+    } else {
+        format!("the full output exceeds the max token_budget={MAX_TOKEN_BUDGET}; {hint}")
+    };
+    format!("[!] TRUNCATED: showing {shown} (~{token_budget}-token budget){cut}. {advice}.")
+}
+
 /// Keeps whole blocks within the budget, cutting the first block that does not fit
 /// line by line, and announces any cut at the top. `unit` names what a block is
 /// ("nodes", "lines"); `hint` tells the reader how to narrow the request.
 ///
-/// Lengths are measured on the exact text written, so the suggested budget in the
-/// notice is always enough to show everything.
+/// An output within the soft margin over the budget is returned whole; a cut one stays
+/// within the budget. Lengths are measured on the exact text written, so the suggested
+/// budget in the notice is always enough to show everything.
 pub fn fit_blocks(
     header: &str,
     blocks: &[Vec<String>],
@@ -35,10 +76,11 @@ pub fn fit_blocks(
     let limit = token_budget.saturating_mul(CHARS_PER_TOKEN);
     let header = clip(header, HEADER_MAX);
     let rendered: Vec<String> = blocks.iter().map(|b| b.join("\n")).collect();
-    let full = join(&header, None, sep, &rendered).len();
-    if full <= limit {
-        return join(&header, None, sep, &rendered);
+    let all = join(&header, None, sep, &rendered);
+    if fits_whole(all.len(), token_budget) {
+        return all;
     }
+    let full = all.len();
 
     // Cut: header + body must leave room for the notice.
     let budget = limit.saturating_sub(NOTICE_RESERVE);
@@ -82,15 +124,103 @@ pub fn fit_blocks(
     } else {
         format!("{whole} of {} {unit}", blocks.len())
     };
-    let needed = full.div_ceil(CHARS_PER_TOKEN);
-    let advice = if needed <= MAX_TOKEN_BUDGET {
-        format!("token_budget={needed} would show all; or {hint}")
-    } else {
-        format!("the full output exceeds the max token_budget={MAX_TOKEN_BUDGET}; {hint}")
-    };
-    let notice =
-        format!("[!] TRUNCATED: showing {shown} (~{token_budget}-token budget). {advice}.");
+    let notice = truncation_notice(&shown, "", full, token_budget, hint);
     join(&header, Some(&notice), sep, &[body])
+}
+
+/// A named part of an output that can be dropped whole when the output is cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub name: String,
+    pub lines: Vec<String>,
+}
+
+/// Like `fit_blocks` for an output made of named sections, in order of importance.
+/// When it has to be cut, trailing sections are dropped whole and named in the notice
+/// (`; cut: a, b`), instead of stopping wherever the budget runs out. The first section
+/// that does not fit is cut line by line only if little has been shown before it, and
+/// the notice says how many of its lines were kept.
+pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hint: &str) -> String {
+    let header = clip(header, HEADER_MAX);
+    let rendered: Vec<String> = sections.iter().map(|s| s.lines.join("\n")).collect();
+    let all = join(&header, None, "\n", &rendered);
+    if fits_whole(all.len(), token_budget) {
+        return all;
+    }
+
+    let limit = token_budget.saturating_mul(CHARS_PER_TOKEN);
+    let prefix = if header.is_empty() {
+        0
+    } else {
+        header.len() + 1
+    };
+    let room = limit.saturating_sub(NOTICE_RESERVE).saturating_sub(prefix);
+    let mut body = String::new();
+    let mut shown = 0;
+    let mut kept = 0;
+    for (s, text) in sections.iter().zip(&rendered) {
+        if !push_within(&mut body, text, room) {
+            break;
+        }
+        shown += s.lines.len();
+        kept += 1;
+    }
+
+    let mut cut: Vec<String> = Vec::new();
+    if let Some(s) = sections.get(kept) {
+        let lines = if body.len() < room / PARTIAL_SHARE {
+            s.lines
+                .iter()
+                .take_while(|l| push_within(&mut body, l, room))
+                .count()
+        } else {
+            0
+        };
+        shown += lines;
+        let name = clip(&s.name, SECTION_NAME_MAX);
+        cut.push(match lines {
+            0 => name,
+            n => format!("{name} ({n} of {} lines kept)", s.lines.len()),
+        });
+        let dropped = &sections[kept + 1..];
+        cut.extend(dropped.iter().map(|s| clip(&s.name, SECTION_NAME_MAX)));
+    }
+
+    let total: usize = sections.iter().map(|s| s.lines.len()).sum();
+    let shown = format!("{shown} of {total} lines");
+    let cut = format!("; cut: {}", name_list(&cut));
+    let notice = truncation_notice(&shown, &cut, all.len(), token_budget, hint);
+    join(&header, Some(&notice), "\n", &[body])
+}
+
+/// Appends `text` to `body` on a new line if the result stays within `room` bytes.
+fn push_within(body: &mut String, text: &str, room: usize) -> bool {
+    let gap = usize::from(!body.is_empty());
+    if body.len() + gap + text.len() > room {
+        return false;
+    }
+    if gap == 1 {
+        body.push('\n');
+    }
+    body.push_str(text);
+    true
+}
+
+/// `a, b and 3 more`, within `CUT_NAMES_MAX` bytes.
+fn name_list(names: &[String]) -> String {
+    const MORE_RESERVE: usize = 16;
+    let mut out = String::new();
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 && out.len() + 2 + name.len() + MORE_RESERVE > CUT_NAMES_MAX {
+            out.push_str(&format!(" and {} more", names.len() - i));
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(name);
+    }
+    out
 }
 
 /// `header`, optional notice and blocks, skipping empty parts.
@@ -123,19 +253,35 @@ pub fn clip(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// `v` as compact text if it fits `token_budget` whole (what `fit_value` then returns).
+/// `v` as compact text if it is returned whole for `token_budget` (what `fit_value`
+/// then returns): within the budget or its soft margin.
 pub fn whole_value(v: &Value, token_budget: usize) -> Option<String> {
     let text = to_lines(v).join("\n");
-    (text.len() <= token_budget.saturating_mul(CHARS_PER_TOKEN)).then_some(text)
+    fits_whole(text.len(), token_budget).then_some(text)
 }
 
-/// Renders a JSON result as compact YAML-like text cut to the budget.
+/// Renders a JSON result as compact YAML-like text cut to the budget. The top-level
+/// fields of an object are its sections: see `fit_sections`.
 pub fn fit_value(v: &Value, token_budget: usize, hint: &str) -> String {
-    if let Some(text) = whole_value(v, token_budget) {
-        return text;
+    if let Value::Object(m) = v {
+        return fit_sections("", &sections(m), token_budget, hint);
     }
     let blocks: Vec<Vec<String>> = to_lines(v).into_iter().map(|l| vec![l]).collect();
     fit_blocks("", &blocks, token_budget, "lines", hint)
+}
+
+/// One section per field, named after it, with the lines `to_lines` writes for it.
+pub fn sections(m: &Map<String, Value>) -> Vec<Section> {
+    m.iter()
+        .map(|(k, v)| {
+            let mut lines = Vec::new();
+            write_field(k, v, 0, &mut lines);
+            Section {
+                name: k.clone(),
+                lines,
+            }
+        })
+        .collect()
 }
 
 /// YAML-like lines: no quotes or braces, short scalar collections on one line,
@@ -214,27 +360,29 @@ fn inline(v: &Value) -> Option<String> {
 
 fn write_fields(m: &Map<String, Value>, indent: usize, out: &mut Vec<String>) {
     for (k, v) in m {
-        match v {
-            Value::Array(a) if a.is_empty() => out.push(format!("{}{k}: []", pad(indent))),
-            Value::Object(o) if o.is_empty() => out.push(format!("{}{k}: {{}}", pad(indent))),
-            Value::Array(_) => match inline(v) {
-                Some(s) => out.push(format!("{}{k}: [{s}]", pad(indent))),
-                None => {
-                    out.push(format!("{}{k}:", pad(indent)));
-                    if let Value::Array(a) = v {
-                        a.iter().for_each(|item| write_item(item, indent + 2, out));
-                    }
-                }
-            },
-            Value::Object(o) => match inline(v) {
-                Some(s) => out.push(format!("{}{k}: {{{s}}}", pad(indent))),
-                None => {
-                    out.push(format!("{}{k}:", pad(indent)));
-                    write_fields(o, indent + 2, out);
-                }
-            },
-            scalar => push_scalar(&format!("{k}: "), scalar, indent, out),
-        }
+        write_field(k, v, indent, out);
+    }
+}
+
+fn write_field(k: &str, v: &Value, indent: usize, out: &mut Vec<String>) {
+    match v {
+        Value::Array(a) if a.is_empty() => out.push(format!("{}{k}: []", pad(indent))),
+        Value::Object(o) if o.is_empty() => out.push(format!("{}{k}: {{}}", pad(indent))),
+        Value::Array(a) => match inline(v) {
+            Some(s) => out.push(format!("{}{k}: [{s}]", pad(indent))),
+            None => {
+                out.push(format!("{}{k}:", pad(indent)));
+                a.iter().for_each(|item| write_item(item, indent + 2, out));
+            }
+        },
+        Value::Object(o) => match inline(v) {
+            Some(s) => out.push(format!("{}{k}: {{{s}}}", pad(indent))),
+            None => {
+                out.push(format!("{}{k}:", pad(indent)));
+                write_fields(o, indent + 2, out);
+            }
+        },
+        scalar => push_scalar(&format!("{k}: "), scalar, indent, out),
     }
 }
 
@@ -366,8 +514,10 @@ mod tests {
             for blocks in &shapes {
                 for budget in [200, 333, 1000, 5000] {
                     let out = fit_blocks("Question: q", blocks, budget, unit, "narrow");
+                    // A cut output stays within the budget, a whole one within the margin.
+                    let cut = out.contains("TRUNCATED");
                     assert!(
-                        out.len() <= budget * CHARS_PER_TOKEN,
+                        fits_whole(out.len(), budget) && !(cut && over(&out, budget)),
                         "{unit} {budget}: {}",
                         out.len()
                     );
@@ -379,6 +529,154 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether `out` is longer than the budget itself, margin excluded.
+    fn over(out: &str, budget: usize) -> bool {
+        out.len() > budget * CHARS_PER_TOKEN
+    }
+
+    /// `n` one-line blocks whose text, joined by newlines, is exactly `len` bytes.
+    fn lines_of(len: usize, n: usize) -> Vec<Vec<String>> {
+        let each = (len + 1) / n - 1;
+        let last = len - (each + 1) * (n - 1);
+        let mut lines = vec![vec!["x".repeat(each)]; n - 1];
+        lines.push(vec!["y".repeat(last)]);
+        assert_eq!(lines.concat().join("\n").len(), len);
+        lines
+    }
+
+    #[test]
+    fn soft_margin_returns_near_misses_whole() {
+        let hard = DEFAULT_TOKEN_BUDGET * CHARS_PER_TOKEN;
+        // The near misses measured in the field, then the edge of the margin.
+        for percent in [0, 6, 10, 12, 21, 25] {
+            let len = hard + hard * percent / 100;
+            let blocks = lines_of(len, 100);
+            let out = fit_blocks("", &blocks, DEFAULT_TOKEN_BUDGET, "lines", "narrow");
+            assert_eq!(out.len(), len, "{percent}% over");
+            assert!(!out.contains("TRUNCATED"), "{percent}% over");
+        }
+        // One byte past the margin: cut as before, within the budget itself.
+        let len = hard + hard / 4 + 1;
+        let out = fit_blocks(
+            "",
+            &lines_of(len, 100),
+            DEFAULT_TOKEN_BUDGET,
+            "lines",
+            "narrow",
+        );
+        assert!(
+            out.starts_with("[!] TRUNCATED: showing 7") && out.contains(" of 100 lines (~2000-"),
+            "{}",
+            &out[..120]
+        );
+        assert!(out.contains("token_budget=2501 would show all; or narrow."));
+        assert!(!over(&out, DEFAULT_TOKEN_BUDGET), "{}", out.len());
+    }
+
+    #[test]
+    fn soft_margin_applies_to_values_and_sections() {
+        // 31 bytes a line, newline included.
+        let items = |n: usize| -> Vec<String> { (0..n).map(|i| format!("{i:026}")).collect() };
+        let value = |n: usize| json!({ "items": items(n) });
+        let len = |n: usize| to_lines(&value(n)).join("\n").len();
+        // 24 lines and the `items:` line: exactly the 750 bytes a 200-token budget allows.
+        assert_eq!((len(24), len(25)), (750, 781));
+        assert!(whole_value(&value(24), 200).is_some());
+        assert!(whole_value(&value(25), 200).is_none());
+        assert!(!fit_value(&value(24), 200, "narrow").contains("TRUNCATED"));
+        let cut = fit_value(&value(25), 200, "narrow");
+        assert!(cut.starts_with("[!] TRUNCATED"), "{cut}");
+        assert!(!over(&cut, 200), "{}", cut.len());
+    }
+
+    #[test]
+    fn margin_stops_at_the_maximum_budget() {
+        let max = MAX_TOKEN_BUDGET * CHARS_PER_TOKEN;
+        assert!(fits_whole(max, MAX_TOKEN_BUDGET));
+        assert!(!fits_whole(max + 1, MAX_TOKEN_BUDGET));
+        // A budget near the maximum gets only the part of the margin below it.
+        assert!(fits_whole(max, 90_000));
+        assert!(!fits_whole(max + 1, 90_000));
+        assert!(fits_whole(749, MIN_TOKEN_BUDGET + 50) && !fits_whole(751, MIN_TOKEN_BUDGET));
+        assert!(fits_whole(usize::MAX, usize::MAX));
+    }
+
+    fn section(name: &str, lines: usize) -> Section {
+        Section {
+            name: name.into(),
+            lines: (0..lines).map(|i| format!("{name} line {i:04}")).collect(),
+        }
+    }
+
+    #[test]
+    fn cut_drops_whole_trailing_sections_and_names_them() {
+        // 500 tokens: 1500 bytes, 1200 of them for the body.
+        let parts = [
+            section("summary", 5),
+            section("direct", 40),
+            section("indirect", 80),
+            section("tests", 3),
+        ];
+        let out = fit_sections("H", &parts, 500, "narrow");
+        let notice = out.lines().nth(1).unwrap();
+        assert_eq!(
+            notice,
+            "[!] TRUNCATED: showing 45 of 128 lines (~500-token budget); cut: indirect, tests. \
+             token_budget=780 would show all; or narrow."
+        );
+        // `direct` ends whole and nothing of the dropped sections is shown.
+        assert!(out.ends_with("direct line 0039"), "{out}");
+        assert!(!out.contains("indirect line") && !out.contains("tests line"));
+        assert!(!over(&out, 500), "{}", out.len());
+        let all = fit_sections("H", &parts, 780, "narrow");
+        assert!(!all.contains("TRUNCATED") && all.ends_with("tests line 0002"));
+    }
+
+    #[test]
+    fn a_section_too_long_on_its_own_is_cut_by_line() {
+        let parts = [
+            section("count", 1),
+            section("results", 400),
+            section("notes", 2),
+        ];
+        let out = fit_sections("", &parts, 500, "narrow");
+        let notice = out.lines().next().unwrap();
+        assert!(
+            notice.contains("; cut: results (") && notice.contains(" of 400 lines kept), notes. "),
+            "{notice}"
+        );
+        assert!(out.contains("results line 0000") && !out.contains("notes line"));
+        assert!(!over(&out, 500), "{}", out.len());
+        // Once most of the room is used, the next section is dropped instead.
+        let parts = [section("first", 60), section("second", 400)];
+        let out = fit_sections("", &parts, 500, "narrow");
+        assert!(out.contains("; cut: second. "), "{out}");
+        assert!(out.ends_with("first line 0059"), "{out}");
+    }
+
+    #[test]
+    fn cut_section_names_fit_the_notice() {
+        let mut parts = vec![section("head", 30)];
+        parts.extend((0..80).map(|i| section(&format!("section_number_{i}"), 20)));
+        let out = fit_sections("", &parts, 200, "narrow");
+        let notice = out.lines().next().unwrap();
+        assert!(notice.contains(" more. token_budget="), "{notice}");
+        assert!(notice.len() <= NOTICE_RESERVE, "{}", notice.len());
+        assert!(!over(&out, 200), "{}", out.len());
+    }
+
+    #[test]
+    fn value_sections_follow_the_top_level_fields() {
+        let v = json!({ "id": "a", "calls": ["x y", "z"], "empty": [] });
+        let Value::Object(m) = &v else { unreachable!() };
+        let parts = sections(m);
+        let names: Vec<&str> = parts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["id", "calls", "empty"]);
+        assert_eq!(parts[1].lines, ["calls:", "  - x y", "  - z"]);
+        let joined: Vec<String> = parts.into_iter().flat_map(|s| s.lines).collect();
+        assert_eq!(joined, to_lines(&v));
     }
 
     #[test]

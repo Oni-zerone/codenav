@@ -91,10 +91,12 @@ works. When the name is ambiguous the tool answers with the candidate ids.
 - **Start broad, then narrow.** Use `explore` before chaining `search_symbols`, `get_symbol`
   and `get_neighbors`: it often answers in one call. If it returns `low_confidence: true`, the
   question barely matched the code, so retry with names from the code, or pass `seeds`.
-- **Respect the budget.** Output defaults to about 2000 tokens. When it is cut, the first line
-  gives the `token_budget` needed to see everything and a hint to narrow the request. Narrow
-  first, and raise `token_budget` (up to 100000) only if you need the rest. `format: "json"`
-  returns the full structured result with no budget, except in `explore` and `read_code`.
+- **Respect the budget.** Output defaults to about 2000 tokens; a result up to 25% over the
+  budget still comes back whole. When it is cut, the first line gives the `token_budget` needed
+  to see everything, the sections left out (`; cut: indirect, tests`) and a hint to narrow the
+  request. Narrow first, and raise `token_budget` (up to 100000) only if you need the rest.
+  `format: "json"` returns the full structured result with no budget, except in `explore` and
+  `read_code`.
 - **Check the confidence.** Calls are resolved by name, without a type checker, so an edge can
   be wrong. Answers label edges that are not `exact`:
   - `inferred`: one candidate, found by proximity or unique in the repository;

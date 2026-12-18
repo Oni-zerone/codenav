@@ -1020,7 +1020,7 @@ fn edge_kinds(a: &Value) -> Result<Vec<EdgeKind>> {
 
 fn tool_definitions() -> Value {
     let mut tools = base_tool_definitions();
-    let budget = json!({ "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000. Output beyond it is cut with a notice at the top." });
+    let budget = json!({ "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000. Output up to 25% over it is returned whole; a longer one is cut, with a notice at the top that names the sections left out." });
     let format = json!({ "type": "string", "enum": ["text", "json"], "description": "text (default): compact, cut to token_budget. json: the full structured result, no budget." });
     let project = json!({ "type": "string", "description": "Repository to answer about, by name (see list_projects) or path; default: the first served." });
     let min_confidence = json!({ "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Follow only edges at least this sure: exact, inferred (exact + inferred) or ambiguous (all, default)." });
@@ -1101,7 +1101,7 @@ fn base_tool_definitions() -> Value {
                 "depth": { "type": "integer", "description": "1-6, default 2." },
                 "direction": { "type": "string", "enum": ["out", "in", "both"], "description": "Default both (bfs) / out (dfs)." },
                 "edge_kinds": edge_kinds.clone(),
-                "token_budget": { "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000." }
+                "token_budget": { "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000. Output up to 25% over it is returned whole; a longer one is cut with a notice at the top." }
             }, "required": ["question"] }
         },
         {
