@@ -18,6 +18,7 @@ use crate::live::Live;
 use crate::output;
 use crate::packages;
 use crate::query::{self, Direction, EdgeFilter};
+use crate::resolve;
 use crate::tests_for;
 use crate::vcs;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ edges are contains, imports, calls, inherits and references. \
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
+An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
+saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
 self/type qualifier), inferred (found by proximity or unique in the repository) or ambiguous (one of \
 several same-named candidates: may be a false positive, verify with read_code). Only non-exact edges \
@@ -109,6 +112,9 @@ pub struct Server {
     embeddings: Option<Embeddings>,
     /// A shorter view of the last tool's result, for a text answer over its budget.
     summary: Option<Value>,
+    /// Where the last tool found the nodes it was asked about, when not where the caller
+    /// said: shown first in its answer.
+    notes: Vec<String>,
 }
 
 impl Server {
@@ -136,6 +142,7 @@ impl Server {
             clock: 0,
             embeddings: None,
             summary: None,
+            notes: Vec::new(),
         }
     }
 
@@ -455,16 +462,22 @@ impl Server {
         }
         let budget = token_budget(a)?;
         self.summary = None;
+        self.notes.clear();
         let v = self.run_tool(name, a)?;
+        let notes = std::mem::take(&mut self.notes);
         let summary = self.summary.take();
         Ok(match v {
             Value::String(text) => text,
-            v if format == "json" => serde_json::to_string(&v)?,
-            v => match output::whole_value(&v, budget) {
-                Some(text) => text,
-                // Too long: the tool's summary, if it has one, so what gets cut matters least.
-                None => output::fit_value(summary.as_ref().unwrap_or(&v), budget, hint),
-            },
+            v if format == "json" => serde_json::to_string(&with_notes(v, &notes))?,
+            v => {
+                let text = noted_lines(&v, &notes).join("\n");
+                if output::fits_whole(text.len(), budget) {
+                    text
+                } else {
+                    // Too long: the tool's summary, if it has one, so what gets cut matters least.
+                    fit_noted(summary.as_ref().unwrap_or(&v), &notes, budget, hint)
+                }
+            }
         })
     }
 
@@ -510,9 +523,11 @@ impl Server {
                 let (c, from) = match a.get("community").filter(|v| !v.is_null()) {
                     Some(_) => (uint(a, "community", 0)?, None),
                     None => {
-                        let i = query::resolve(g, &string(a, "id").map_err(|_| {
-                            anyhow!("pass `id` (a node in the community) or `community` (its number)")
-                        })?)?;
+                        anyhow::ensure!(
+                            a.get("id").is_some_and(Value::is_string),
+                            "pass `id` (a node in the community) or `community` (its number)"
+                        );
+                        let i = node_arg(g, a, "id", &mut self.notes)?;
                         let c = g.nodes[i].community.ok_or_else(|| {
                             anyhow!(
                                 "`{}` has no community (external packages are not clustered)",
@@ -584,7 +599,7 @@ impl Server {
                 ))
             }
             "get_symbol" => {
-                let i = query::resolve(g, &string(a, "id")?)?;
+                let i = node_arg(g, a, "id", &mut self.notes)?;
                 let code = opt_bool(a, "include_code")?.unwrap_or(true);
                 let mut v = query::symbol_details(g, self.cur.root(), i, code);
                 // An external package that another served project declares (same
@@ -608,7 +623,7 @@ impl Server {
                 Ok(v)
             }
             "get_neighbors" => {
-                let i = query::resolve(g, &string(a, "id")?)?;
+                let i = node_arg(g, a, "id", &mut self.notes)?;
                 let dir = a
                     .get("direction")
                     .and_then(Value::as_str)
@@ -630,8 +645,8 @@ impl Server {
                 ))
             }
             "find_paths" => {
-                let from = query::resolve(g, &string(a, "from")?)?;
-                let to = query::resolve(g, &string(a, "to")?)?;
+                let from = node_arg(g, a, "from", &mut self.notes)?;
+                let to = node_arg(g, a, "to", &mut self.notes)?;
                 Ok(query::find_paths(
                     g,
                     from,
@@ -646,7 +661,7 @@ impl Server {
                 ))
             }
             "file_outline" => {
-                let i = query::resolve(g, &string(a, "path")?)?;
+                let i = resolve::strict(g, &string(a, "path")?)?;
                 let file = if g.nodes[i].kind == SymKind::File {
                     i
                 } else {
@@ -655,7 +670,7 @@ impl Server {
                 Ok(query::file_outline(g, file))
             }
             "impact_analysis" => {
-                let i = query::resolve(g, &string(a, "id")?)?;
+                let i = node_arg(g, a, "id", &mut self.notes)?;
                 let depth = uint(a, "depth", 3)?.clamp(1, 8) as u32;
                 let limit = uint(a, "limit", 200)?;
                 let impact = query::impact_of(g, i, depth, min_confidence(a)?);
@@ -682,7 +697,7 @@ impl Server {
                 )
             }
             "tests_for" => {
-                let i = query::resolve(g, &string(a, "id")?)?;
+                let i = node_arg(g, a, "id", &mut self.notes)?;
                 // Guesses among same-named candidates would list unrelated tests.
                 let min = match opt_str(a, "min_confidence")? {
                     Some(c) => parse_confidence(c)?,
@@ -766,6 +781,72 @@ impl Server {
             _ => Err(anyhow!("unknown tool `{name}`")),
         }
     }
+}
+
+/// The node a tool's argument names. One found somewhere else than the reference said
+/// (`resolve::resolve`) leaves a note in `notes`, for the answer.
+fn node_arg(g: &Graph, a: &Value, key: &str, notes: &mut Vec<String>) -> Result<usize> {
+    let found = resolve::resolve(g, &string(a, key)?)?;
+    notes.extend(found.note);
+    Ok(found.node)
+}
+
+/// A tool's answer as lines of text, after one `note:` line for `notes`. A note of the
+/// answer itself stays where it is, on its own line.
+fn noted_lines(v: &Value, notes: &[String]) -> Vec<String> {
+    noted_sections(v, notes)
+        .into_iter()
+        .flat_map(|s| s.lines)
+        .collect()
+}
+
+/// A tool's answer cut to `budget` by sections (`output::fit_sections`), with the
+/// `note:` line for `notes` as the first one, so it stays first under the notice.
+fn fit_noted(v: &Value, notes: &[String], budget: usize, hint: &str) -> String {
+    if notes.is_empty() {
+        return output::fit_value(v, budget, hint);
+    }
+    output::fit_sections("", &noted_sections(v, notes), budget, hint)
+}
+
+/// The sections of a tool's answer: one `resolution` section with the `note:` line for
+/// `notes`, if any, then a section per top-level field (or the whole answer if it is
+/// not an object).
+fn noted_sections(v: &Value, notes: &[String]) -> Vec<output::Section> {
+    let mut sections = Vec::new();
+    if !notes.is_empty() {
+        sections.push(output::Section {
+            name: "resolution".into(),
+            lines: output::to_lines(&json!({ "note": notes.join("; ") })),
+        });
+    }
+    match v {
+        Value::Object(m) => sections.extend(output::sections(m)),
+        v => sections.push(output::Section {
+            name: "result".into(),
+            lines: output::to_lines(v),
+        }),
+    }
+    sections
+}
+
+/// A tool's JSON answer with `notes` as its first field. An object has one `note`: a
+/// note of the answer itself follows them in that field.
+fn with_notes(v: Value, notes: &[String]) -> Value {
+    let mut fields = match v {
+        Value::Object(fields) if !notes.is_empty() => fields,
+        v => return v,
+    };
+    let own = fields.shift_remove("note");
+    let note: Vec<&str> = notes
+        .iter()
+        .map(String::as_str)
+        .chain(own.as_ref().and_then(Value::as_str))
+        .collect();
+    let mut out = serde_json::Map::new();
+    out.insert("note".into(), json!(note.join("; ")));
+    out.extend(fields);
+    Value::Object(out)
 }
 
 fn token_budget(a: &Value) -> Result<usize> {
@@ -1118,7 +1199,7 @@ fn base_tool_definitions() -> Value {
             "name": "get_symbol",
             "description": "Details of one node: signature, doc, parent, all incoming/outgoing relations grouped by kind, and its source code.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string", "description": "Node id (or unique name / file path)." },
+                "id": { "type": "string", "description": "Node id (or unique name / file path). `<file>::<name>` with the wrong file resolves to the only symbol with that name, with a note." },
                 "include_code": { "type": "boolean", "description": "Include source (default true)." }
             }, "required": ["id"] }
         },
@@ -1230,4 +1311,81 @@ fn base_tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_notes_come_first_and_leave_the_answers_own_note_in_place() {
+        let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
+        let v = json!({ "target": "f", "note": "summary first", "count": 2 });
+        assert_eq!(
+            noted_lines(&v, &notes),
+            [
+                "note: resolved to b.ts::f (not in a.ts)",
+                "target: f",
+                "note: summary first",
+                "count: 2"
+            ]
+        );
+        let both = ["moved a".to_string(), "moved b".to_string()];
+        assert_eq!(noted_lines(&v, &both)[0], "note: moved a; moved b");
+        assert_eq!(noted_lines(&v, &[]), output::to_lines(&v));
+    }
+
+    #[test]
+    fn a_cut_answer_keeps_its_note_first_and_drops_whole_sections() {
+        let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
+        let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("line {i:04}")).collect() };
+        let v = json!({ "target": "f", "direct": lines(30), "indirect": lines(200) });
+        let out = fit_noted(&v, &notes, 300, "narrow");
+        let mut rows = out.lines();
+        let notice = rows.next().unwrap();
+        assert!(notice.starts_with("[!] TRUNCATED: showing "), "{notice}");
+        assert!(notice.contains("; cut: indirect. "), "{notice}");
+        assert_eq!(rows.next(), Some("note: resolved to b.ts::f (not in a.ts)"));
+        assert_eq!(rows.next(), Some("target: f"));
+        // The lines counted are the lines written, the note included.
+        let written = out.lines().count() - 1;
+        assert!(
+            notice.contains(&format!("showing {written} of 234 lines")),
+            "{notice}"
+        );
+        assert!(out.len() <= 300 * output::CHARS_PER_TOKEN, "{}", out.len());
+        // The suggested budget shows everything, note and all.
+        let whole = noted_lines(&v, &notes).join("\n");
+        let needed = whole.len().div_ceil(output::CHARS_PER_TOKEN);
+        assert!(notice.contains(&format!("token_budget={needed} would show all")));
+        assert_eq!(fit_noted(&v, &notes, needed, "narrow"), whole);
+        // Without notes, the answer is cut as any other value.
+        assert_eq!(
+            fit_noted(&v, &[], 300, "narrow"),
+            output::fit_value(&v, 300, "narrow")
+        );
+    }
+
+    #[test]
+    fn json_notes_come_first_and_keep_the_answers_own_note() {
+        let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
+        let v = with_notes(json!({ "target": "f", "truncated": false }), &notes);
+        assert_eq!(
+            v.to_string(),
+            r#"{"note":"resolved to b.ts::f (not in a.ts)","target":"f","truncated":false}"#
+        );
+        let v = with_notes(json!({ "target": "f", "note": "summary first" }), &notes);
+        assert_eq!(
+            v.to_string(),
+            r#"{"note":"resolved to b.ts::f (not in a.ts); summary first","target":"f"}"#
+        );
+    }
+
+    #[test]
+    fn answers_without_notes_are_untouched() {
+        let v = json!({ "target": "f", "note": "summary first" });
+        assert_eq!(with_notes(v.clone(), &[]), v);
+        let text = Value::String("text".into());
+        assert_eq!(with_notes(text.clone(), &["moved".to_string()]), text);
+    }
 }

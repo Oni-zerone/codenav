@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::communities;
@@ -43,46 +42,6 @@ pub fn summary(g: &Graph, i: usize) -> Value {
         v["signature"] = json!(n.signature);
     }
     v
-}
-
-/// Accepts an exact id, a file path, a qualified suffix (`Graph::load`) or a bare name.
-pub fn resolve(g: &Graph, query: &str) -> Result<usize> {
-    let query = query.trim();
-    if query.is_empty() {
-        bail!("empty node reference");
-    }
-    if let Some(&i) = g.by_id.get(query).or(g.by_file.get(query)) {
-        return Ok(i);
-    }
-    let mut cands: Vec<usize> = g
-        .by_name
-        .get(&query.to_lowercase())
-        .cloned()
-        .unwrap_or_default();
-    if cands.is_empty() {
-        let suffix = format!("::{query}");
-        cands = (0..g.nodes.len())
-            .filter(|&i| g.nodes[i].id.ends_with(&suffix) || g.nodes[i].file.ends_with(query))
-            .collect();
-        cands.retain(|&i| g.nodes[i].kind == SymKind::File || g.nodes[i].id.ends_with(&suffix));
-    }
-    match cands.len() {
-        0 => bail!("no node matches `{query}`; use search_symbols to find valid ids"),
-        1 => Ok(cands[0]),
-        _ => {
-            cands.sort_by_key(|&i| std::cmp::Reverse(g.degree(i)));
-            let list: Vec<String> = cands
-                .iter()
-                .take(15)
-                .map(|&i| g.nodes[i].id.clone())
-                .collect();
-            bail!(
-                "`{query}` is ambiguous ({} matches), pass one of these ids:\n{}",
-                cands.len(),
-                list.join("\n")
-            )
-        }
-    }
 }
 
 /// How a search result matched the query, best first.

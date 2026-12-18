@@ -3295,3 +3295,296 @@ fn mcp_stdio_handshake() {
         "{text}"
     );
 }
+
+/// The repository of the unknown-id checks: `isFixed` lives in `src/use.ts` only,
+/// `load` in three files, and `src/types.ts` defines neither.
+fn relocation_repo(name: &str) -> TempRepo {
+    let load = "export function load() { return 1 }\n";
+    TempRepo::new(
+        name,
+        &[
+            (
+                "src/types.ts",
+                "export interface Machine { name: string; still: boolean }\n".into(),
+            ),
+            (
+                "src/use.ts",
+                "import { Machine } from \"./types\";\n\
+                 export function isFixed(m: Machine) { return m.still === true }\n\
+                 export function isFree(m: Machine) { return !isFixed(m) }\n"
+                    .into(),
+            ),
+            (
+                "src/use.test.ts",
+                "import { isFixed } from \"./use\";\n\
+                 test(\"fixed\", () => { isFixed({ name: \"a\", still: true }) })\n"
+                    .into(),
+            ),
+            ("src/app/load.ts", load.into()),
+            ("src/load.ts", load.into()),
+            ("lib/deep/load.ts", load.into()),
+        ],
+    )
+}
+
+/// The id arguments of the tools that resolve a relocated name, for a node reference.
+fn id_tools(id: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("get_symbol", json!({ "id": id })),
+        ("get_neighbors", json!({ "id": id })),
+        ("impact_analysis", json!({ "id": id })),
+        ("tests_for", json!({ "id": id })),
+        (
+            "find_paths",
+            json!({ "from": id, "to": "src/use.ts::isFree" }),
+        ),
+        (
+            "find_paths",
+            json!({ "from": "src/use.ts::isFree", "to": id }),
+        ),
+        ("get_community", json!({ "id": id })),
+    ]
+}
+
+fn json_in(repo: &TempRepo, name: &str, mut args: Value) -> Value {
+    args["format"] = json!("json");
+    let (ok, text) = tool_text_in(&repo.0, name, args.clone());
+    assert!(ok, "{name} {args}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn an_id_with_the_wrong_file_resolves_with_a_note() {
+    let repo = relocation_repo("relocated");
+    let note = "resolved to src/use.ts::isFixed (not in src/types.ts)";
+
+    // The issue's case: one call, the symbol and where it was found, first.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/types.ts::isFixed" }),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.starts_with(&format!("note: {note}\nid: src/use.ts::isFixed\n")),
+        "{text}"
+    );
+
+    for (tool, args) in id_tools("src/types.ts::isFixed") {
+        let wrong = json_in(&repo, tool, args.clone());
+        assert_eq!(wrong["note"], note, "{tool}: {wrong}");
+        assert_eq!(
+            wrong.as_object().unwrap().keys().next().unwrap(),
+            "note",
+            "{tool}: the note comes first"
+        );
+        // Apart from the note, the answer is the one for the right id.
+        let right = args.to_string().replace("src/types.ts", "src/use.ts");
+        let right = json_in(&repo, tool, serde_json::from_str(&right).unwrap());
+        let mut rest = wrong.clone();
+        rest.as_object_mut().unwrap().shift_remove("note");
+        assert_eq!(rest, right, "{tool}");
+    }
+
+    // Both ends of a path, each with its note.
+    let paths = json_in(
+        &repo,
+        "find_paths",
+        json!({ "from": "src/types.ts::isFree", "to": "src/gone.ts::isFixed" }),
+    );
+    assert_eq!(
+        paths["note"],
+        "resolved to src/use.ts::isFree (not in src/types.ts); \
+         resolved to src/use.ts::isFixed (not in src/gone.ts)",
+        "{paths}"
+    );
+    assert_eq!(paths["paths"].as_array().unwrap().len(), 1, "{paths}");
+}
+
+/// `shared` of `src/core.ts` called from forty files: answers about it exceed a small
+/// budget. `src/types.ts` does not define it.
+fn crowded_repo(name: &str) -> TempRepo {
+    let mut files = vec![
+        (
+            "src/types.ts".to_string(),
+            "export type Id = string\n".to_string(),
+        ),
+        (
+            "src/core.ts".to_string(),
+            "export function shared() { return 1 }\n".to_string(),
+        ),
+    ];
+    for i in 0..40 {
+        files.push((
+            format!("src/area{}/caller{i}.ts", i % 4),
+            format!(
+                "import {{ shared }} from \"../core\";\n\
+                 export function caller{i}() {{ return shared() }}\n"
+            ),
+        ));
+    }
+    let files: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    TempRepo::new(name, &files)
+}
+
+#[test]
+fn a_cut_answer_keeps_the_resolution_note_first() {
+    let repo = crowded_repo("relocated-cut");
+    let note = "note: resolved to src/core.ts::shared (not in src/types.ts)";
+    let cut = |tool: &str, id: &str| {
+        let (ok, text) = tool_text_in(&repo.0, tool, json!({ "id": id, "token_budget": 300 }));
+        assert!(ok, "{tool}: {text}");
+        assert!(text.starts_with("[!] TRUNCATED: showing"), "{tool}: {text}");
+        text
+    };
+
+    // With and without a summary for long answers: the note is the first line shown.
+    for tool in ["impact_analysis", "get_neighbors", "get_symbol"] {
+        let text = cut(tool, "src/types.ts::shared");
+        assert_eq!(text.lines().nth(1), Some(note), "{tool}: {text}");
+    }
+
+    // The summary keeps its own note and its data: the answer for the right id, after
+    // the resolution note.
+    let wrong = cut("impact_analysis", "src/types.ts::shared");
+    let right = cut("impact_analysis", "src/core.ts::shared");
+    let shown = |text: &str| text.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
+    let (wrong, right) = (shown(&wrong), shown(&right));
+    assert!(wrong[1].starts_with("target:"), "{wrong:?}");
+    assert!(
+        wrong.iter().any(|l| l.starts_with("note: summary first")),
+        "{wrong:?}"
+    );
+    assert!(wrong.len() > 5, "{wrong:?}");
+    // The same lines as the right id, as far as the budget goes after the note.
+    assert_eq!(wrong[1..], right[..wrong.len() - 1], "{wrong:?}\n{right:?}");
+}
+
+#[test]
+fn an_owner_that_is_not_a_file_is_suggested_not_resolved() {
+    let repo = TempRepo::new(
+        "relocated-owner",
+        &[(
+            "src/server.ts",
+            "export class Server {\n  run() { return 1 }\n}\n".into(),
+        )],
+    );
+    for (tool, args) in id_tools("Client::run") {
+        // The other end of a path does not exist here: the unknown id fails first or alone.
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        if tool != "find_paths" {
+            assert!(
+                text.contains(
+                    "no node matches `Client::run`; did you mean: src/server.ts::Server::run"
+                ),
+                "{tool}: {text}"
+            );
+        }
+    }
+    // The member without its owner, in the file given, still resolves.
+    let v = json_in(&repo, "get_symbol", json!({ "id": "src/server.ts::run" }));
+    assert_eq!(v["note"], "resolved to src/server.ts::Server::run", "{v}");
+    assert_eq!(v["id"], "src/server.ts::Server::run", "{v}");
+}
+
+#[test]
+fn notes_do_not_deny_the_file_the_symbol_is_in() {
+    let repo = relocation_repo("relocated-tail");
+    for id in ["use.ts::isFixed", "::isFixed"] {
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!(v["note"], "resolved to src/use.ts::isFixed", "{id}: {v}");
+    }
+}
+
+#[test]
+fn an_id_without_a_name_is_refused_as_malformed() {
+    let repo = relocation_repo("malformed");
+    for (tool, args) in id_tools("src/types.ts::") {
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        assert!(
+            text.contains("malformed id `src/types.ts::`: no name after `::`"),
+            "{tool}: {text}"
+        );
+        assert!(!text.contains("closest names"), "{tool}: {text}");
+    }
+}
+
+#[test]
+fn right_ids_and_bare_names_resolve_without_a_note() {
+    let repo = relocation_repo("unrelocated");
+    for id in ["src/use.ts::isFixed", "isFixed"] {
+        for (tool, args) in id_tools(id) {
+            let v = json_in(&repo, tool, args);
+            assert!(v.get("note").is_none(), "{tool} {id}: {v}");
+        }
+    }
+    let (ok, text) = tool_text_in(&repo.0, "get_symbol", json!({ "id": "load" }));
+    assert!(
+        !ok && text.contains("`load` is ambiguous (3 matches)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_id_with_several_namesakes_lists_them_nearest_first() {
+    let repo = relocation_repo("namesakes");
+    for (tool, args) in id_tools("src/app/types.ts::load") {
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        assert!(
+            text.contains(
+                "no node matches `src/app/types.ts::load`; did you mean:\n\
+                 src/app/load.ts::load\nsrc/load.ts::load\nlib/deep/load.ts::load"
+            ),
+            "{tool}: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_id_missing_from_its_file_lists_the_closest_names() {
+    let repo = relocation_repo("closest");
+    for (tool, args) in id_tools("src/use.ts::isFixd") {
+        let (ok, text) = tool_text_in(&repo.0, tool, args);
+        assert!(!ok, "{tool}: {text}");
+        assert!(
+            text.contains(
+                "`src/use.ts` has no symbol `isFixd`; closest names there: isFixed, isFree"
+            ),
+            "{tool}: {text}"
+        );
+    }
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/gone.ts::nothing" }),
+    );
+    assert!(
+        !ok && text.contains("no node matches `src/gone.ts::nothing`; use search_symbols"),
+        "{text}"
+    );
+}
+
+#[test]
+fn tools_without_a_note_name_the_relocated_symbol() {
+    let repo = relocation_repo("strict");
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "file_outline",
+        json!({ "path": "src/types.ts::isFixed" }),
+    );
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("no node matches `src/types.ts::isFixed`; did you mean: src/use.ts::isFixed"),
+        "{text}"
+    );
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "explore",
+        json!({ "seeds": ["src/types.ts::isFixed", "src/use.ts::isFree"] }),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("did you mean: src/use.ts::isFixed"), "{text}");
+}

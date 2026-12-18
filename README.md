@@ -229,6 +229,20 @@ edges weigh half; `get_community` counts them separately (`ambiguous_edges`).
 Wherever an id is expected you can also pass a unique name (`Graph::load`, `UserService`) or a
 path: when it is ambiguous the tool answers with the list of candidate ids.
 
+An id that names the wrong file (`src/types.ts::isFixed` when `isFixed` is in `src/use.ts`) does
+not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths` (both ends),
+`impact_analysis`, `tests_for` and `get_community`:
+
+- answer for the only symbol with that name, starting with
+  `note: resolved to src/use.ts::isFixed (not in src/types.ts)`;
+- with several symbols of that name, fail with `did you mean:` and their ids, nearest file first;
+- when the file exists and the name is defined nowhere, fail with the closest names in that file.
+
+Only a file is replaced: when the first segment is the owner of a member (`Client::run` when the
+only `run` is `Server::run`), the same name under another owner is another symbol, and the error
+suggests it with `did you mean:`. `explore` seeds and `file_outline` do not redirect either: their
+error names the symbol found.
+
 ## Client configuration
 
 **Claude Code** (for the current repository):
@@ -276,6 +290,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
+| `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
 | `src/lib.rs` | The library: the graph format always, everything else with the default `indexer` feature |
