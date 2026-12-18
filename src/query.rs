@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::communities;
 use crate::graph::{Confidence, EdgeKind, Graph, SymKind};
+use crate::lang::Lang;
 
 const MAX_CODE_LINES: usize = 150;
 const MAX_LINE_BYTES: usize = 300;
@@ -462,32 +463,89 @@ pub fn find_paths(
     json!({ "found": true, "length": dist[&to], "paths": rendered })
 }
 
-pub fn file_outline(g: &Graph, file: usize) -> Value {
-    fn tree(g: &Graph, i: usize, depth: u32) -> Vec<Value> {
-        let mut children: Vec<usize> = g.out_edges[i]
-            .iter()
-            .map(|&e| &g.edges[e])
-            .filter(|e| e.kind == EdgeKind::Contains && g.nodes[e.to].file == g.nodes[i].file)
-            .map(|e| e.to)
-            .collect();
-        children.sort_by_key(|&c| g.nodes[c].line);
-        children
-            .into_iter()
-            .map(|c| {
-                let mut v = summary(g, c);
-                if let Some(doc) = &g.nodes[c].doc {
-                    v["doc"] = json!(doc);
-                }
-                if depth < 4 {
-                    let sub = tree(g, c, depth + 1);
-                    if !sub.is_empty() {
-                        v["members"] = json!(sub);
-                    }
-                }
-                v
-            })
-            .collect()
+/// How much `file_outline` shows of each symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// Name, kind and lines.
+    Names,
+    /// Also the signature, without the body a one-line definition carries.
+    Signatures,
+    /// Also the whole signature and the doc comment.
+    Full,
+}
+
+impl Detail {
+    pub fn parse(s: &str) -> Option<Detail> {
+        Some(match s {
+            "names" => Detail::Names,
+            "signatures" => Detail::Signatures,
+            "full" => Detail::Full,
+            _ => return None,
+        })
     }
+}
+
+/// Signatures in an outline are clipped to this many bytes (`Detail::Signatures`).
+const OUTLINE_SIGNATURE_MAX: usize = 100;
+
+/// Nesting levels of members shown under a symbol.
+const OUTLINE_DEPTH: u32 = 4;
+
+/// The files an outline lists as interacting most with its file: by default only those
+/// it neither imports nor is imported by, with `Detail::Full` all of them.
+const RELATED_FILES: usize = 10;
+const RELATED_FILES_FULL: usize = 25;
+
+/// The outline of `file`, `file_bytes` long on disk (`None` if unknown), at `detail`
+/// (`None`: the default, signatures).
+///
+/// An outline larger than the file costs more than reading it: a `note` says so. With an
+/// explicit `detail` the outline is returned anyway; with the default one the answer is
+/// only what fits within the file's size: the header, the note and, if they fit, the
+/// names of the symbols.
+pub fn file_outline(
+    g: &Graph,
+    file: usize,
+    detail: Option<Detail>,
+    file_bytes: Option<usize>,
+) -> Value {
+    let outline = |note: Option<&str>, detail: Detail| {
+        let mut v = outline_header(g, file);
+        if let Some(note) = note {
+            v["note"] = json!(note);
+        }
+        add_outline(&mut v, g, file, detail);
+        v
+    };
+    let v = outline(None, detail.unwrap_or(Detail::Signatures));
+    let Some(bytes) = file_bytes.filter(|&b| rendered_len(&v) > b) else {
+        return v;
+    };
+    let note = format!(
+        "file is {} lines: read_code is cheaper",
+        g.nodes[file].end_line
+    );
+    if let Some(detail) = detail {
+        return outline(Some(&note), detail);
+    }
+    let mut short = outline_header(g, file);
+    short["note"] = json!(format!("{note}; detail=signatures shows the whole outline"));
+    let symbols = outline_symbols(g, file, file, Detail::Names, 0);
+    if !symbols.is_empty() {
+        let mut named = short.clone();
+        add_symbols(&mut named, g, file, symbols);
+        if rendered_len(&named) <= bytes {
+            return named;
+        }
+    }
+    short
+}
+
+/// Adds to `v` the symbols defined in `file` (nested), its imports, importers and the
+/// files it interacts with most. Symbols are named relative to the file: the id of `name`
+/// is `<file>::<name>`, as the `symbol_ids` field says.
+fn add_outline(v: &mut Value, g: &Graph, file: usize, detail: Detail) {
+    add_symbols(v, g, file, outline_symbols(g, file, file, detail, 0));
     let imports: Vec<&str> = g.out_edges[file]
         .iter()
         .map(|&e| &g.edges[e])
@@ -501,8 +559,23 @@ pub fn file_outline(g: &Graph, file: usize) -> Value {
         .map(|e| g.nodes[e.from].id.as_str())
         .collect();
     imported_by.sort();
+    let related = related_files(g, file, detail, |f| {
+        imports.contains(&f) || imported_by.contains(&f)
+    });
+    v["imports"] = json!(imports);
+    v["imported_by"] = json!(imported_by);
+    v["related_files"] = json!(related);
+}
 
-    // Files whose symbols interact with this file's symbols (calls/inheritance/types).
+/// The files whose symbols interact most with those of `file` (calls, inheritance,
+/// types), with the count each way. By default those `listed` already (imports and
+/// importers) are left out.
+fn related_files(
+    g: &Graph,
+    file: usize,
+    detail: Detail,
+    listed: impl Fn(&str) -> bool,
+) -> Vec<Value> {
     let mut related: HashMap<&str, (u32, u32)> = HashMap::new();
     for (i, n) in g.nodes.iter().enumerate() {
         if n.file != g.nodes[file].file || n.kind == SymKind::File {
@@ -525,21 +598,148 @@ pub fn file_outline(g: &Graph, file: usize) -> Value {
     }
     let mut related: Vec<(&str, (u32, u32))> = related.into_iter().collect();
     related.sort_by_key(|(f, (o, i))| (std::cmp::Reverse(o + i), *f));
-    let related: Vec<Value> = related
+    let full = detail == Detail::Full;
+    related
         .iter()
-        .take(25)
+        .filter(|(f, _)| full || !listed(f))
+        .take(if full {
+            RELATED_FILES_FULL
+        } else {
+            RELATED_FILES
+        })
         .map(|(f, (o, i))| json!({ "file": f, "uses": o, "used_by": i }))
-        .collect();
+        .collect()
+}
 
-    json!({
-        "file": g.nodes[file].id,
-        "lines": g.nodes[file].end_line,
-        "language": g.nodes[file].lang,
-        "symbols": tree(g, file, 0),
-        "imports": imports,
-        "imported_by": imported_by,
-        "related_files": related,
-    })
+fn outline_header(g: &Graph, file: usize) -> Value {
+    let f = &g.nodes[file];
+    json!({ "file": f.id, "lines": f.end_line, "language": f.lang })
+}
+
+/// Adds the `symbols` of an outline, with the `symbol_ids` line that names them.
+fn add_symbols(v: &mut Value, g: &Graph, file: usize, symbols: Vec<Value>) {
+    if !symbols.is_empty() {
+        v["symbol_ids"] = json!(format!("{}::<name>", g.nodes[file].id));
+    }
+    v["symbols"] = json!(symbols);
+}
+
+/// The members of `i` defined in `file`, in source order, nested `OUTLINE_DEPTH` levels.
+fn outline_symbols(g: &Graph, file: usize, i: usize, detail: Detail, depth: u32) -> Vec<Value> {
+    let mut children: Vec<usize> = g.out_edges[i]
+        .iter()
+        .map(|&e| &g.edges[e])
+        .filter(|e| e.kind == EdgeKind::Contains && g.nodes[e.to].file == g.nodes[i].file)
+        .map(|e| e.to)
+        .collect();
+    children.sort_by_key(|&c| g.nodes[c].line);
+    children
+        .into_iter()
+        .map(|c| {
+            let mut v = outline_entry(g, file, c, detail);
+            if depth < OUTLINE_DEPTH {
+                let sub = outline_symbols(g, file, c, detail, depth + 1);
+                if !sub.is_empty() {
+                    v["members"] = json!(sub);
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+/// One symbol of an outline: its name relative to `file`, kind, lines and, depending on
+/// `detail`, its signature and doc.
+fn outline_entry(g: &Graph, file: usize, i: usize, detail: Detail) -> Value {
+    let n = &g.nodes[i];
+    let file_id = &g.nodes[file].id;
+    let name =
+        n.id.strip_prefix(file_id.as_str())
+            .and_then(|rest| rest.strip_prefix("::"))
+            .unwrap_or(&n.id);
+    let mut v = json!({
+        "name": name,
+        "kind": n.kind.as_str(),
+        "lines": format!("{}-{}", n.line, n.end_line),
+    });
+    if n.signature.is_empty() || detail == Detail::Names {
+        return v;
+    }
+    if detail == Detail::Full {
+        v["signature"] = json!(n.signature);
+        if let Some(doc) = &n.doc {
+            v["doc"] = json!(doc);
+        }
+    } else {
+        let python = g.nodes[file].lang == Some(Lang::Python);
+        v["signature"] = json!(short_signature(&n.signature, n.kind, python));
+    }
+    v
+}
+
+/// `sig` without the body a one-line definition carries, clipped to
+/// `OUTLINE_SIGNATURE_MAX`: a function's ends with its parameters and return type. A
+/// final `;` goes too: it says nothing, and it keeps the entry from fitting on one line.
+fn short_signature(sig: &str, kind: SymKind, python: bool) -> String {
+    let sig = if matches!(kind, SymKind::Function | SymKind::Method) {
+        without_body(sig, python)
+    } else {
+        sig
+    };
+    let sig = sig.trim_end().trim_end_matches(';').trim_end();
+    crate::output::clip(sig, OUTLINE_SIGNATURE_MAX)
+}
+
+/// A function signature cut where its body starts: after the parameter list, at the
+/// first `{`, `=>`, ` = ` (or Python's `:`) outside brackets. Without a parameter list
+/// (`x => x + 1`) only at `=>`.
+fn without_body(sig: &str, python: bool) -> &str {
+    let arrow = sig.find("=>");
+    let params_end = sig
+        .find('(')
+        .filter(|&p| arrow.is_none_or(|a| p < a))
+        .and_then(|p| closing_paren(sig, p));
+    let (from, markers): (usize, &[&str]) = match params_end {
+        Some(end) if python => (end, &["{", "=>", " = ", ":"]),
+        Some(end) => (end, &["{", "=>", " = "]),
+        None => (0, &["=>"]),
+    };
+    let mut depth = 0usize;
+    for (i, c) in sig[from..].char_indices() {
+        let rest = &sig[from + i..];
+        if depth == 0 && markers.iter().any(|m| rest.starts_with(m)) {
+            return sig[..from + i].trim_end();
+        }
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    sig
+}
+
+/// The index just past the parenthesis that closes the one at `open`.
+fn closing_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The length of `v` rendered as text, as tools answer by default.
+fn rendered_len(v: &Value) -> usize {
+    crate::output::to_lines(v).join("\n").len()
 }
 
 /// What could break if `start` changes: everything that transitively depends on it
@@ -1472,5 +1672,67 @@ mod tests {
         assert!(in_path("src/a.rs", ""));
         assert!(!in_path("src2/a.rs", "src"));
         assert!(!in_path("src/abc.rs", "src/a"));
+    }
+
+    #[test]
+    fn outline_signatures_stop_where_the_body_starts() {
+        let function = |sig: &str| short_signature(sig, SymKind::Function, false);
+        let cases = [
+            // Arrow functions, also with function types in the parameters and the result.
+            (
+                "leg = (x: number, y: number): Shape => ({ t: \"line\", a: { x, y } })",
+                "leg = (x: number, y: number): Shape",
+            ),
+            (
+                "wrap = (cb: () => void): (() => void) => () => cb()",
+                "wrap = (cb: () => void): (() => void)",
+            ),
+            ("double = x => x * 2", "double = x"),
+            (
+                "const run = async (job) => { await job(); }",
+                "const run = async (job)",
+            ),
+            // One-line bodies in braces or after `=`.
+            ("fn one() -> u32 { 1 }", "fn one() -> u32"),
+            ("fun twice(x: Int): Int = x * 2", "fun twice(x: Int): Int"),
+            (
+                "func (r *Repo) Get(k string) string { return r.m[k] }",
+                "func (r *Repo) Get(k string) string",
+            ),
+            // Braces inside the parameters are kept; so are lone first lines.
+            (
+                "function figure({ s, view }: Ctx): Shape[]",
+                "function figure({ s, view }: Ctx): Shape[]",
+            ),
+            ("pub fn new(", "pub fn new("),
+            (
+                "function f(x: string): string;",
+                "function f(x: string): string",
+            ),
+        ];
+        for (sig, short) in cases {
+            assert_eq!(function(sig), short, "{sig}");
+        }
+        let python = |sig: &str| short_signature(sig, SymKind::Method, true);
+        assert_eq!(
+            python("def f(x: int) -> int: return x"),
+            "def f(x: int) -> int"
+        );
+        assert_eq!(python("def g(a=(1, 2)):"), "def g(a=(1, 2))");
+        // Not a function: only the final `;` and the width go.
+        let constant = |sig: &str| short_signature(sig, SymKind::Constant, false);
+        assert_eq!(constant("const X: &str = \"a\";"), "const X: &str = \"a\"");
+        let long = format!("TABLE = [{}]", "1, ".repeat(60));
+        let clipped = constant(&long);
+        assert!(clipped.len() <= OUTLINE_SIGNATURE_MAX && clipped.ends_with('…'));
+        assert!(function(&format!("fn f({})", "a: u8, ".repeat(30))).ends_with('…'));
+    }
+
+    #[test]
+    fn outline_detail_names() {
+        assert_eq!(Detail::parse("names"), Some(Detail::Names));
+        assert_eq!(Detail::parse("signatures"), Some(Detail::Signatures));
+        assert_eq!(Detail::parse("full"), Some(Detail::Full));
+        assert_eq!(Detail::parse("all"), None);
     }
 }

@@ -2988,9 +2988,15 @@ fn every_structured_tool_respects_token_budget() {
 /// The budget is soft: an answer up to 25% over it comes back whole, a longer one is cut.
 #[test]
 fn near_miss_results_are_returned_whole() {
-    // An outline and a line range that are both about 15% over the default budget.
-    let handlers: String = (0..67)
-        .map(|i| format!("def handler_{i}(request):\n    return request\n\n"))
+    // An outline and a line range that are both about 15% over the default budget (the
+    // outline smaller than its file, so that it is not replaced by a note).
+    let handlers: String = (0..78)
+        .map(|i| {
+            format!(
+                "def handler_{i}(request):\n    \"\"\"Answers the request.\"\"\"\n    \
+                 data = request.json()\n    return data\n\n"
+            )
+        })
         .collect();
     let totals: String = (0..150)
         .map(|i| format!("total_{i:03} = add(first_{i:03}, second_{i:03})\n"))
@@ -3047,6 +3053,240 @@ fn near_miss_results_are_returned_whole() {
             name == "file_outline",
             "{name}: {notice}"
         );
+    }
+}
+
+/// A copy of the `tests/fixtures/outline` repository, with an index of its own.
+fn outline_fixture(name: &str) -> TempRepo {
+    let repo = TempRepo::new(name, &[]);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/outline");
+    copy_tree(&fixture, &repo.0);
+    repo
+}
+
+/// `file_outline` of `path` in `repo` as text, with `detail` if given.
+fn outline_text(repo: &TempRepo, path: &str, detail: Option<&str>) -> String {
+    let mut args = json!({ "path": path });
+    if let Some(d) = detail {
+        args["detail"] = json!(d);
+    }
+    let (ok, text) = tool_text_in(&repo.0, "file_outline", args);
+    assert!(ok, "{path}: {text}");
+    text.trim_end().to_string()
+}
+
+#[test]
+fn file_outline_names_symbols_relative_to_the_file() {
+    let repo = outline_fixture("outline-names");
+    let text = outline_text(&repo, "src/shapes.ts", None);
+    // The path is written in the header and in the line saying how ids are made, not
+    // once per symbol; the other files keep their paths.
+    assert!(
+        text.starts_with("file: src/shapes.ts\n")
+            && text.contains("\nsymbol_ids: src/shapes.ts::<name>\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("src/shapes.ts").count(), 2, "{text}");
+    assert!(text.contains("\n  - name: regular; kind: function; lines: 45-52; "));
+    assert!(text.contains("\n      - name: Polygon::moved; kind: method; lines: 38-41; "));
+    assert!(text.contains("\nimports: [src/geometry.ts]\nimported_by: [src/render.ts]"));
+    // `<file>::<name>` is the id other tools take.
+    let (ok, symbol) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/shapes.ts::Polygon::moved", "include_code": false }),
+    );
+    assert!(ok && symbol.starts_with("id: src/shapes.ts::Polygon::moved\n"));
+
+    // The JSON answer has the same fields.
+    let (ok, json_text) = tool_text_in(
+        &repo.0,
+        "file_outline",
+        json!({ "path": "src/shapes.ts", "format": "json" }),
+    );
+    assert!(ok, "{json_text}");
+    let v: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(v["symbol_ids"], "src/shapes.ts::<name>");
+    let polygon = &v["symbols"][4];
+    assert_eq!(
+        (&polygon["name"], &polygon["kind"]),
+        (&json!("Polygon"), &json!("class"))
+    );
+    assert_eq!(polygon["members"][3]["name"], "Polygon::moved");
+    assert!(
+        polygon.get("id").is_none() && v.get("note").is_none(),
+        "{v}"
+    );
+}
+
+#[test]
+fn file_outline_detail_levels_and_short_signatures() {
+    let repo = outline_fixture("outline-detail");
+    // Signatures (the default) stop before the body of one-line definitions and
+    // leave the docs out.
+    let signatures = outline_text(&repo, "src/shapes.ts", None);
+    assert_eq!(
+        outline_text(&repo, "src/shapes.ts", Some("signatures")),
+        signatures
+    );
+    for line in [
+        "  - name: circleArea; kind: function; lines: 7-7; signature: circleArea = (r: number): number",
+        "  - name: perimeter; kind: function; lines: 11-11; signature: function perimeter(sides: number[]): number",
+        "      - name: Polygon::corners; kind: method; lines: 24-24; signature: corners(): number",
+    ] {
+        assert!(
+            signatures.lines().any(|l| l == line),
+            "{line}\n{signatures}"
+        );
+    }
+    for body in ["square(r)", "reduce(", "this.points", "white", "doc:"] {
+        assert!(!signatures.contains(body), "{body}\n{signatures}");
+    }
+    // A long constant is clipped at a fixed width.
+    let palette = signatures
+        .lines()
+        .find(|l| l.contains("signature: PALETTE = {"))
+        .unwrap();
+    assert!(palette.ends_with('…'), "{palette}");
+
+    // Names: no signatures.
+    let names = outline_text(&repo, "src/shapes.ts", Some("names"));
+    assert!(
+        names
+            .lines()
+            .any(|l| l == "  - name: circleArea; kind: function; lines: 7-7"),
+        "{names}"
+    );
+    assert!(
+        !names.contains("signature:") && !names.contains("doc:"),
+        "{names}"
+    );
+    assert!(names.len() < signatures.len());
+
+    // Full: whole signatures and docs (and here the note: it is larger than the file).
+    let full = outline_text(&repo, "src/shapes.ts", Some("full"));
+    for part in [
+        "signature: circleArea = (r: number): number => (TAU / 2) * square(r)",
+        "doc: The area of a circle of radius `r`.",
+        "white: \"#ffffff\" }",
+        "\nnote: file is ",
+    ] {
+        assert!(full.contains(part), "{part}\n{full}");
+    }
+
+    // Related files: by default not those already listed as imports or importers.
+    assert!(signatures.ends_with("\nrelated_files: []"), "{signatures}");
+    for file in ["src/render.ts", "src/geometry.ts"] {
+        assert!(
+            full.contains(&format!("\n  - file: {file}; uses: ")),
+            "{full}"
+        );
+    }
+
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "file_outline",
+        json!({ "path": "src/shapes.ts", "detail": "all" }),
+    );
+    assert!(
+        !ok && text.contains("detail must be names, signatures or full, got `all`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn file_outline_lists_fewer_related_files_by_default() {
+    // Twelve files call `core.py` without importing it.
+    let mut files = vec![(
+        "core.py",
+        "def shared_helper(value):\n    \"\"\"Doubles the value.\"\"\"\n    result = value * 2\n    \
+         return result\n"
+            .to_string(),
+    )];
+    let callers: Vec<String> = (0..12).map(|i| format!("caller_{i:02}.py")).collect();
+    for (i, name) in callers.iter().enumerate() {
+        let body = format!("def use_{i}():\n    return shared_helper({i})\n");
+        files.push((name.as_str(), body));
+    }
+    let repo = TempRepo::new("outline-related", &files);
+    let related = |detail: &str| -> Vec<String> {
+        let (ok, text) = tool_text_in(
+            &repo.0,
+            "file_outline",
+            json!({ "path": "core.py", "detail": detail, "format": "json" }),
+        );
+        assert!(ok, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let list = v["related_files"].as_array().unwrap();
+        list.iter()
+            .map(|f| f["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(related("full"), callers);
+    assert_eq!(related("signatures"), callers[..10]);
+}
+
+#[test]
+fn file_outline_is_never_larger_than_a_small_file() {
+    let repo = outline_fixture("outline-small");
+    let size = |path: &str| std::fs::read_to_string(repo.0.join(path)).unwrap().len();
+    for path in [
+        "src/geometry.ts",
+        "src/format.ts",
+        "src/render.ts",
+        "src/shapes.ts",
+    ] {
+        let text = outline_text(&repo, path, None);
+        assert!(
+            text.len() <= size(path),
+            "{path}: {} bytes\n{text}",
+            text.len()
+        );
+    }
+
+    // Too small for an outline: the header and the note, which says how to get it.
+    let geometry = outline_text(&repo, "src/geometry.ts", None);
+    let note = "read_code is cheaper; detail=signatures shows the whole outline";
+    assert!(
+        geometry.starts_with("file: src/geometry.ts\nlines: ")
+            && geometry.contains("\nnote: file is ")
+            && geometry.ends_with(note),
+        "{geometry}"
+    );
+    assert!(!geometry.contains("symbols"), "{geometry}");
+    // Its names fit: they come with the note.
+    let format = outline_text(&repo, "src/format.ts", None);
+    assert!(format.contains(note), "{format}");
+    assert!(
+        format.ends_with(
+            "symbols:\n  - name: money; kind: function; lines: 1-1\n  \
+             - name: percent; kind: function; lines: 3-3\n  \
+             - name: ratio; kind: function; lines: 5-5"
+        ),
+        "{format}"
+    );
+    // A detail asked for is honoured, with the note.
+    let asked = outline_text(&repo, "src/geometry.ts", Some("signatures"));
+    assert!(
+        asked.contains("read_code is cheaper\nsymbol_ids: src/geometry.ts::<name>\n")
+            && asked.contains("imported_by: [src/shapes.ts]"),
+        "{asked}"
+    );
+    let (ok, json_text) = tool_text_in(
+        &repo.0,
+        "file_outline",
+        json!({ "path": "src/geometry.ts", "format": "json" }),
+    );
+    assert!(ok, "{json_text}");
+    let v: Value = serde_json::from_str(&json_text).unwrap();
+    assert!(v["note"].as_str().unwrap().ends_with(note), "{v}");
+    assert!(
+        v.get("symbols").is_none() && v.get("imports").is_none(),
+        "{v}"
+    );
+    // Files larger than their outline get no note.
+    for path in ["src/render.ts", "src/shapes.ts"] {
+        assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
     }
 }
 

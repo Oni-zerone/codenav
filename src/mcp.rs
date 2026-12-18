@@ -667,7 +667,15 @@ impl Server {
                 } else {
                     g.file_of(i).ok_or_else(|| anyhow!("node has no file"))?
                 };
-                Ok(query::file_outline(g, file))
+                let detail = match opt_str(a, "detail")? {
+                    None => None,
+                    Some(s) => Some(query::Detail::parse(s).ok_or_else(|| {
+                        anyhow!("detail must be names, signatures or full, got `{s}`")
+                    })?),
+                };
+                let path = self.cur.root().join(&g.nodes[file].id);
+                let bytes = std::fs::metadata(path).ok().map(|m| m.len() as usize);
+                Ok(query::file_outline(g, file, detail, bytes))
             }
             "impact_analysis" => {
                 let i = node_arg(g, a, "id", &mut self.notes)?;
@@ -860,7 +868,7 @@ fn narrow_hint(tool: &str) -> &'static str {
         "get_symbol" => "pass include_code=false, or use get_neighbors with edge_kinds",
         "get_neighbors" => "narrow with direction, edge_kinds, depth or limit",
         "search_symbols" => "narrow with kinds, path or limit",
-        "file_outline" => "use get_symbol on the members you need",
+        "file_outline" => "pass detail=names, or use get_symbol on the members you need",
         "impact_analysis" => "lower depth or limit",
         "module_graph" => "lower depth or raise min_weight",
         "get_community" => "lower limit",
@@ -1228,9 +1236,10 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "file_outline",
-            "description": "Symbols defined in a file (nested), its imports, importers, and the files it interacts with most.",
+            "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only the symbol names are listed, if even they fit.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative file path." }
+                "path": { "type": "string", "description": "Repo-relative file path." },
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (up to 25, otherwise 10)." }
             }, "required": ["path"] }
         },
         {

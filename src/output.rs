@@ -141,13 +141,16 @@ pub struct Section {
 /// that does not fit is cut line by line only if what comes before it takes less than
 /// three quarters of the room, and the notice says how many of its lines were kept.
 ///
-/// A section without lines writes nothing: it is neither counted nor named as cut. A cut
-/// output stays within the budget as long as the notice alone does: the header is clipped
-/// further when it would not leave room for the notice.
+/// A section that writes nothing (no lines, or a single empty one) is neither counted nor
+/// named as cut. A cut output stays within the budget as long as the notice alone does:
+/// the header is clipped further when it would not leave room for the notice.
 pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hint: &str) -> String {
     let header = clip(header, HEADER_MAX);
-    let sections: Vec<&Section> = sections.iter().filter(|s| !s.lines.is_empty()).collect();
-    let rendered: Vec<String> = sections.iter().map(|s| s.lines.join("\n")).collect();
+    let (sections, rendered): (Vec<&Section>, Vec<String>) = sections
+        .iter()
+        .map(|s| (s, s.lines.join("\n")))
+        .filter(|(_, text)| !text.is_empty())
+        .unzip();
     let all = join(&header, None, "\n", &rendered);
     if fits_whole(all.len(), token_budget) {
         return all;
@@ -725,22 +728,32 @@ mod tests {
 
     #[test]
     fn empty_sections_are_neither_shown_nor_cut() {
+        // A section whose only line is empty writes nothing either.
+        let blank = |name: &str| Section {
+            name: name.into(),
+            lines: vec![String::new()],
+        };
         let parts = [
+            blank("leading"),
             section("count", 5),
             section("skipped", 0),
+            blank("blank"),
             section("results", 400),
             section("warnings", 0),
             section("notes", 2),
         ];
         let filled: Vec<Section> = parts
             .iter()
-            .filter(|s| !s.lines.is_empty())
+            .filter(|s| !s.lines.join("\n").is_empty())
             .cloned()
             .collect();
         for budget in [200, 500, 5000] {
             let out = fit_sections("", &parts, budget, "narrow");
             assert_eq!(out, fit_sections("", &filled, budget, "narrow"), "{budget}");
-            assert!(!out.contains("\n\n"), "{budget}: {out}");
+            assert!(
+                !out.contains("\n\n") && !out.starts_with('\n'),
+                "{budget}: {out}"
+            );
         }
         let out = fit_sections("", &parts, 500, "narrow");
         let notice = out.lines().next().unwrap();
@@ -751,7 +764,9 @@ mod tests {
             "{notice}"
         );
         assert!(
-            !notice.contains("skipped") && !notice.contains("warnings"),
+            ["skipped", "warnings", "blank", "leading"]
+                .iter()
+                .all(|name| !notice.contains(name)),
             "{notice}"
         );
         // Past the cut too: an empty section is not named as cut.
@@ -759,6 +774,7 @@ mod tests {
             section("first", 60),
             section("second", 400),
             section("none", 0),
+            blank("blank"),
         ];
         let out = fit_sections("", &parts, 500, "narrow");
         assert!(out.contains("; cut: second. "), "{out}");

@@ -73,7 +73,7 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | Who calls X? | `get_neighbors` with `id`, `direction: "in"`, `edge_kinds: ["calls"]` |
 | What does X depend on? | `get_neighbors` with `direction: "out"`, `depth: 2` |
 | How are A and B connected? | `find_paths` |
-| What is in this file? | `file_outline` |
+| What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
 | What breaks if I change X? | `impact_analysis` |
 | What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index) |
 | Which tests should I run? | `tests_for` |
@@ -84,7 +84,9 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | Show me these lines | `read_code` |
 
 Wherever a tool takes an `id`, a unique name (`Graph::load`, `UserService`) or a file path also
-works. When the name is ambiguous the tool answers with the candidate ids.
+works. When the name is ambiguous the tool answers with the candidate ids. `file_outline` names
+symbols relative to the file: the id of `name` is `<file>::<name>`. When it says `read_code is
+cheaper`, the file is smaller than its outline: read it instead.
 
 A `<file>::<name>` with the wrong file still answers when one symbol has that name: the result
 starts with `note: resolved to <id> (not in <file>)`, so check the note before trusting the file
