@@ -16,11 +16,13 @@ repo ──walk (.gitignore)──▶ tree-sitter parse (parallel) ──▶ fac
   `function`, `method`, `module`, `constant`, `macro`), external packages (`ext:requests`) and, in
   JS/TS, the runtime global APIs the code uses (`global:localStorage`, `global:fetch`,
   `document`, `window`, `navigator`, `sessionStorage`, `indexedDB`, `globalThis`, `process`), so
-  that "who uses localStorage" has an answer (`get_neighbors`, `explore`).
+  that "who uses localStorage" has an answer (`get_neighbors`, `explore`). The format also has
+  `field` (fields of types, keys of constants), which the indexer does not produce yet.
 - **Edges**: `contains`, `imports`, `calls`, `inherits` (extends/implements/conformance),
-  `references` (use of a type). Every edge has an occurrence count, the lines where it occurs
-  (`call_sites` for calls, shown by `get_symbol`, `get_neighbors` and `explore`) and a confidence
-  (`exact`, `inferred`, `ambiguous`).
+  `references` (use of a type), and for fields `reads` and `writes` (not produced yet). Every
+  edge has an occurrence count, the lines where it occurs (`call_sites` for calls, shown by
+  `get_symbol`, `get_neighbors` and `explore`) and a confidence (`exact`, `inferred`,
+  `ambiguous`).
 - **Stable, readable ids**: `src/graph.rs::Graph::load`, `py/app/models.py::User`.
 
 Supported languages: **Rust, Python, TypeScript/TSX, JavaScript/JSX, Go, Swift**.
@@ -126,10 +128,11 @@ the root. On macOS and Windows patterns are case-insensitive, as in git.
 
 The index is saved in `.codenav/` (which holds its own `.gitignore`, so it stays out of version
 control): `graph.cnav`, in a binary format that loads in a few milliseconds. To read it or process
-it with other tools, `codenav export` prints it as JSON. JSON indexes from earlier versions are
-read as they are and rewritten in the new format by the next save. `codenav tool` checks for
-sources newer than the index and re-indexes if there are any; `--no-refresh` (or the
-`CODENAV_NO_REFRESH` variable) skips the check, which helps scripts making many calls in a row.
+it with other tools, `codenav export` prints it as JSON. Indexes from earlier versions (JSON, or
+binary since format v4) are read as they are and rewritten in the new format by the next save.
+`codenav tool` checks for sources newer than the index and re-indexes if there are any;
+`--no-refresh` (or the `CODENAV_NO_REFRESH` variable) skips the check, which helps scripts making
+many calls in a row.
 
 `serve` starts right away from the saved index and, while it runs, keeps it up to date by itself
 (turn it off with `--no-refresh`): a background thread checks every few seconds whether the

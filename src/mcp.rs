@@ -1196,7 +1196,7 @@ fn tests_for_description() -> String {
 fn base_tool_definitions() -> Value {
     let edge_kinds = json!({
         "type": "array",
-        "items": { "type": "string", "enum": ["contains", "imports", "calls", "inherits", "references"] },
+        "items": { "type": "string", "enum": ["contains", "imports", "calls", "inherits", "references", "reads", "writes"] },
         "description": "Edge kinds to follow (default: all)."
     });
     json!([
@@ -1242,7 +1242,7 @@ fn base_tool_definitions() -> Value {
             "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Name or fragment, e.g. `UserService`, `auth login`, `Graph::load`." },
-                "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro"] } },
+                "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro", "field"] } },
                 "path": { "type": "string", "description": "Only nodes whose file path contains this string." },
                 "limit": { "type": "integer", "description": "Default 20." }
             }, "required": ["query"] }
@@ -1334,7 +1334,7 @@ fn base_tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "level": { "type": "string", "enum": ["file", "module"], "description": "Units to find cycles between (default file)." },
                 "depth": { "type": "integer", "description": "module level: directory depth of a module (default 2)." },
-                "edge_kinds": { "type": "array", "items": { "type": "string", "enum": ["imports", "calls", "inherits", "references"] }, "description": "Dependencies to follow (default imports)." },
+                "edge_kinds": { "type": "array", "items": { "type": "string", "enum": ["imports", "calls", "inherits", "references", "reads", "writes"] }, "description": "Dependencies to follow (default imports)." },
                 "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Least confidence of the edges followed (default inferred: guesses would add spurious cycles)." },
                 "max_length": { "type": "integer", "description": "Longest cycle reported, in units (2-20, default 6)." },
                 "limit": { "type": "integer", "description": "Components listed (default 20)." }
@@ -1442,6 +1442,37 @@ mod tests {
             v.to_string(),
             r#"{"note":"resolved to b.ts::f (not in a.ts); summary first","target":"f"}"#
         );
+    }
+
+    #[test]
+    fn schemas_list_the_kinds_of_fields_and_their_accesses() {
+        let tools = tool_definitions();
+        let allowed = |tool: &str, argument: &str| -> Vec<&str> {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .and_then(|t| t["inputSchema"]["properties"][argument]["items"]["enum"].as_array())
+                .unwrap_or_else(|| panic!("{tool} has no enum for {argument}"))
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        };
+        let kinds = allowed("search_symbols", "kinds");
+        assert!(kinds.contains(&"field"));
+        assert!(kinds.iter().all(|k| SymKind::parse(k).is_some()));
+        for tool in [
+            "explore",
+            "get_neighbors",
+            "find_paths",
+            "find_cycles",
+            "audit_edges",
+        ] {
+            let kinds = allowed(tool, "edge_kinds");
+            assert!(kinds.ends_with(&["reads", "writes"]), "{tool}: {kinds:?}");
+            assert!(kinds.iter().all(|k| EdgeKind::parse(k).is_some()));
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ type FromWebview =
   | { type: 'requestView'; params: ViewParams }
   | { type: 'details'; id: string }
   | { type: 'open'; id: string }
-  | { type: 'search'; query: string }
+  | { type: 'search'; query: string; showFields: boolean }
   | { type: 'reindex' };
 
 /** Navigation pushed from the extension, e.g. "reveal the symbol under the cursor". */
@@ -205,7 +205,7 @@ export class GraphView implements vscode.Disposable {
         }
         case 'search': {
           const graph = await this.store.load(this.source);
-          const results = graph.search(m.query, 30).map((n) => ({
+          const results = graph.search(m.query, 30, m.showFields).map((n) => ({
             id: n.id,
             name: n.name,
             kind: n.kind,
@@ -329,8 +329,11 @@ export class GraphView implements vscode.Disposable {
     <label><input type="checkbox" value="imports" checked><i class="swatch e-imports"></i>imports</label>
     <label><input type="checkbox" value="references" checked><i class="swatch e-references"></i>references</label>
     <label><input type="checkbox" value="inherits" checked><i class="swatch e-inherits"></i>inherits</label>
+    <label><input type="checkbox" value="reads" checked><i class="swatch e-reads"></i>reads</label>
+    <label><input type="checkbox" value="writes" checked><i class="swatch e-writes"></i>writes</label>
     <label><input type="checkbox" value="contains" checked><i class="swatch e-contains"></i>contains</label>
     <label class="sep"><input type="checkbox" id="showExternal">external packages</label>
+    <label title="Fields of types and keys of constants, with the edges that read and write them"><input type="checkbox" id="showFields">fields</label>
     <span class="spacer"></span>
     <span id="status" class="muted"></span>
   </div>

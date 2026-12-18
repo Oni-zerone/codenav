@@ -6,7 +6,7 @@ the same graph LLMs navigate over MCP.
 To see it, just **open a `.cnav` file** (from the Explorer, from Quick Open or with
 `code .codenav/graph.cnav`): the extension opens it as a graph. The file is binary: it is decoded
 by codenav's own Rust code, compiled to WebAssembly and shipped with the extension (to see it as
-JSON: `codenav export`). JSON `.cnav` files from earlier versions open too. A `.cnav` copied out
+JSON: `codenav export`). `.cnav` files from earlier versions (JSON, binary v4) open too. A `.cnav` copied out
 of `.codenav/` works as well: sources are looked up in the root recorded at indexing time.
 
 ## Views
@@ -24,8 +24,11 @@ Interactions:
 - **double-click**: goes one level down (directory → file → focus, or re-centres the focus);
 - **Open** / click the path: opens the source at the symbol's line;
 - symbol search in the toolbar (`Cmd/Ctrl+F`), `Alt+←` to go back;
-- filters by edge kind (`calls`, `imports`, `references`, `inherits`, `contains`) and layouts
-  (force, tree, concentric, circle, grid).
+- filters by edge kind (`calls`, `imports`, `references`, `inherits`, `reads`, `writes`,
+  `contains`) and layouts (force, tree, concentric, circle, grid);
+- **fields** (format v5: fields of types, keys of constants) are hidden by default, with the edges
+  that read and write them, in the views and in the search: tick *fields* next to the edge filters
+  to see them. A field you focus on is always drawn.
 
 **Colours by community**: with a recent codenav index (format v2 or later) nodes are coloured by
 structural *community*, that is the groups of code that depend on each other more than on the

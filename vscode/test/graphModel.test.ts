@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { test } from 'node:test';
 import { CodeGraph, dirPrefix, EDGE_KINDS, GraphError, RawGraph, ViewParams } from '../src/graphModel';
 
@@ -42,7 +44,8 @@ const all = (over: Partial<ViewParams>): ViewParams => ({
 test('parse rejects bad input and unsupported versions', () => {
   assert.throws(() => CodeGraph.parse('{'), GraphError);
   assert.throws(() => CodeGraph.parse('{"version":1}'), GraphError);
-  assert.throws(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 5 })), /version 5/);
+  assert.throws(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 6 })), /version 6/);
+  assert.doesNotThrow(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 5 })));
   assert.doesNotThrow(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 4 })));
   assert.doesNotThrow(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 3 })));
   assert.doesNotThrow(() => CodeGraph.parse(JSON.stringify({ ...sample(), version: 2 })));
@@ -245,6 +248,84 @@ test('v1 graphs have no communities', () => {
   assert.equal(view.communities, undefined);
   assert.ok(view.nodes.every((n) => n.community === undefined));
   assert.equal(g.details('src/db/store.rs::Store')?.community, undefined);
+});
+
+const FIELD = 'src/db/store.rs::Store::size';
+
+/** The sample as a v5 graph: Server::run reads and writes the new field Store::size. */
+function withField(): CodeGraph {
+  const g = sample();
+  g.version = 5;
+  const field = g.nodes.length;
+  g.nodes.push({ id: FIELD, kind: 'field', name: 'size', file: 'src/db/store.rs', line: 3, end_line: 3, parent: 4 });
+  g.edges.push(
+    { from: 4, to: field, kind: 'contains', count: 1, line: 3 },
+    { from: 2, to: field, kind: 'reads', count: 2, line: 13 },
+    { from: 2, to: field, kind: 'writes', count: 1, line: 14 },
+  );
+  return CodeGraph.parse(JSON.stringify(g));
+}
+
+test('focus view hides fields unless asked', () => {
+  const g = withField();
+  const focus = (over: Partial<ViewParams>) => g.build(all({ mode: 'focus', depth: 1, ...over }), 100);
+  const accesses = (over: Partial<ViewParams>) =>
+    focus(over).edges.filter((e) => e.target === FIELD && e.kind !== 'contains').map((e) => `${e.source}:${e.kind}`);
+
+  const store = 'src/db/store.rs::Store';
+  const run = 'src/api/server.rs::Server::run';
+  for (const center of [store, run]) {
+    assert.ok(!focus({ center }).nodes.some((n) => n.id === FIELD));
+    assert.deepEqual(accesses({ center }), []);
+    assert.equal(focus({ center, showFields: true }).nodes.find((n) => n.id === FIELD)?.kind, 'field');
+  }
+  assert.deepEqual(accesses({ center: run, showFields: true }), [`${run}:reads`, `${run}:writes`]);
+  assert.deepEqual(accesses({ center: run, showFields: true, edgeKinds: ['writes'] }), [`${run}:writes`]);
+  // A field focused on explicitly is drawn anyway, with who uses it.
+  assert.deepEqual(accesses({ center: FIELD }), [`${run}:reads`, `${run}:writes`]);
+});
+
+test('a hidden field does not count against maxNodes', () => {
+  const g = withField();
+  const params = all({ mode: 'focus', center: 'src/db/store.rs::Store::get', edgeKinds: ['calls', 'reads'], depth: 2 });
+  assert.equal(g.build(params, 2).truncated, undefined);
+  assert.deepEqual(g.build({ ...params, showFields: true }, 2).truncated, { shown: 2, total: 3 });
+});
+
+test('module and file views count fields and their accesses only when shown', () => {
+  const g = withField();
+  for (const mode of ['modules', 'files'] as const) {
+    const accesses = (showFields: boolean) =>
+      g
+        .build(all({ mode, showFields }), 100)
+        .edges.filter((e) => e.kind === 'reads' || e.kind === 'writes')
+        .map((e) => `${e.kind}:${e.count}`);
+    assert.deepEqual(accesses(false), [], mode);
+    assert.deepEqual(accesses(true), ['reads:2', 'writes:1'], mode);
+  }
+  const size = (showFields: boolean) =>
+    g.build(all({ mode: 'files', showFields }), 100).nodes.find((n) => n.id === 'src/db/store.rs')?.size;
+  assert.equal(size(false), 2);
+  assert.equal(size(true), 3);
+});
+
+test('search finds fields only when shown', () => {
+  const g = withField();
+  assert.deepEqual(g.search('size'), []);
+  assert.deepEqual(g.search('size', 50, true).map((n) => n.id), [FIELD]);
+});
+
+test('the webview knows every edge kind', () => {
+  const source = (...file: string[]) => fs.readFileSync(path.join(__dirname, '..', '..', ...file), 'utf8');
+  const [panel, script, css] = [source('src', 'graphPanel.ts'), source('media', 'main.js'), source('media', 'main.css')];
+  for (const kind of EDGE_KINDS) {
+    assert.ok(panel.includes(`type="checkbox" value="${kind}" checked`), `${kind} filter`);
+    // The edge colour in the script and the swatch colour in the CSS are the same.
+    const color = script.match(new RegExp(`EDGE_COLORS = \\{[^}]*\\b${kind}: '(#\\w+)'`))?.[1];
+    assert.ok(color && css.includes(`.e-${kind} { background: ${color}; }`), `${kind} colour`);
+  }
+  assert.match(panel, /<input type="checkbox" id="showFields">/);
+  assert.match(script, /showFields: false/);
 });
 
 test('v3 edge confidence marks guessed edges as ambiguous', () => {

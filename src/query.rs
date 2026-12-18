@@ -846,11 +846,13 @@ fn rendered_len(v: &Value) -> usize {
 /// Only edges at least as sure as `min` are followed; each hit reports the confidence of
 /// the weakest edge on the path that reached it.
 /// Edge kinds through which code depends on other code (everything but containment).
-pub const DEPENDENCY_KINDS: [EdgeKind; 4] = [
+pub const DEPENDENCY_KINDS: [EdgeKind; 6] = [
     EdgeKind::Calls,
     EdgeKind::Inherits,
     EdgeKind::References,
     EdgeKind::Imports,
+    EdgeKind::Reads,
+    EdgeKind::Writes,
 ];
 
 /// Nodes with the confidence of how they were reached.
@@ -1733,6 +1735,27 @@ mod tests {
         let l = labels(&impact(&g, 0, 3, 100, Ambiguous));
         assert!(
             l.contains("caller (function) via called_by [depth 1, ambiguous]"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn impact_of_a_field_reaches_who_reads_and_writes_it() {
+        let g = graph(
+            &[
+                ("still", SymKind::Field, None),
+                ("reader", SymKind::Function, None),
+                ("writer", SymKind::Function, None),
+            ],
+            &[
+                (1, EdgeKind::Reads, 0, Confidence::Exact),
+                (2, EdgeKind::Writes, 0, Confidence::Exact),
+            ],
+        );
+        let l = labels(&impact(&g, 0, 3, 100, Confidence::Ambiguous));
+        assert!(l.contains("reader (function) via read_by [depth 1]"), "{l}");
+        assert!(
+            l.contains("writer (function) via written_by [depth 1]"),
             "{l}"
         );
     }

@@ -26,6 +26,14 @@ test('decodes a graph.cnav written by codenav', { skip: noDecoder }, () => {
   }
 });
 
+test('decodes a v4 file', { skip: noDecoder }, () => {
+  const bytes = fs.readFileSync(path.join(repo, 'tests', 'fixtures', 'graph-v4.cnav'));
+  assert.equal(bytes.readUInt32LE(4), 4);
+  const graph = CodeGraph.parse(cnavToJson(bytes));
+  assert.equal(graph.node('a.ts::Machine::run')?.kind, 'method');
+  assert.equal(graph.size.edges, 15);
+});
+
 test('passes older JSON files through', () => {
   const json = '{"version":3,"root":"/r","indexed_at":0,"nodes":[],"edges":[]}';
   assert.equal(cnavToJson(Buffer.from(json)), json);

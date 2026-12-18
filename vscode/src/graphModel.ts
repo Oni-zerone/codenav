@@ -1,16 +1,19 @@
 // Pure model of `.codenav/graph.cnav` (as JSON: see cnavFile.ts) and the views drawn by the webview.
 // No `vscode` import here, so it can be unit-tested with plain Node.
 
-/** Graph format versions this extension reads (v2 adds communities, v3 edge confidence). */
-export const SUPPORTED_VERSIONS = [1, 2, 3, 4];
+/**
+ * Graph format versions this extension reads (v2 adds communities, v3 edge confidence, v4 is
+ * binary, v5 adds fields with their reads and writes).
+ */
+export const SUPPORTED_VERSIONS = [1, 2, 3, 4, 5];
 
 export type SymKind =
   | 'file' | 'external' | 'module' | 'class' | 'struct' | 'enum'
-  | 'interface' | 'type' | 'function' | 'method' | 'constant' | 'macro';
+  | 'interface' | 'type' | 'function' | 'method' | 'constant' | 'macro' | 'field';
 
-export type EdgeKind = 'contains' | 'imports' | 'calls' | 'inherits' | 'references';
+export type EdgeKind = 'contains' | 'imports' | 'calls' | 'inherits' | 'references' | 'reads' | 'writes';
 
-export const EDGE_KINDS: EdgeKind[] = ['contains', 'imports', 'calls', 'inherits', 'references'];
+export const EDGE_KINDS: EdgeKind[] = ['contains', 'imports', 'calls', 'inherits', 'references', 'reads', 'writes'];
 
 export interface RawNode {
   id: string;
@@ -100,6 +103,11 @@ export interface ViewParams {
   mode: 'modules' | 'files' | 'focus';
   edgeKinds: EdgeKind[];
   showExternal: boolean;
+  /**
+   * Count and draw fields, with the edges to them (default: hidden). The center of a focus
+   * view is drawn anyway.
+   */
+  showFields?: boolean;
   /** modules: directory depth defining a component. focus: BFS depth. */
   depth?: number;
   /** files: only files under this directory (plus their direct neighbours, dimmed). */
@@ -238,14 +246,25 @@ export class CodeGraph {
     return best ?? this.fileNode(file);
   }
 
-  /** Name matches first (exact, prefix, substring), then id substrings; case-insensitive. */
-  search(query: string, limit = 50): RawNode[] {
+  /** Whether a view with these parameters leaves node `i` out because it is a field. */
+  private isHidden(i: number, params: Pick<ViewParams, 'showFields'>): boolean {
+    return !params.showFields && this.nodes[i].kind === 'field';
+  }
+
+  /**
+   * Name matches first (exact, prefix, substring), then id substrings; case-insensitive.
+   * Fields only with `showFields`.
+   */
+  search(query: string, limit = 50, showFields = false): RawNode[] {
     const q = query.trim().toLowerCase();
     if (!q) {
       return [];
     }
     const scored: { i: number; score: number }[] = [];
     this.nodes.forEach((n, i) => {
+      if (this.isHidden(i, { showFields })) {
+        return;
+      }
       const name = n.name.toLowerCase();
       let score: number;
       if (name === q) {
@@ -367,7 +386,7 @@ export class CodeGraph {
 
     const agg = new EdgeAggregator();
     for (const e of this.edges) {
-      if (!kinds.has(e.kind)) {
+      if (!kinds.has(e.kind) || this.isHidden(e.to, params)) {
         continue;
       }
       const src = this.fileOf(e.from);
@@ -417,7 +436,7 @@ export class CodeGraph {
           kind: 'file',
           ref: n.id,
           path: n.file,
-          size: this.symbolsByFile.get(n.file)?.length ?? 0,
+          size: (this.symbolsByFile.get(n.file) ?? []).filter((s) => !this.isHidden(s, params)).length,
           dim,
           tooltip: n.file,
           community: n.community,
@@ -433,7 +452,7 @@ export class CodeGraph {
 
     const agg = new EdgeAggregator();
     for (const e of this.edges) {
-      if (!kinds.has(e.kind)) {
+      if (!kinds.has(e.kind) || this.isHidden(e.to, params)) {
         continue;
       }
       const src = this.fileOf(e.from);
@@ -502,6 +521,9 @@ export class CodeGraph {
             return;
           }
           if (this.nodes[other].kind === 'external' && !params.showExternal) {
+            return;
+          }
+          if (other !== center && this.isHidden(other, params)) {
             return;
           }
           if (!dist.has(other)) {
