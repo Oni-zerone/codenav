@@ -1054,7 +1054,7 @@ impl Impact {
             "summary first (too long for the budget): directories, tests, then direct and \
              indirect dependents; what is cut is at the end"
         );
-        out["by_directory"] = by_directory(g, hits);
+        out["by_directory"] = nodes_by_directory(g, hits.iter().map(|h| h.0));
         let mut tests: Vec<&str> = hits
             .iter()
             .map(|h| g.nodes[h.0].file.as_str())
@@ -1124,10 +1124,20 @@ impl Impact {
     }
 }
 
-/// Files and symbols per directory, at the deepest level that keeps the directories at
-/// most `MAX_SUMMARY_DIRS` (`dir/**` when a group holds deeper files too), largest first.
-fn by_directory(g: &Graph, hits: &[Dependent]) -> Value {
-    let files: BTreeSet<&str> = hits.iter().map(|h| g.nodes[h.0].file.as_str()).collect();
+/// The files of `nodes` and their symbols per directory: see `files_by_directory`.
+pub fn nodes_by_directory(g: &Graph, nodes: impl Iterator<Item = usize> + Clone) -> Value {
+    let files: BTreeSet<&str> = nodes.clone().map(|n| g.nodes[n].file.as_str()).collect();
+    let symbols: Vec<&str> = nodes
+        .filter(|&n| g.nodes[n].kind != SymKind::File)
+        .map(|n| g.nodes[n].file.as_str())
+        .collect();
+    files_by_directory(&files, &symbols)
+}
+
+/// `files` and symbols (the file of each) per directory, at the deepest level that keeps
+/// the directories at most `MAX_SUMMARY_DIRS` (`dir/**` when a group holds deeper files
+/// too), largest first: `dir: 3 files, 7 symbols`.
+pub fn files_by_directory(files: &BTreeSet<&str>, symbols: &[&str]) -> Value {
     let max_depth = files
         .iter()
         .map(|f| f.matches('/').count())
@@ -1146,16 +1156,13 @@ fn by_directory(g: &Graph, hits: &[Dependent]) -> Value {
     }
     // Per group: files, symbols, whether it holds files deeper than the group.
     let mut groups: BTreeMap<String, (usize, usize, bool)> = BTreeMap::new();
-    for f in &files {
+    for f in files {
         let group = groups.entry(component(f, level)).or_default();
         group.0 += 1;
         group.2 |= f.matches('/').count() > level;
     }
-    for h in hits.iter().filter(|h| g.nodes[h.0].kind != SymKind::File) {
-        groups
-            .entry(component(&g.nodes[h.0].file, level))
-            .or_default()
-            .1 += 1;
+    for f in symbols {
+        groups.entry(component(f, level)).or_default().1 += 1;
     }
     let mut groups: Vec<(String, (usize, usize, bool))> = groups.into_iter().collect();
     groups.sort_by(|a, b| (b.1).0.cmp(&(a.1).0).then(a.0.cmp(&b.0)));
@@ -1660,6 +1667,31 @@ mod tests {
 
     fn labels(v: &Value) -> String {
         v["by_file"]["m.rs"].to_string()
+    }
+
+    #[test]
+    fn files_by_directory_counts_files_and_symbols_largest_first() {
+        let files: BTreeSet<&str> = ["lib/pose/a.ts", "lib/pose/b.ts", "app/c.ts", "main.ts"]
+            .into_iter()
+            .collect();
+        let symbols = ["lib/pose/a.ts", "lib/pose/a.ts", "lib/pose/b.ts", "main.ts"];
+        let v = files_by_directory(&files, &symbols);
+        assert_eq!(
+            v,
+            json!({ "lib/pose": "2 files, 3 symbols", ".": "1 file, 1 symbol", "app": "1 file, 0 symbols" })
+        );
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys[0], "lib/pose");
+
+        // Past MAX_SUMMARY_DIRS directories, deeper ones merge into their parents.
+        let many: Vec<String> = (0..MAX_SUMMARY_DIRS + 1)
+            .map(|i| format!("src/area{i}/f.ts"))
+            .collect();
+        let files: BTreeSet<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            files_by_directory(&files, &[]),
+            json!({ "src/**": format!("{} files, 0 symbols", MAX_SUMMARY_DIRS + 1) })
+        );
     }
 
     #[test]

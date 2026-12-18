@@ -695,14 +695,15 @@ impl Server {
                     None if staged => DiffSource::Staged,
                     None => DiffSource::WorkingTree,
                 };
-                diff_impact::diff_impact(
-                    g,
-                    self.cur.root(),
-                    &source,
-                    uint(a, "depth", 3)?.clamp(1, 8) as u32,
-                    uint(a, "limit", 200)?.max(1),
-                    min_confidence(a)?,
-                )
+                let opts = diff_impact::Options {
+                    depth: uint(a, "depth", 3)?.clamp(1, 8) as u32,
+                    limit: uint(a, "limit", 200)?.max(1),
+                    min: min_confidence(a)?,
+                    path: opt_str(a, "path")?,
+                };
+                let impact = diff_impact::diff_impact(g, self.cur.root(), &source, &opts)?;
+                self.summary = Some(impact.summary(g));
+                Ok(impact.full(g))
             }
             "tests_for" => {
                 let i = node_arg(g, a, "id", &mut self.notes)?;
@@ -876,7 +877,7 @@ fn narrow_hint(tool: &str) -> &'static str {
         "find_cycles" => "lower limit or max_length",
         "tests_for" => "lower depth or limit, or raise min_confidence",
         "insights" => "lower top",
-        "diff_impact" => "lower depth or limit, or raise min_confidence",
+        "diff_impact" => "narrow with path, lower depth or limit, or raise min_confidence",
         "find_paths" => "lower max_paths or restrict edge_kinds",
         _ => "narrow the request",
     }
@@ -1249,10 +1250,11 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "diff_impact",
-            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`).",
+            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
             "inputSchema": { "type": "object", "properties": {
                 "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
+                "path": { "type": "string", "description": "Repo-relative directory: only the changed and the affected files under it, plus the tests depending on them wherever they are." },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
                 "limit": { "type": "integer", "description": "Affected nodes listed (default 200)." }
             } }
