@@ -319,6 +319,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/lang.rs` | Supported languages, tree-sitter grammars and queries (the capture convention is documented at the top) |
 | `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier (not in the graph yet) |
+| `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |

@@ -11,6 +11,7 @@ use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use crate::graph::SymKind;
 use crate::lang::Lang;
 use crate::members::{Members, members_of};
+use crate::python_scopes::PythonScopes;
 
 #[derive(Debug, Clone)]
 pub struct Def {
@@ -572,11 +573,16 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
     facts
         .refs
         .retain(|r| r.kind != RefKind::TypeRef || !bases.contains(&r.byte));
-    facts.members = members_of(&tree, lang, source, &facts.defs, bound_at)?;
+    let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&tree, source));
+    let is_local = |name: &str, byte: usize| match &python_scopes {
+        Some(scopes) => scopes.is_local(name, byte),
+        None => bound_at(name, byte),
+    };
+    facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
     Ok(facts)
 }
 
-const FUNCTION_KINDS: &[&str] = &[
+pub(crate) const FUNCTION_KINDS: &[&str] = &[
     "function_declaration",
     "function_expression",
     "function",
@@ -630,33 +636,18 @@ fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
 
 /// Identifiers in import/export clauses name bindings, not uses of a value.
 fn in_import_or_export(node: Node) -> bool {
-    // `export default name`
-    if node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement")
-    {
-        return true;
-    }
-    let mut cur = node.parent();
-    for _ in 0..3 {
-        match cur {
-            Some(p)
-                if matches!(
-                    p.kind(),
-                    "import_specifier"
-                        | "import_clause"
-                        | "namespace_import"
-                        | "export_specifier"
-                        | "import_statement"
-                ) =>
-            {
-                return true;
-            }
-            Some(p) => cur = p.parent(),
-            None => return false,
-        }
-    }
-    false
+    node.parent().is_some_and(|p| {
+        matches!(
+            p.kind(),
+            "import_specifier"
+                | "import_clause"
+                | "import_require_clause"
+                | "namespace_import"
+                | "export_specifier"
+                // `export default name`
+                | "export_statement"
+        )
+    })
 }
 
 /// `export function f`, `export class C`, `export const x = …`, `export default …`.
@@ -1021,6 +1012,17 @@ mod tests {
     fn languages_without_a_member_query_have_no_uses() {
         let src = "package p\ntype S struct { Still bool }\nfunc f(s S) bool { return s.Still }\n";
         assert!(uses(Lang::Go, src, "Still").is_empty());
+    }
+
+    #[test]
+    fn names_in_import_and_export_clauses_are_not_values() {
+        let src = "import a, { b, c as d } from \"m\";\nimport * as e from \"m\";\n\
+                   import f = require(\"m\");\nexport { g, h as i };\nexport { j } from \"m\";\n\
+                   export default k;\nexport const l = m;\nexport default { n, o: p(q) };\n";
+        let facts = extract("x.ts", Lang::TypeScript, src.as_bytes()).unwrap();
+        let values = facts.refs.iter().filter(|r| r.kind == RefKind::Value);
+        let values: Vec<_> = values.map(|r| r.name.as_str()).collect();
+        assert_eq!(values, ["l", "m", "n", "p", "q"]);
     }
 
     #[test]

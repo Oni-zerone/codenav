@@ -1,0 +1,351 @@
+//! The names bound inside the functions, classes and comprehensions of a Python file, to
+//! tell a local `settings` from the module's constant of the same name.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use tree_sitter::{Node, Tree};
+
+/// The scopes of a file below the module, in source order (an outer one comes first).
+pub(crate) struct PythonScopes<'s> {
+    source: &'s [u8],
+    scopes: Vec<Scope<'s>>,
+}
+
+struct Scope<'s> {
+    kind: ScopeKind,
+    bytes: Range<usize>,
+    /// The iterable of a comprehension's first `for`, evaluated in the scope around it.
+    iterable: Range<usize>,
+    parent: Option<usize>,
+    /// Names bound here -> whether they are local (not under `global`).
+    names: HashMap<&'s str, bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Function,
+    /// Its names are not visible in the scopes inside.
+    Class,
+    Comprehension,
+}
+
+impl Scope<'_> {
+    fn contains(&self, byte: usize) -> bool {
+        self.bytes.contains(&byte) && !self.iterable.contains(&byte)
+    }
+}
+
+impl<'s> PythonScopes<'s> {
+    pub fn new(tree: &Tree, source: &'s [u8]) -> Self {
+        let mut scopes = PythonScopes {
+            source,
+            scopes: Vec::new(),
+        };
+        let mut cursor = tree.walk();
+        let mut current = None;
+        loop {
+            let node = cursor.node();
+            current = scopes.enclosing(current, |s| node.start_byte() < s.bytes.end);
+            if let Some(kind) = opened_scope(node, cursor.field_name()) {
+                current = Some(scopes.open(node, kind, current));
+            }
+            if let Some(scope) = current {
+                scopes.bind_names_of(node, scope);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return scopes;
+                }
+            }
+        }
+    }
+
+    /// Whether `name`, used at `byte`, is bound by a scope around it, not by the module.
+    /// Names imported inside a function are not local: they stand for the imported ones.
+    pub fn is_local(&self, name: &str, byte: usize) -> bool {
+        let last_started = self.scopes.partition_point(|s| s.bytes.start <= byte);
+        let mut around = self.enclosing(last_started.checked_sub(1), |s| s.contains(byte));
+        let innermost = around;
+        while let Some(i) = around {
+            let scope = &self.scopes[i];
+            let visible = scope.kind != ScopeKind::Class || around == innermost;
+            if let Some(&local) = scope.names.get(name).filter(|_| visible) {
+                return local;
+            }
+            around = self.enclosing(scope.parent, |s| s.contains(byte));
+        }
+        false
+    }
+
+    /// The first scope from `from` outwards that satisfies `accept`.
+    fn enclosing(&self, from: Option<usize>, accept: impl Fn(&Scope) -> bool) -> Option<usize> {
+        std::iter::successors(from, |&i| self.scopes[i].parent).find(|&i| accept(&self.scopes[i]))
+    }
+
+    fn open(&mut self, node: Node, kind: ScopeKind, parent: Option<usize>) -> usize {
+        let iterable = (kind == ScopeKind::Comprehension)
+            .then(|| first_iterable(node))
+            .flatten();
+        self.scopes.push(Scope {
+            kind,
+            bytes: node.byte_range(),
+            iterable: iterable.map_or(0..0, |n| n.byte_range()),
+            parent,
+            names: HashMap::new(),
+        });
+        let scope = self.scopes.len() - 1;
+        if kind == ScopeKind::Function {
+            let function = node.parent();
+            self.bind_pattern(
+                function.and_then(|f| f.child_by_field_name("parameters")),
+                scope,
+            );
+        }
+        scope
+    }
+
+    /// Binds in `scope` the names that `node` itself binds there.
+    fn bind_names_of(&mut self, node: Node, scope: usize) {
+        match node.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                self.bind_pattern(node.child_by_field_name("left"), scope)
+            }
+            "function_definition" | "class_definition" => {
+                self.bind_pattern(node.child_by_field_name("name"), scope)
+            }
+            // `:=` in a comprehension binds in the function around it.
+            "named_expression" => {
+                let function = self.enclosing(Some(scope), |s| s.kind != ScopeKind::Comprehension);
+                if let Some(function) = function {
+                    self.bind_pattern(node.child_by_field_name("name"), function);
+                }
+            }
+            // `with … as x`, `except … as x`; in a `case` the name is the last child.
+            "as_pattern" => {
+                let target = node.child_by_field_name("alias");
+                self.bind_pattern(target.or_else(|| last_named_child(node)), scope)
+            }
+            // `case x:`, `case C(key=x):`.
+            "case_pattern" | "keyword_pattern" | "splat_pattern" => {
+                self.bind_pattern(last_named_child(node), scope)
+            }
+            "global_statement" => {
+                let mut cursor = node.walk();
+                for name in node.named_children(&mut cursor) {
+                    let name = self.text(name);
+                    self.scopes[scope].names.insert(name, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Binds in `scope` the names of a parameter list or assignment target.
+    fn bind_pattern(&mut self, pattern: Option<Node>, scope: usize) {
+        let Some(pattern) = pattern else { return };
+        match pattern.kind() {
+            "identifier" => {
+                let name = self.text(pattern);
+                // `global` wins wherever it is.
+                self.scopes[scope].names.entry(name).or_insert(true);
+            }
+            "default_parameter" | "typed_default_parameter" => {
+                self.bind_pattern(pattern.child_by_field_name("name"), scope)
+            }
+            "typed_parameter" => self.bind_pattern(pattern.named_child(0), scope),
+            // In a `case`, `x` binds and `a.b` compares.
+            "dotted_name" if pattern.named_child_count() == 1 => {
+                self.bind_pattern(pattern.named_child(0), scope)
+            }
+            "parameters"
+            | "lambda_parameters"
+            | "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "dictionary_splat_pattern"
+            | "as_pattern_target"
+            | "tuple"
+            | "list" => {
+                let mut cursor = pattern.walk();
+                for child in pattern.named_children(&mut cursor) {
+                    self.bind_pattern(Some(child), scope);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text(&self, node: Node) -> &'s str {
+        node.utf8_text(self.source).unwrap_or("")
+    }
+}
+
+/// The kind of scope `node` is, if it is one. That of a function or class is its body:
+/// default values, annotations and base classes belong to the scope around.
+fn opened_scope(node: Node, field: Option<&str>) -> Option<ScopeKind> {
+    match node.kind() {
+        "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
+        | "generator_expression" => return Some(ScopeKind::Comprehension),
+        _ if field != Some("body") => return None,
+        _ => {}
+    }
+    match node.parent()?.kind() {
+        "function_definition" | "lambda" => Some(ScopeKind::Function),
+        "class_definition" => Some(ScopeKind::Class),
+        _ => None,
+    }
+}
+
+fn last_named_child(node: Node) -> Option<Node> {
+    let last = node.named_child_count().checked_sub(1)?;
+    node.named_child(last as _)
+}
+
+fn first_iterable(comprehension: Node) -> Option<Node> {
+    let mut cursor = comprehension.walk();
+    let first_for = comprehension
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "for_in_clause")?;
+    first_for.child_by_field_name("right")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::parse;
+    use crate::lang::Lang;
+
+    /// Whether each `S.` in `source` is local.
+    fn local_uses(source: &str) -> Vec<bool> {
+        let tree = parse("x.py", Lang::Python, source.as_bytes()).unwrap();
+        let scopes = PythonScopes::new(&tree, source.as_bytes());
+        source
+            .match_indices("S.")
+            .map(|(byte, _)| scopes.is_local("S", byte))
+            .collect()
+    }
+
+    #[test]
+    fn every_kind_of_binding_is_local_to_its_function() {
+        for binding in [
+            "S = 1",
+            "S: int = 1",
+            "a = S = 1",
+            "S += 1",
+            "a, (b, *S) = c",
+            "[S, b] = c",
+            "for S in c: pass",
+            "for a, S in c: pass",
+            "with c as S: pass",
+            "with c as (a, S): pass",
+            "if (S := c): pass",
+            "a = [b for b in c if (S := b)]",
+            "def S(): pass",
+            "class S: pass",
+            "nonlocal S; S = 1",
+        ] {
+            let src = format!("def f():\n    {binding}\n    S.x\nS.x\n");
+            assert_eq!(local_uses(&src), [true, false], "{binding}");
+        }
+        let except = "def f():\n    try: pass\n    except E as S: pass\n    S.x\nS.x\n";
+        assert_eq!(local_uses(except), [true, false]);
+    }
+
+    #[test]
+    fn every_kind_of_parameter_is_local() {
+        for parameter in ["S", "S: T", "S=1", "S: T = 1", "*S", "**S", "*S: T", "*, S"] {
+            let src = format!("def f(a, {parameter}):\n    S.x\nS.x\n");
+            assert_eq!(local_uses(&src), [true, false], "{parameter}");
+        }
+        for parameter in ["S", "S=1", "*S", "**S"] {
+            let src = format!("(lambda a, {parameter}: S.x, S.x)\n");
+            assert_eq!(local_uses(&src), [true, false], "{parameter}");
+        }
+    }
+
+    #[test]
+    fn match_patterns_bind_names() {
+        for (pattern, local) in [
+            ("S", true),
+            ("[a, *S]", true),
+            ("{\"k\": S, **r}", true),
+            ("C(k=S)", true),
+            ("C(S=1)", false),
+            ("C(k=a.S)", false),
+            ("C() as S", true),
+            ("S(a)", false),
+            ("a.S", false),
+        ] {
+            let src = format!("def f(v):\n    match v:\n        case {pattern}: S.x\n");
+            assert_eq!(local_uses(&src), [local], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_bound_are_not_local() {
+        for body in [
+            "S.x = 1",
+            "S[\"x\"] = 1; S.x",
+            "g(S=1); S.x",
+            "global S; S = 1; S.x",
+            "S = 1; global S; S.x",
+            "from m import S; S.x",
+        ] {
+            let src = format!("def f():\n    {body}\n");
+            assert_eq!(local_uses(&src), [false], "{body}");
+        }
+    }
+
+    #[test]
+    fn module_bindings_are_not_local() {
+        let src = "S = 1\nfor S in c: S.x\nif (S := 1): S.x\na = [S.x for b in c if (S := b)]\n";
+        assert_eq!(local_uses(src), [false, false, false]);
+    }
+
+    #[test]
+    fn functions_see_the_names_of_the_functions_around() {
+        let src = "def f(S):\n    def g():\n        return S.x\n    return lambda: S.x\n\
+                   def h():\n    def g(S): pass\n    return S.x\n";
+        assert_eq!(local_uses(src), [true, true, false]);
+        let global =
+            "def f(S):\n    def g():\n        global S\n        return lambda: S.x\n    S.x\n";
+        assert_eq!(local_uses(global), [false, true]);
+    }
+
+    #[test]
+    fn signatures_belong_to_the_scope_around() {
+        let src = "@S.x\ndef f(S=S.x, a=lambda S: S.x) -> S.x: S.x\nclass C(S.x):\n    S = 1\n";
+        assert_eq!(local_uses(src), [false, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn class_names_are_not_visible_in_its_methods() {
+        let src =
+            "class C:\n    S = 1\n    S.x\n    def f(self): S.x\n    a = [S.x for b in S.y]\n";
+        assert_eq!(local_uses(src), [true, false, false, true]);
+    }
+
+    #[test]
+    fn comprehension_names_are_local_to_it() {
+        for comprehension in [
+            "[S.x for S in S.y]",
+            "{S.x for S in S.y}",
+            "(S.x for S in S.y)",
+            "{S.x: 1 for S in S.y}",
+            "[S.x for a, S in S.y]",
+        ] {
+            let src = format!("{comprehension}\nS.x\n");
+            assert_eq!(local_uses(&src), [true, false, false], "{comprehension}");
+        }
+        // Only the first iterable is evaluated outside.
+        let second = "[a for S in b for a in S.y]\n";
+        assert_eq!(local_uses(second), [true]);
+    }
+}

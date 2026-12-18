@@ -30,6 +30,8 @@ pub mod members;
 #[cfg(feature = "indexer")]
 pub mod output;
 #[cfg(feature = "indexer")]
+mod python_scopes;
+#[cfg(feature = "indexer")]
 pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
 
-use crate::extract::{self, Def, MemberNode, MemberUseKind};
+use crate::extract::{self, Def, FUNCTION_KINDS, MemberNode, MemberUseKind};
 use crate::lang::Lang;
 
 /// The members declared and used in a file, each list in source order.
@@ -55,7 +55,8 @@ pub struct MemberRef {
     /// Where the name is.
     pub byte: usize,
     pub line: u32,
-    /// What the member is accessed on; `None` for keys and keyword arguments.
+    /// What the member is accessed on; `None` for keys, destructuring patterns and keyword
+    /// arguments.
     pub qualifier: Option<Qualifier>,
 }
 
@@ -67,17 +68,18 @@ pub struct Qualifier {
     /// The members between the root and the name, outermost first: when empty, the name is
     /// a member of the root itself.
     pub path: Vec<String>,
-    /// JS/TS: the root is a local binding there (a parameter or variable), as in
-    /// `Ref::local_root`.
+    /// JS/TS and Python: the root is a local binding there (a parameter or variable), not
+    /// the constant or type of that name.
     pub local_root: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QualifierRoot {
-    /// `this` (JS/TS), `self` (Rust, Python).
+    /// `this` of the class declaration around (JS/TS), `self` (Rust, Python).
     This,
     Name(String),
-    /// Any other expression (a call, an array element…); the path is then empty.
+    /// Any other expression (a call, an array element, the `this` of a function or of an
+    /// object's method…); the path is then empty.
     Other,
 }
 
@@ -116,7 +118,7 @@ pub(crate) fn members_of(
                 kind,
                 byte: m.name.start_byte(),
                 line: line_of(m.name),
-                qualifier: qualifier_of(&m, lang, source, &is_local),
+                qualifier: qualifier_of(&m, tree, lang, source, &is_local),
             }),
         }
     }
@@ -161,23 +163,26 @@ struct Owners<'a> {
     decls: HashMap<usize, usize>,
 }
 
-/// Where the fields inside are not those of the type around: the signature of a function,
-/// a class expression, a supertype, the fields of a Rust enum variant; or they are under a
-/// member whose name is not known (`[key]: { … }`, `#private: { … }`).
+/// Where the fields inside are not those of the type around (methods and functions with a
+/// name are definitions, and stop the search by themselves): the signature of a function, a
+/// supertype, code run by a class (decorators, static blocks), the fields of a Rust enum
+/// variant; or they are under a member whose name is not known (`[key]: { … }`,
+/// `#private: { … }`, `[id: string]: { … }`, a mapped type).
 const OTHER_OWNER_KINDS: &[&str] = &[
-    "formal_parameters",
     "function_type",
     "constructor_type",
     "call_signature",
     "construct_signature",
     "type_parameters",
-    "class",
     "class_heritage",
     "extends_type_clause",
-    "variable_declarator",
+    "decorator",
+    "class_static_block",
     "enum_variant",
     "property_signature",
     "public_field_definition",
+    "field_definition",
+    "index_signature",
 ];
 
 impl<'a> Owners<'a> {
@@ -218,6 +223,8 @@ impl<'a> Owners<'a> {
             let target = match n.kind() {
                 // `None`: under a computed or numeric key.
                 "pair" => return self.decls.get(&n.id()).map(|&i| MemberOwner::Member(i)),
+                // A constant of a namespace is not one of the file.
+                "variable_declarator" if !is_top_level(n) => return None,
                 "variable_declarator" => n.child_by_field_name("name")?,
                 "assignment" => n.child_by_field_name("left")?,
                 _ => {
@@ -258,19 +265,55 @@ impl<'a> Owners<'a> {
     }
 }
 
+/// Whether a JS/TS variable declarator is at the top level of the file, exported or not.
+fn is_top_level(declarator: Node) -> bool {
+    let statement = declarator.parent().and_then(|d| d.parent());
+    statement
+        .filter(|s| s.kind() == "export_statement")
+        .map_or(statement, |s| s.parent())
+        .is_some_and(|s| s.kind() == "program")
+}
+
+/// Whether a JS/TS `this` at `node` is that of the class declaration around it: arrow
+/// functions keep it, other functions, methods of an object and class expressions have
+/// their own. Walks down from the root, as each `Node::parent` does: going up would cost
+/// the square of the depth.
+fn is_class_this(tree: &Tree, node: Node) -> bool {
+    let mut of_class = false;
+    let mut parent = tree.root_node();
+    while let Some(n) = parent.child_with_descendant(node) {
+        of_class = match n.kind() {
+            "class_body" => parent.kind() != "class",
+            "arrow_function" => of_class,
+            "method_definition" if parent.kind() == "class_body" => of_class,
+            kind => of_class && !FUNCTION_KINDS.contains(&kind),
+        };
+        if n == node {
+            break;
+        }
+        parent = n;
+    }
+    of_class
+}
+
 /// What the member `m` is accessed on; `None` if it is not an access.
 fn qualifier_of(
     m: &MemberNode,
+    tree: &Tree,
     lang: Lang,
     source: &[u8],
     is_local: impl Fn(&str, usize) -> bool,
 ) -> Option<Qualifier> {
     let mut path = Vec::new();
-    let root = match m.access {
+    let mut root = match m.access {
         Some(access) => access_root(access, lang, source, &mut path),
         None if m.name.parent()?.kind() == "token_tree" => token_root(m.name, source, &mut path),
         None => return None,
     };
+    let is_js = lang.family() == Lang::JavaScript.family();
+    if is_js && root == QualifierRoot::This && !is_class_this(tree, m.name) {
+        root = QualifierRoot::Other;
+    }
     if root == QualifierRoot::Other {
         path.clear();
     }
@@ -538,6 +581,37 @@ mod tests {
         assert_eq!(declared(Lang::TypeScript, src), ["M::on", "C::x", "L::k"]);
     }
 
+    /// Each field `zz` is not one of the type around it, `ok` is.
+    #[test]
+    fn fields_inside_a_type_that_are_not_its_own_are_left_out() {
+        for src in [
+            "interface T { [id: string]: { zz: boolean }; ok: 1 }",
+            "type T = { [k in keyof Y]: { zz: 1 } } & { ok: 1 }",
+            "class T { [id: string]: { zz: number }; ok: 1 }",
+            "interface T extends Base<{ zz: number }> { ok: 1 }",
+            "interface T { (): { zz: number }; ok: 1 }",
+            "interface T { new (): { zz: number }; ok: 1 }",
+            "type T = { ok: 1 } | (new () => { zz: number })",
+            "class T { [key]: { zz: number }; ok: 1 }",
+            "class T { #p: { zz: number }; ok: 1 }",
+            "@dec(y as { zz: number }) class T { ok: 1 }",
+            "@dec(class { zz = 1 }) class T { ok: 1 }",
+            "class T { static { f(y as { zz: number }); } ok: 1 }",
+            "class T { static { f(class { zz = 1 }); } ok: 1 }",
+        ] {
+            assert_eq!(declared(Lang::TypeScript, src), ["T::ok"], "{src}");
+        }
+        let src = "class T { [f(class { zz = 1 })] = 2; ok = 1 }";
+        assert_eq!(declared(Lang::JavaScript, src), ["T::ok"]);
+    }
+
+    #[test]
+    fn constants_of_a_namespace_are_not_those_of_the_file() {
+        let src = "namespace N { export const K = { z: { y: 1 } }; const L = { x: 1 }; }\n\
+                   export const K = { a: 1 };\nexport let V = { b: 1 };\n";
+        assert_eq!(declared(Lang::TypeScript, src), ["K::a", "(V)::b"]);
+    }
+
     #[test]
     fn constant_keys_are_nested() {
         let src = "export const S = {\n  a: { b: { c: 1 }, \"d\": 2 },\n  e,\n  1: { f: 1 },\n} as const;\n\
@@ -618,6 +692,60 @@ mod tests {
         assert_uses(Lang::TypeScript, "a!.x;\n", &[("x", Read, "a")]);
         // Not Python's `self`.
         assert_uses(Lang::JavaScript, "self.x;\n", &[("x", Read, "self")]);
+    }
+
+    #[test]
+    fn this_is_the_class_only_where_it_is_bound_to_it() {
+        for (src, root) in [
+            ("class C { m() { this.x; } }", "this"),
+            ("class C { get m() { return this.x; } }", "this"),
+            ("class C { m() { f(() => () => this.x); } }", "this"),
+            ("class C { f = () => this.x; }", "this"),
+            ("class C { f = { k: this.x }; }", "this"),
+            ("class C { static { this.x; } }", "this"),
+            ("class C { m() { class D { n() { this.x; } } } }", "this"),
+            ("class C { m() { f(function () { this.x; }); } }", "?"),
+            ("class C { m() { function g() { this.x; } } }", "?"),
+            ("class C { m() { function* g() { this.x; } } }", "?"),
+            (
+                "class C { m() { f(function () { return () => this.x; }); } }",
+                "?",
+            ),
+            ("class C { m() { return { n() { this.x; } }; } }", "?"),
+            ("class C { m() { return class { n() { this.x; } }; } }", "?"),
+            ("class C { m() { return class { f = this.x; }; } }", "?"),
+            ("const S = { m() { this.x; } };", "?"),
+            ("this.x;", "?"),
+        ] {
+            for lang in [Lang::JavaScript, Lang::TypeScript] {
+                let used = used(lang, src);
+                let (name, _, qualifier) = used.last().unwrap();
+                assert_eq!((name.as_str(), qualifier.as_str()), ("x", root), "{src}");
+            }
+        }
+        // Nothing is known of what is between the unknown `this` and the name.
+        let path = "class C { m() { f(function () { this.p.x; }); } }";
+        assert_eq!(used(Lang::TypeScript, path).last().unwrap().2, "?");
+        assert_uses(
+            Lang::TypeScript,
+            "abstract class C { m() { this.x; } }",
+            &[("x", Read, "this")],
+        );
+    }
+
+    #[test]
+    fn python_local_names_are_not_the_constant() {
+        assert_uses(
+            Lang::Python,
+            "settings = {\"a\": 1}\ndef f(settings):\n    return settings[\"a\"]\n\
+             def g():\n    settings = load()\n    return settings[\"a\"]\n\
+             def h():\n    return settings[\"a\"]\n",
+            &[
+                ("a", Read, "~settings"),
+                ("a", Read, "~settings"),
+                ("a", Read, "settings"),
+            ],
+        );
     }
 
     #[test]
