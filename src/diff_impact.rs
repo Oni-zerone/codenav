@@ -208,7 +208,8 @@ pub struct Options<'a> {
     /// Affected nodes listed.
     pub limit: usize,
     pub min: Confidence,
-    /// Only the changed and affected files under this directory (repo-relative).
+    /// Only the changed and affected files under this directory (repo-relative), and the
+    /// tests depending on them wherever they are.
     pub path: Option<&'a str>,
 }
 
@@ -272,11 +273,15 @@ pub fn diff_impact(
             .filter(|p| impact.changed_files.contains(*p))
             .collect();
         if !overlap.is_empty() {
-            impact.warning = Some(format!(
+            let dirty = format!(
                 "uncommitted edits in {}: changed lines are matched against the working tree, \
                  so symbols there may be off",
                 overlap.join(", ")
-            ));
+            );
+            impact.warning = Some(match impact.warning.take() {
+                Some(w) => format!("{w}; {dirty}"),
+                None => dirty,
+            });
         }
     }
     Ok(impact)
@@ -355,14 +360,19 @@ pub fn impact_of(
     let changed_list: Vec<usize> = changed.iter().copied().collect();
     let seeds = query::seeds_with_overrides(g, &changed_list, opts.min);
     let mut hits = query::dependents(g, &seeds, opts.depth, opts.min);
-    hits.retain(|h| within(&g.nodes[h.0].file, opts.path));
+    // The tests covering the change count wherever they are.
+    hits.retain(|h| within(&g.nodes[h.0].file, opts.path) || tests_for::is_test_node(g, h.0));
+    let path = opts.path.map(normalize_dir).filter(|d| !d.is_empty());
+    let warning = path
+        .filter(|&p| !g.by_file.keys().any(|f| within(f, Some(p))))
+        .map(|p| {
+            format!(
+                "no indexed file under {p}: `path` is a directory relative to the repository root"
+            )
+        });
     DiffImpact {
         describe: source.describe(),
-        path: opts
-            .path
-            .map(normalize_dir)
-            .filter(|d| !d.is_empty())
-            .map(str::to_string),
+        path: path.map(str::to_string),
         changed_files,
         changed,
         hits,
@@ -372,7 +382,7 @@ pub fn impact_of(
         renamed,
         removed,
         not_indexed,
-        warning: None,
+        warning,
     }
 }
 
@@ -687,8 +697,8 @@ mod tests {
     use super::*;
     use crate::graph::{Edge, EdgeKind, Node};
 
-    /// Files with one function each (lines 2-4), and `(caller, callee)` calls between
-    /// those functions, by file.
+    /// Files with one function `f` each (lines 2-4), and `(caller, callee)` calls by node
+    /// id: `a.rs::f` for a function, `a.rs` for a file's top-level code.
     fn graph(files: &[&str], calls: &[(&str, &str)]) -> Graph {
         let mut g = Graph::new(Path::new("/repo"));
         let node = |id: String, kind, file: &str, line, end_line, parent| Node {
@@ -712,11 +722,15 @@ mod tests {
             g.nodes
                 .push(node(name, SymKind::Function, file, 2, 4, Some(at)));
         }
-        let function = |file: &str| 2 * files.iter().position(|f| f == &file).unwrap() + 1;
-        for &(from, to) in calls {
+        let node_at = |id: &str| g.nodes.iter().position(|n| n.id == id).unwrap();
+        let calls: Vec<(usize, usize)> = calls
+            .iter()
+            .map(|&(from, to)| (node_at(from), node_at(to)))
+            .collect();
+        for (from, to) in calls {
             g.edges.push(Edge {
-                from: function(from),
-                to: function(to),
+                from,
+                to,
                 kind: EdgeKind::Calls,
                 count: 1,
                 confidence: Confidence::Exact,
@@ -758,12 +772,16 @@ mod tests {
                 "b/y.rs",
                 "tests/t.rs",
                 "tests/u.rs",
+                "tests/v.rs",
             ],
             &[
-                ("a/z.rs", "a/x.rs"),
-                ("b/y.rs", "a/x.rs"),
-                ("tests/u.rs", "a/x.rs"),
-                ("tests/t.rs", "b/y.rs"),
+                ("a/z.rs::f", "a/x.rs::f"),
+                ("b/y.rs::f", "a/x.rs::f"),
+                ("tests/u.rs::f", "a/x.rs::f"),
+                ("tests/t.rs::f", "b/y.rs::f"),
+                // `v` calls the function and, from its top-level code, one of its callers.
+                ("tests/v.rs::f", "a/x.rs::f"),
+                ("tests/v.rs", "a/z.rs::f"),
             ],
         )
     }
@@ -795,14 +813,15 @@ mod tests {
             v["changed_by_directory"],
             json!({ "a": "1 file, 1 symbol", "b": "1 file, 1 symbol" })
         );
-        // `u` calls the changed function, `t` calls one of its callers.
+        // `u` calls the changed function, `t` calls one of its callers, `v` both: it is
+        // direct only.
         assert_eq!(
             v["test_files"],
-            json!({ "direct": { "tests": "u.rs" }, "indirect": { "tests": "t.rs" } })
+            json!({ "direct": { "tests": "u.rs, v.rs" }, "indirect": { "tests": "t.rs" } })
         );
         assert_eq!(
             v["affected_by_directory"],
-            json!({ "tests": "2 files, 2 symbols", "a": "1 file, 1 symbol", "b": "1 file, 1 symbol" })
+            json!({ "tests": "3 files, 3 symbols", "a":"1 file, 1 symbol", "b": "1 file, 1 symbol" })
         );
         // The full view keeps today's shape.
         let full = impact(&g, &["a/x.rs", "b/w.rs"], None).full(&g);
@@ -827,16 +846,37 @@ mod tests {
         assert_eq!(v["path"], "a");
         assert_eq!(v["changed_files"], 1);
         assert_eq!(v["changed"], json!({ "a/x.rs": ["f (function) L2-4"] }));
-        // Callers outside `a` are left out.
+        assert!(v.get("warning").is_none(), "{v:#}");
+        // Callers outside `a` are left out, the tests are not.
+        let files: Vec<&str> = v["by_file"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(files, ["a/z.rs", "tests/t.rs", "tests/u.rs", "tests/v.rs"]);
+        let summary = impact(&g, &["a/x.rs", "b/w.rs"], Some("a")).summary(&g);
         assert_eq!(
-            v["by_file"],
-            json!({ "a/z.rs": ["f (function) via called_by [depth 1]"] })
+            summary["test_files"],
+            json!({ "direct": { "tests": "u.rs, v.rs" }, "indirect": { "tests": "t.rs" } })
         );
-        assert_eq!(v["affected_symbols"], 1);
         // The whole repository.
         let all = impact(&g, &["a/x.rs", "b/w.rs"], Some(".")).full(&g);
         assert!(all.get("path").is_none());
         assert_eq!(all["changed_files"], 2);
+    }
+
+    #[test]
+    fn a_path_with_no_indexed_file_says_so() {
+        let g = sample();
+        for path in ["/repo/a", "a\\x.rs", "c"] {
+            let v = impact(&g, &["a/x.rs"], Some(path)).full(&g);
+            assert_eq!(v["changed_files"], 0);
+            let warning = v["warning"].as_str().unwrap();
+            assert!(warning.starts_with("no indexed file under "), "{warning}");
+        }
+        let v = impact(&g, &["a/x.rs"], Some("a/x.rs")).full(&g);
+        assert!(v.get("warning").is_none(), "{v:#}");
     }
 
     #[test]

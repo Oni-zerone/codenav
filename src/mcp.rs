@@ -1254,7 +1254,7 @@ fn base_tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
-                "path": { "type": "string", "description": "Repo-relative directory: only the changed and the affected files under it." },
+                "path": { "type": "string", "description": "Repo-relative directory: only the changed and the affected files under it, plus the tests depending on them wherever they are." },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
                 "limit": { "type": "integer", "description": "Affected nodes listed (default 200)." }
             } }

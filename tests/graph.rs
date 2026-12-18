@@ -1783,7 +1783,7 @@ fn diff_impact_maps_changes_to_symbols() {
 #[test]
 fn diff_impact_too_long_for_the_budget_starts_with_a_summary() {
     // 12 feature directories of 8 files with 4 functions each, a page per feature calling
-    // it, a test of one feature and a test of the pages.
+    // it, a test of two features and a test of the pages.
     let mut files: Vec<(String, String)> = Vec::new();
     for d in 0..12 {
         for i in 0..8 {
@@ -1806,7 +1806,8 @@ fn diff_impact_too_long_for_the_budget_starts_with_a_summary() {
     files.push((
         "test/feat.test.ts".into(),
         "import { feat0_0_a } from \"../src/feat0/m0\";\n\
-         export function checksFeature() { return feat0_0_a(1); }\n"
+         import { feat3_0_a } from \"../src/feat3/m0\";\n\
+         export function checksFeature() { return feat0_0_a(1) + feat3_0_a(1); }\n"
             .into(),
     ));
     files.push((
@@ -1864,6 +1865,8 @@ fn diff_impact_too_long_for_the_budget_starts_with_a_summary() {
     assert!(narrow.contains("path: src/feat3"), "{narrow}");
     assert!(narrow.contains("changed_files: 8"), "{narrow}");
     assert!(narrow.contains("feat3_7_d (function)"), "{narrow}");
+    // The tests of the directory are listed wherever they are.
+    assert!(narrow.contains("test/feat.test.ts"), "{narrow}");
     assert!(
         !narrow.contains("src/feat4/") && !narrow.contains("src/app/"),
         "{narrow}"
