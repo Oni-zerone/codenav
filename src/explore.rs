@@ -136,6 +136,32 @@ pub fn explore(g: &Graph, question: &str, seeds: &[String], opts: &Options) -> R
     Ok(render(g, question, &seeds, &visited, &scores, &notes, opts))
 }
 
+/// The error of a question no node matches: its words may name fields or keys, which are
+/// not nodes (see `member_words`).
+#[derive(Debug)]
+pub struct NoMatch(String);
+
+impl std::fmt::Display for NoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoMatch {}
+
+/// The words of `question` that could name a member, as written (case kept): those that
+/// are neither stop words nor relation words.
+pub fn member_words(question: &str) -> Vec<&str> {
+    let terms = symbol_terms(&query_terms(question));
+    let mut out: Vec<&str> = Vec::new();
+    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if terms.contains(&word.to_lowercase()) && !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    out
+}
+
 /// Terms that can name a symbol: relation words describe the question, not a target.
 fn symbol_terms(terms: &[String]) -> Vec<String> {
     terms
@@ -457,18 +483,20 @@ fn pick_seeds(
     }
 
     if symbol_terms(terms).is_empty() {
-        bail!(
+        return Err(NoMatch(format!(
             "the question has no term naming code ({terms:?}); mention a symbol, file or concept, \
              or pass explicit seeds"
-        );
+        ))
+        .into());
     }
     let mut ranked: Vec<usize> = (0..g.nodes.len())
         .filter(|&i| scores.total[i] > 0.0)
         .collect();
     if ranked.is_empty() {
-        bail!(
+        return Err(NoMatch(format!(
             "no node matches the question terms {terms:?}; try search_symbols or pass explicit seeds"
-        );
+        ))
+        .into());
     }
     ranked.sort_by(|&a, &b| {
         scores.total[b]
@@ -888,6 +916,14 @@ mod tests {
         assert_eq!(
             query_terms("Come viene usato lo UserService con il Repository?"),
             vec!["viene", "usato", "userservice", "repository"]
+        );
+    }
+
+    #[test]
+    fn member_words_keep_their_case() {
+        assert_eq!(
+            member_words("who uses the widgetId field of the widgetId?"),
+            ["widgetId", "field"]
         );
     }
 

@@ -4035,20 +4035,20 @@ fn find_usages_groups_member_uses_by_symbol() {
     assert_eq!(
         text.trim_end(),
         "name: still\n\
-         declared_in:\n  \
-           - in: src/types.ts::Machine; lines: 1\n  \
-           - in: src/water.ts::calm; lines: 1\n\
          usages:\n  \
            - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
            - in: src/use.ts::build; kind: write (object literal); lines: 4\n  \
            - in: src/water.ts::calm; kind: read (destructuring); lines: 2\n  \
-           - in: src/water.ts::calm; kind: string; lines: 3"
+           - in: src/water.ts::calm; kind: string; lines: 3\n\
+         declared_in:\n  \
+           - in: src/types.ts::Machine; lines: 1\n  \
+           - in: src/water.ts::calm; lines: 1"
     );
     let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "pullup_bar" }));
     assert!(ok, "{text}");
     assert!(
-        text.contains("declared_in:\n  - in: src/types.ts::SHEETS; lines: 2\n")
-            && text.contains("usages:\n  - in: src/use.ts::barSheet; kind: read; lines: 3\n"),
+        text.contains("usages:\n  - in: src/use.ts::barSheet; kind: read; lines: 3\n")
+            && text.ends_with("declared_in:\n  - in: src/types.ts::SHEETS; lines: 2\n"),
         "{text}"
     );
 }
@@ -4067,11 +4067,11 @@ fn find_usages_of_an_owner_keeps_the_files_that_reference_it() {
         text.trim_end(),
         "name: still\n\
          of: src/types.ts::Machine\n\
-         declared_in:\n  \
-           - in: src/types.ts::Machine; lines: 1\n\
          usages:\n  \
            - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
-           - in: src/use.ts::build; kind: write (object literal); lines: 4"
+           - in: src/use.ts::build; kind: write (object literal); lines: 4\n\
+         declared_in:\n  \
+           - in: src/types.ts::Machine; lines: 1"
     );
     // An owner named in the wrong file resolves, with the note first.
     let (ok, text) = tool_text_in(
@@ -4129,9 +4129,6 @@ fn find_usages_in_python_and_rust() {
     assert_eq!(
         text.trim_end(),
         "name: still\n\
-         declared_in:\n  \
-           - in: lib.rs::Pose; lines: 1\n  \
-           - in: m.py::Config; lines: 2\n\
          usages:\n  \
            - in: lib.rs::Pose::new; kind: write (struct literal); lines: 4\n  \
            - in: lib.rs::Pose::moving; kind: read; lines: 5\n  \
@@ -4139,7 +4136,10 @@ fn find_usages_in_python_and_rust() {
            - in: m.py::Config::load; kind: read; lines: 5, 6\n  \
            - in: m.py::Config::load; kind: keyword argument; lines: 6\n  \
            - in: m.py::dump; kind: write (dict literal); lines: 9\n  \
-           - in: m.py::dump; kind: read; lines: 9"
+           - in: m.py::dump; kind: read; lines: 9\n\
+         declared_in:\n  \
+           - in: lib.rs::Pose; lines: 1\n  \
+           - in: m.py::Config; lines: 2"
     );
 }
 
@@ -4161,6 +4161,103 @@ fn find_usages_lists_at_most_limit_groups() {
         v["note"],
         "showing 2 of 5 usage groups: pass `of` or raise limit"
     );
+}
+
+/// A name declared by many types: `n` interfaces declaring `id`, and `n` functions using it.
+fn many_declarations_repo(name: &str, n: usize) -> TempRepo {
+    let types: String = (0..n)
+        .map(|i| format!("export interface Record{i} {{ id: string }}\n"))
+        .collect();
+    let uses: String = (0..n)
+        .map(|i| format!("export function readRecord{i}(r: any) {{ return r.id; }}\n"))
+        .collect();
+    TempRepo::new(name, &[("a_types.ts", types), ("b_uses.ts", uses)])
+}
+
+#[test]
+fn find_usages_limits_declarations_too() {
+    let repo = many_declarations_repo("usages-limit-declared", 3);
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "id", "limit": 2, "format": "json" }),
+    );
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["usages"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["declared_in"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        v["note"],
+        "showing 2 of 3 usage groups and 2 of 3 declaring symbols: pass `of` or raise limit"
+    );
+}
+
+#[test]
+fn a_cut_find_usages_drops_declarations_before_usages() {
+    let repo = many_declarations_repo("usages-cut", 60);
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "id", "token_budget": 1000 }),
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("), declared_in."), "{text}");
+    assert!(!text.contains("declared_in:"), "{text}");
+    assert!(
+        text.contains("usages:\n  - in: b_uses.ts::readRecord0; kind: read; lines: 1\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn find_usages_counts_constructor_parameter_properties_as_fields() {
+    let repo = TempRepo::new(
+        "usages-param-props",
+        &[(
+            "err.ts",
+            "export class ApiError extends Error {\n  constructor(message: string, public code: number) {\n    super(message);\n  }\n}\n\
+             export function show(e: ApiError) { return e.code; }\n"
+                .into(),
+        )],
+    );
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "code", "of": "ApiError" }),
+    );
+    assert!(ok, "{text}");
+    assert_eq!(
+        text.trim_end(),
+        "name: code\n\
+         of: err.ts::ApiError\n\
+         usages:\n  \
+           - in: err.ts::show; kind: read; lines: 6\n\
+         declared_in:\n  \
+           - in: err.ts::ApiError::constructor; lines: 2"
+    );
+}
+
+#[test]
+fn explore_points_to_find_usages_for_members() {
+    let repo = usages_repo("usages-explore");
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "explore",
+        json!({ "question": "who reads the still field" }),
+    );
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("; \"still\" is used as a member, key or string: see find_usages"),
+        "{text}"
+    );
+    // A question naming nothing used anywhere gets no pointer.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "explore",
+        json!({ "question": "who reads the gravel" }),
+    );
+    assert!(!ok, "{text}");
+    assert!(!text.contains("find_usages"), "{text}");
 }
 
 #[test]

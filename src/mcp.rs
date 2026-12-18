@@ -573,9 +573,10 @@ impl Server {
                     None => Direction::Both,
                 };
                 let kinds = edge_kinds(a)?;
+                let question = opt_str(a, "question")?.unwrap_or("");
                 let text = explore::explore(
                     g,
-                    opt_str(a, "question")?.unwrap_or(""),
+                    question,
                     &list(a, "seeds")?,
                     &explore::Options {
                         mode,
@@ -586,7 +587,18 @@ impl Server {
                         token_budget: token_budget(a)?,
                         embeddings: self.embeddings.as_ref(),
                     },
-                )?;
+                )
+                .map_err(|e| {
+                    // No node matches: the question may name a field or key, not a node.
+                    if !e.is::<explore::NoMatch>() {
+                        return e;
+                    }
+                    let words = explore::member_words(question);
+                    match usages::pointer(g, self.cur.root(), &words) {
+                        Some(pointer) => anyhow!("{e}; {pointer}"),
+                        None => e,
+                    }
+                })?;
                 Ok(Value::String(text))
             }
             "search_symbols" => {
@@ -604,12 +616,9 @@ impl Server {
                 );
                 // No symbol has the name: it may be a field or key, which are not nodes.
                 if let Some(note) = v["note"].as_str()
-                    && usages::occurs(g, self.cur.root(), q.trim())
+                    && let Some(pointer) = usages::pointer(g, self.cur.root(), &[q.trim()])
                 {
-                    v["note"] = json!(format!(
-                        "{note}; \"{}\" is used as a member, key or string: see find_usages",
-                        q.trim()
-                    ));
+                    v["note"] = json!(format!("{note}; {pointer}"));
                 }
                 Ok(v)
             }
@@ -1214,7 +1223,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "explore",
-            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context.",
+            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
             "inputSchema": { "type": "object", "properties": {
                 "question": { "type": "string", "description": "Natural-language question or keywords, e.g. `how does UserService create users`." },
                 "seeds": { "type": "array", "items": { "type": "string" }, "description": "Explicit start nodes (ids, unique names or file paths) instead of matching the question." },
@@ -1237,11 +1246,11 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_usages",
-            "description": "Where a name is used as a member or key, which are not graph nodes: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
+            "description": "Where a name is used as a member or key, which are not graph nodes: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
             "inputSchema": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`." },
                 "of": { "type": "string", "description": "Owner (id, unique name or path), e.g. the interface or constant declaring the field: only uses in its file and the files that reference it; declared_in only inside it." },
-                "limit": { "type": "integer", "description": "Usage groups listed (default 100)." }
+                "limit": { "type": "integer", "description": "Usage groups, and declaring symbols, listed (default 100)." }
             }, "required": ["name"] }
         },
         {

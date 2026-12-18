@@ -15,13 +15,16 @@
 //!
 //! The member queries (`member_query_source`) find where a name is used as a member or
 //! key, for `find_usages`; their captures are the name itself:
-//! - `@member.field`: a field, property or enum member declared in a type, class or enum.
+//! - `@member.field`: a field, property or enum member declared in a type, class or enum
+//!   (also a TS constructor parameter property, `constructor(public code: number)`).
 //! - `@member.access` + `@name`: a member access (`x.name`, `x["name"]`); whether it is
 //!   read, written or called is read from the parents of the `@member.access` node.
 //! - `@member.key`: a key in an object, dict or struct literal.
 //! - `@member.pattern`: a key in a destructuring pattern.
 //! - `@member.argument`: a keyword argument or JSX attribute.
 //! - `@member.string`: a whole string literal (kept only when equal to the name).
+//! - `@member.token`: an identifier among a macro's tokens (Rust), kept as a member access
+//!   only when it follows a `.`.
 
 use std::path::Path;
 
@@ -314,6 +317,7 @@ const RUST_MEMBERS: &str = r#"
 (field_pattern name: (field_identifier) @member.pattern)
 (field_pattern name: (shorthand_field_identifier) @member.pattern)
 (string_literal . (string_content) @member.string .)
+(token_tree (identifier) @member.token)
 "#;
 
 const PYTHON_MEMBERS: &str = r#"
@@ -347,6 +351,10 @@ const TS_MEMBERS: &str = r#"
 (property_signature name: (property_identifier) @member.field)
 (property_signature name: (string (string_fragment) @member.field))
 (public_field_definition name: (property_identifier) @member.field)
+(required_parameter (accessibility_modifier) pattern: (identifier) @member.field)
+(required_parameter "readonly" pattern: (identifier) @member.field)
+(optional_parameter (accessibility_modifier) pattern: (identifier) @member.field)
+(optional_parameter "readonly" pattern: (identifier) @member.field)
 (enum_body name: (property_identifier) @member.field)
 (enum_assignment name: (property_identifier) @member.field)
 "#;

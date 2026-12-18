@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
 use crate::lang::Lang;
@@ -178,7 +178,7 @@ pub fn check_queries() -> Vec<(Lang, Result<()>)> {
         .collect()
 }
 
-fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<tree_sitter::Tree> {
+pub fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar())?;
     parser
@@ -186,12 +186,12 @@ fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<tree_sitter::Tree> {
         .with_context(|| format!("failed to parse {path}"))
 }
 
-/// Where a name is used as a member or key in a file, in source order: member accesses,
-/// literal and pattern keys, field declarations, keyword arguments and string literals
-/// equal to it. Only uses of `only` when given. Empty for languages without a member
-/// query.
+/// Where a name is used as a member or key in a file (`tree`, parsed from `source`), in
+/// source order: member accesses, literal and pattern keys, field declarations, keyword
+/// arguments and string literals equal to it. Only uses of `only` when given. Empty for
+/// languages without a member query.
 pub fn member_uses(
-    path: &str,
+    tree: &Tree,
     lang: Lang,
     source: &[u8],
     only: Option<&str>,
@@ -199,7 +199,6 @@ pub fn member_uses(
     let Some(query) = member_query_for(lang)? else {
         return Ok(Vec::new());
     };
-    let tree = parse(path, lang, source)?;
     let names = query.capture_names();
     let mut uses = Vec::new();
     let mut cursor = QueryCursor::new();
@@ -210,6 +209,10 @@ pub fn member_uses(
             match names[c.index as usize] {
                 "member.access" => access = Some(c.node),
                 "name" => name = Some(c.node),
+                "member.token" => {
+                    kind = token_access_kind(c.node);
+                    name = Some(c.node);
+                }
                 capture => {
                     kind = MemberUseKind::of_capture(capture);
                     name = Some(c.node);
@@ -270,6 +273,23 @@ fn access_kind(access: Node) -> MemberUseKind {
         "call_expression" | "call" if is("function") => MemberUseKind::Call,
         _ => MemberUseKind::Read,
     }
+}
+
+/// An identifier among a macro's tokens (Rust `format!("{}", x.name)`), which are not
+/// parsed as expressions: a member access when it follows a `.`, called when a
+/// parenthesised token tree follows it, read otherwise. `None`: not after a `.`.
+fn token_access_kind(token: Node) -> Option<MemberUseKind> {
+    token.prev_sibling().filter(|p| p.kind() == ".")?;
+    let called = token
+        .next_sibling()
+        .filter(|n| n.kind() == "token_tree")
+        .and_then(|n| n.child(0))
+        .is_some_and(|open| open.kind() == "(");
+    Some(if called {
+        MemberUseKind::Call
+    } else {
+        MemberUseKind::Read
+    })
 }
 
 /// A key of the literal a top-level constant is initialised with (`const SHEETS = { a: 1 }`,
@@ -790,7 +810,8 @@ mod tests {
 
     /// `(line, kind)` of each use of `name` in `source`.
     fn uses(lang: Lang, source: &str, name: &str) -> Vec<(u32, MemberUseKind)> {
-        member_uses("x", lang, source.as_bytes(), Some(name))
+        let tree = parse("x", lang, source.as_bytes()).unwrap();
+        member_uses(&tree, lang, source.as_bytes(), Some(name))
             .unwrap()
             .into_iter()
             .map(|u| (u.line, u.kind))
@@ -906,6 +927,27 @@ mod tests {
                 (11, Text),
             ]
         );
+    }
+
+    #[test]
+    fn rust_member_uses_inside_macros() {
+        // Macro arguments are tokens, not expressions: `.still` is an access after a `.`.
+        let src = "fn f(s: &S) {\n    println!(\"{}\", s.still);\n    assert!(a.b.still > still);\n\
+                   \x20   let v = json!({ \"k\": s.still() });\n    m!(still, ..still);\n}\n";
+        assert_eq!(
+            uses(Lang::Rust, src, "still"),
+            [(2, Read), (3, Read), (4, Call)]
+        );
+    }
+
+    #[test]
+    fn typescript_constructor_parameter_properties_are_fields() {
+        let src = "class E {\n  constructor(m: string, public code: number, readonly hint?: string,\n\
+                   \x20   private readonly z = 1) {}\n}\nfunction f(code: number) { return code; }\n";
+        assert_eq!(uses(Lang::TypeScript, src, "code"), [(2, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "hint"), [(2, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "z"), [(3, Declaration)]);
+        assert!(uses(Lang::TypeScript, src, "m").is_empty());
     }
 
     #[test]

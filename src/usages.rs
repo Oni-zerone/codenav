@@ -46,6 +46,23 @@ pub fn occurs(g: &Graph, root: &Path, name: &str) -> bool {
         .any(|&(f, lang)| uses_in(root, &g.nodes[f].file, lang, name).is_some())
 }
 
+/// For a tool that found no symbol: which of `names` are used as members, keys or strings,
+/// pointing to `find_usages`; `None` if none is.
+pub fn pointer(g: &Graph, root: &Path, names: &[&str]) -> Option<String> {
+    let used: Vec<String> = names
+        .iter()
+        .filter(|n| !n.is_empty() && occurs(g, root, n))
+        .map(|n| format!("\"{n}\""))
+        .collect();
+    let verb = if used.len() == 1 { "is" } else { "are" };
+    (!used.is_empty()).then(|| {
+        format!(
+            "{} {verb} used as a member, key or string: see find_usages",
+            used.join(", ")
+        )
+    })
+}
+
 /// File nodes (of `only`, if given) in a language with a member query, with the language.
 fn searchable_files(g: &Graph, only: Option<&HashSet<usize>>) -> Vec<(usize, Lang)> {
     g.nodes
@@ -63,7 +80,8 @@ fn uses_in(root: &Path, path: &str, lang: Lang, name: &str) -> Option<Vec<Member
     if !String::from_utf8_lossy(&source).contains(name) {
         return None;
     }
-    let uses = extract::member_uses(path, lang, &source, Some(name)).ok()?;
+    let tree = extract::parse(path, lang, &source).ok()?;
+    let uses = extract::member_uses(&tree, lang, &source, Some(name)).ok()?;
     (!uses.is_empty()).then_some(uses)
 }
 
@@ -179,6 +197,8 @@ fn group(g: &Graph, found: &[FileUses]) -> Vec<Group> {
 
 /// `find_usages`: where `name` is used as a member or key, grouped by symbol; with `of`,
 /// only in the files that reference that node, and its declarations only inside it.
+/// `usages` come before `declared_in`, so that a cut answer drops declarations first: a
+/// name many types declare (`id`) would otherwise leave no room for its uses.
 pub fn find_usages(g: &Graph, root: &Path, name: &str, of: Option<usize>, limit: usize) -> Value {
     let owner = of.map(|o| subtree(g, o));
     let files = owner.as_ref().map(|o| files_referencing(g, o));
@@ -186,21 +206,17 @@ pub fn find_usages(g: &Graph, root: &Path, name: &str, of: Option<usize>, limit:
     let (declared, used): (Vec<Group>, Vec<Group>) = groups
         .into_iter()
         .partition(|grp| grp.kind == MemberUseKind::Declaration);
-    let declared: Vec<Value> = declared
-        .iter()
+    let declared: Vec<Group> = declared
+        .into_iter()
         .filter(|d| owner.as_ref().is_none_or(|o| o.contains(&d.node)))
-        .map(|d| json!({ "in": g.nodes[d.node].id, "lines": lines_text(&d.lines) }))
         .collect();
 
     let mut out = json!({ "name": name });
     if let Some(o) = of {
         out["of"] = json!(g.nodes[o].id);
     }
-    if let Some(note) = note(g, name, of, declared.is_empty(), used.len(), limit) {
+    if let Some(note) = note(g, name, of, declared.len(), used.len(), limit) {
         out["note"] = json!(note);
-    }
-    if !declared.is_empty() {
-        out["declared_in"] = json!(declared);
     }
     let usages: Vec<Value> = used
         .iter()
@@ -210,6 +226,14 @@ pub fn find_usages(g: &Graph, root: &Path, name: &str, of: Option<usize>, limit:
         })
         .collect();
     out["usages"] = json!(usages);
+    if !declared.is_empty() {
+        let declared: Vec<Value> = declared
+            .iter()
+            .take(limit)
+            .map(|d| json!({ "in": g.nodes[d.node].id, "lines": lines_text(&d.lines) }))
+            .collect();
+        out["declared_in"] = json!(declared);
+    }
     out
 }
 
@@ -224,11 +248,12 @@ fn note(
     g: &Graph,
     name: &str,
     of: Option<usize>,
-    undeclared: bool,
+    declared: usize,
     used: usize,
     limit: usize,
 ) -> Option<String> {
     let mut parts = Vec::new();
+    let undeclared = declared == 0;
     if undeclared && used == 0 {
         parts.push(match of {
             Some(o) => format!(
@@ -243,9 +268,15 @@ fn note(
             g.nodes[o].id
         ));
     }
-    if used > limit {
+    let shown: Vec<String> = [(used, "usage groups"), (declared, "declaring symbols")]
+        .into_iter()
+        .filter(|&(n, _)| n > limit)
+        .map(|(n, what)| format!("{limit} of {n} {what}"))
+        .collect();
+    if !shown.is_empty() {
         parts.push(format!(
-            "showing {limit} of {used} usage groups: pass `of` or raise limit"
+            "showing {}: pass `of` or raise limit",
+            shown.join(" and ")
         ));
     }
     (!parts.is_empty()).then(|| parts.join("; "))

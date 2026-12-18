@@ -121,9 +121,10 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
 - **Members instead of grep.** For a field, key or string, call `find_usages` rather than
   grep followed by reading the files: each use comes with its enclosing symbol, its kind
   (`read`, `write`, `write (object literal)`, `read (destructuring)`, `call`, `string`, ...) and
-  its lines. It matches by name only, so `x.name` counts whatever `x` is; pass `of` with the
-  type or constant that declares the name to keep only the files that reference it.
-  `search_symbols` says so when a name it cannot find is used as a member or key.
+  its lines, then the declaring symbols in `declared_in`. It matches by name only, so `x.name`
+  counts whatever `x` is; pass `of` with the type or constant that declares the name to keep
+  only the files that reference it. `search_symbols` and `explore` say so when a name they
+  cannot find is used as a member or key.
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass

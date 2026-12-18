@@ -160,7 +160,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
 | `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string) |
-| `find_usages` | Where a name is used as a member or key, which are not graph nodes: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
+| `find_usages` | Where a name is used as a member or key, which are not graph nodes: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
 | `get_symbol` | Details of a node: signature, doc, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
@@ -190,21 +190,25 @@ codenav tool find_usages '{"name":"still","of":"Machine"}'
 
 name: still
 of: src/types.ts::Machine
-declared_in:
-  - in: src/types.ts::Machine; lines: 1
 usages:
   - in: src/use.ts::isFixed; kind: read; lines: 2
   - in: src/use.ts::build; kind: write (object literal); lines: 4
+declared_in:
+  - in: src/types.ts::Machine; lines: 1
 ```
 
 It is lexical: the files containing the name are parsed when the tool is called, with no type
 resolution, so `x.still` counts whatever `x` is. `of` only narrows the search to the owner's file
-and the files that reference it (and `declared_in` to the owner). It covers TypeScript/JavaScript
-(member accesses, object keys, destructuring, class fields, interface and type-literal properties,
-enum members, JSX attributes, strings), Python (attributes, dict keys and `d["key"]`, keyword
-arguments, class attributes, strings) and Rust (fields, `.field`, struct literals and patterns,
+and the files that reference it (and `declared_in` to the owner). `limit` caps both lists;
+`declared_in` comes last, so a name many types declare (`id`) still shows its usages when the
+answer is cut. Each use is attached to the innermost symbol whose lines contain it. It covers
+TypeScript/JavaScript (member accesses, object keys, destructuring, class fields, constructor
+parameter properties, interface and type-literal properties, enum members, JSX attributes,
+strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class attributes,
+strings) and Rust (fields, `.field` also inside macro arguments, struct literals and patterns,
 strings); Go and Swift files are not searched. A string literal counts only when it is exactly
-the name.
+the name. When `search_symbols` or `explore` find no symbol for a name used as a member or key,
+they point to `find_usages`.
 
 ### Synonyms in `explore` (optional)
 
