@@ -1,0 +1,387 @@
+//! Node references: what a caller passes as an id, turned into a node. A `<file>::<name>`
+//! whose name is defined somewhere else is resolved to that symbol, with a note, or
+//! answered with the candidates: the caller does not need a search and a second call.
+
+use anyhow::{Result, bail};
+
+use crate::graph::{Graph, SymKind};
+
+/// Candidate ids listed by an error.
+const MAX_CANDIDATES: usize = 15;
+/// Names of a file listed when it lacks the one asked for.
+const MAX_CLOSE_NAMES: usize = 5;
+
+/// The node a reference stands for.
+#[derive(Debug)]
+pub struct Resolved {
+    pub node: usize,
+    /// Set when the node is not the one the reference spelled out: to show with the answer.
+    pub note: Option<String>,
+}
+
+/// Accepts an exact id, a file path, a qualified suffix (`Graph::load`) or a bare name.
+/// A `<file>::<name>` that matches nothing resolves to the only symbol with that name,
+/// with a note; with several, or none, the error lists what to pass.
+pub fn resolve(g: &Graph, query: &str) -> Result<Resolved> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("empty node reference");
+    }
+    if let Some(&node) = g.by_id.get(query).or(g.by_file.get(query)) {
+        return Ok(Resolved { node, note: None });
+    }
+    let mut cands = named(g, query);
+    match cands.len() {
+        0 => relocated(g, query),
+        1 => Ok(Resolved {
+            node: cands[0],
+            note: None,
+        }),
+        _ => {
+            cands.sort_by_key(|&i| std::cmp::Reverse(g.degree(i)));
+            bail!(
+                "`{query}` is ambiguous ({} matches), pass one of these ids:\n{}",
+                cands.len(),
+                id_list(g, &cands)
+            )
+        }
+    }
+}
+
+/// Like `resolve`, for callers with nowhere to show a note: a symbol found under another
+/// file is an error that names it.
+pub fn strict(g: &Graph, query: &str) -> Result<usize> {
+    let found = resolve(g, query)?;
+    if found.note.is_some() {
+        bail!(
+            "no node matches `{}`; did you mean: {}",
+            query.trim(),
+            g.nodes[found.node].id
+        );
+    }
+    Ok(found.node)
+}
+
+/// Nodes a bare name, a qualified suffix or the end of a file path stands for.
+fn named(g: &Graph, query: &str) -> Vec<usize> {
+    if let Some(cands) = g.by_name.get(&query.to_lowercase()) {
+        return cands.clone();
+    }
+    let suffix = format!("::{query}");
+    (0..g.nodes.len())
+        .filter(|&i| {
+            let n = &g.nodes[i];
+            n.id.ends_with(&suffix) || (n.kind == SymKind::File && n.file.ends_with(query))
+        })
+        .collect()
+}
+
+/// `<place>::<name>` with no such node: the symbol called `name`, wherever it is.
+fn relocated(g: &Graph, query: &str) -> Result<Resolved> {
+    let Some((place, name)) = query.split_once("::") else {
+        bail!("no node matches `{query}`; use search_symbols to find valid ids");
+    };
+    let mut cands = symbols_named(g, name);
+    // A member given without its owner (`<file>::run` for `<file>::Server::run`).
+    let in_place = cands.iter().any(|&i| g.nodes[i].file == place);
+    if in_place {
+        cands.retain(|&i| g.nodes[i].file == place);
+    }
+    match cands.len() {
+        0 => bail!("{}", missing(g, query, place, name)),
+        1 => {
+            let id = &g.nodes[cands[0]].id;
+            let note = if in_place {
+                format!("resolved to {id}")
+            } else {
+                format!("resolved to {id} (not in {place})")
+            };
+            Ok(Resolved {
+                node: cands[0],
+                note: Some(note),
+            })
+        }
+        _ => {
+            cands.sort_by_key(|&i| (path_distance(place, &g.nodes[i].file), &g.nodes[i].id));
+            bail!(
+                "no node matches `{query}`; did you mean:\n{}",
+                id_list(g, &cands)
+            )
+        }
+    }
+}
+
+/// Symbols (not files) called `name`, which may be qualified (`Server::run`).
+fn symbols_named(g: &Graph, name: &str) -> Vec<usize> {
+    let last = name.rsplit("::").next().unwrap_or(name);
+    let suffix = format!("::{name}");
+    g.by_name
+        .get(&last.to_lowercase())
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&i| g.nodes[i].kind != SymKind::File)
+        .filter(|&i| last.len() == name.len() || g.nodes[i].id.ends_with(&suffix))
+        .collect()
+}
+
+/// The error for a name defined nowhere: when `place` is an indexed file, the names it
+/// defines that look like the one asked for.
+fn missing(g: &Graph, query: &str, place: &str, name: &str) -> String {
+    if !g.by_file.contains_key(place) {
+        return format!("no node matches `{query}`; use search_symbols to find valid ids");
+    }
+    let close = close_names(g, place, name);
+    if close.is_empty() {
+        return format!(
+            "`{place}` has no symbol `{name}` and no similar name; file_outline lists what it defines"
+        );
+    }
+    format!(
+        "`{place}` has no symbol `{name}`; closest names there: {}",
+        close.join(", ")
+    )
+}
+
+/// Symbols of `file` whose name is close to `name`, closest first, without the file prefix.
+fn close_names(g: &Graph, file: &str, name: &str) -> Vec<String> {
+    let wanted = name.rsplit("::").next().unwrap_or(name).to_lowercase();
+    let mut close: Vec<(usize, u32, &str)> = g
+        .nodes
+        .iter()
+        .filter(|n| n.file == file && n.kind != SymKind::File)
+        .filter_map(|n| {
+            let d = name_distance(&wanted, &n.name.to_lowercase())?;
+            let shown = n.id.strip_prefix(file)?.strip_prefix("::")?;
+            Some((d, n.line, shown))
+        })
+        .collect();
+    close.sort();
+    close.dedup_by_key(|c| c.2);
+    close
+        .iter()
+        .take(MAX_CLOSE_NAMES)
+        .map(|c| c.2.to_string())
+        .collect()
+}
+
+/// How far two lowercase names are, when close enough to be worth suggesting: one
+/// contains the other, or at most half the letters differ.
+fn name_distance(a: &str, b: &str) -> Option<usize> {
+    if a.contains(b) || b.contains(a) {
+        return Some(1);
+    }
+    let d = edit_distance(a, b);
+    (d * 2 <= a.chars().count().max(b.chars().count())).then_some(d)
+}
+
+/// Levenshtein distance.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let substituted = diagonal + usize::from(ca != cb);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// Steps between two files in the directory tree: 0 the same file, 2 siblings.
+fn path_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    a.len() + b.len() - 2 * common
+}
+
+fn id_list(g: &Graph, nodes: &[usize]) -> String {
+    let ids: Vec<&str> = nodes
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|&i| g.nodes[i].id.as_str())
+        .collect();
+    ids.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::graph::Node;
+
+    /// A graph of files and of the symbols they define, from ids (`a.ts`, `a.ts::f`).
+    fn graph(ids: &[&str]) -> Graph {
+        let mut g = Graph::new(Path::new("/repo"));
+        for (i, id) in ids.iter().enumerate() {
+            let (file, name) = id.split_once("::").unwrap_or((id, id));
+            g.nodes.push(Node {
+                id: (*id).into(),
+                kind: if id.contains("::") {
+                    SymKind::Function
+                } else {
+                    SymKind::File
+                },
+                name: name.rsplit("::").next().unwrap().into(),
+                file: file.into(),
+                lang: None,
+                line: i as u32 + 1,
+                end_line: i as u32 + 1,
+                signature: String::new(),
+                doc: None,
+                parent: None,
+                community: None,
+            });
+        }
+        g.build_indexes();
+        g
+    }
+
+    fn error(g: &Graph, query: &str) -> String {
+        resolve(g, query).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn known_references_resolve_without_a_note() {
+        let g = graph(&["src/types.ts", "src/use.ts", "src/use.ts::Box::isFixed"]);
+        for query in [
+            "src/use.ts::Box::isFixed",
+            "isFixed",
+            "isfixed",
+            "Box::isFixed",
+        ] {
+            let found = resolve(&g, query).unwrap();
+            assert_eq!((found.node, found.note), (2, None), "{query}");
+        }
+        assert_eq!(resolve(&g, "src/types.ts").unwrap().node, 0);
+        assert_eq!(resolve(&g, "types.ts").unwrap().node, 0);
+        assert_eq!(strict(&g, " isFixed ").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_name_in_another_file_resolves_with_a_note() {
+        let g = graph(&["src/types.ts", "src/use.ts", "src/use.ts::isFixed"]);
+        let found = resolve(&g, "src/types.ts::isFixed").unwrap();
+        assert_eq!(found.node, 2);
+        assert_eq!(
+            found.note.as_deref(),
+            Some("resolved to src/use.ts::isFixed (not in src/types.ts)")
+        );
+        // The file does not need to exist.
+        let found = resolve(&g, "src/gone.ts::isFixed").unwrap();
+        assert_eq!(
+            found.note.as_deref(),
+            Some("resolved to src/use.ts::isFixed (not in src/gone.ts)")
+        );
+    }
+
+    #[test]
+    fn a_member_without_its_owner_resolves_in_the_file_given() {
+        let g = graph(&[
+            "a.rs",
+            "a.rs::Server::run",
+            "b.rs",
+            "b.rs::Client::run",
+            "b.rs::Proxy::run",
+        ]);
+        let found = resolve(&g, "a.rs::run").unwrap();
+        assert_eq!(found.node, 1);
+        assert_eq!(found.note.as_deref(), Some("resolved to a.rs::Server::run"));
+        // Several in the file given: only those are candidates.
+        assert_eq!(
+            error(&g, "b.rs::run"),
+            "no node matches `b.rs::run`; did you mean:\nb.rs::Client::run\nb.rs::Proxy::run"
+        );
+        // A qualified name keeps its owner.
+        let found = resolve(&g, "a.rs::Client::run").unwrap();
+        assert_eq!(
+            found.note.as_deref(),
+            Some("resolved to b.rs::Client::run (not in a.rs)")
+        );
+    }
+
+    #[test]
+    fn several_namesakes_are_listed_nearest_first() {
+        let g = graph(&[
+            "lib/far/deep/c.ts::load",
+            "src/app/b.ts::load",
+            "src/app/a.ts",
+            "src/z.ts::load",
+            "src/app/a.ts::other",
+        ]);
+        assert_eq!(
+            error(&g, "src/app/a.ts::load"),
+            "no node matches `src/app/a.ts::load`; did you mean:\n\
+             src/app/b.ts::load\nsrc/z.ts::load\nlib/far/deep/c.ts::load"
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_name_lists_its_closest_names() {
+        let g = graph(&[
+            "src/use.ts",
+            "src/use.ts::render",
+            "src/use.ts::isFree",
+            "src/use.ts::isFixed",
+            "src/use.ts::Box::fixed",
+            "src/other.ts::isFixes",
+        ]);
+        assert_eq!(
+            error(&g, "src/use.ts::isFixd"),
+            "`src/use.ts` has no symbol `isFixd`; closest names there: isFixed, isFree, Box::fixed"
+        );
+        // A name contained in the one asked for (or containing it) is close.
+        assert_eq!(
+            error(&g, "src/use.ts::fixe"),
+            "`src/use.ts` has no symbol `fixe`; closest names there: isFixed, Box::fixed"
+        );
+        assert_eq!(
+            error(&g, "src/use.ts::zzzzzz"),
+            "`src/use.ts` has no symbol `zzzzzz` and no similar name; file_outline lists what it defines"
+        );
+    }
+
+    #[test]
+    fn unknown_names_keep_the_plain_error() {
+        let g = graph(&["src/use.ts", "src/use.ts::isFixed"]);
+        for query in ["nothing", "src/gone.ts::nothing", "Gone::nothing"] {
+            assert_eq!(
+                error(&g, query),
+                format!("no node matches `{query}`; use search_symbols to find valid ids")
+            );
+        }
+        assert_eq!(error(&g, " "), "empty node reference");
+    }
+
+    #[test]
+    fn several_matches_of_a_bare_name_are_ambiguous() {
+        let g = graph(&["a.ts::load", "b.ts::load"]);
+        assert_eq!(
+            error(&g, "load"),
+            "`load` is ambiguous (2 matches), pass one of these ids:\na.ts::load\nb.ts::load"
+        );
+    }
+
+    #[test]
+    fn strict_names_the_relocated_symbol_instead_of_resolving() {
+        let g = graph(&["src/types.ts", "src/use.ts::isFixed"]);
+        assert_eq!(
+            strict(&g, "src/types.ts::isFixed").unwrap_err().to_string(),
+            "no node matches `src/types.ts::isFixed`; did you mean: src/use.ts::isFixed"
+        );
+    }
+
+    #[test]
+    fn distances() {
+        assert_eq!(edit_distance("isfixd", "isfixed"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(path_distance("src/a.ts", "src/a.ts"), 0);
+        assert_eq!(path_distance("src/a.ts", "src/b.ts"), 2);
+        assert_eq!(path_distance("src/app/a.ts", "lib/c.ts"), 5);
+    }
+}

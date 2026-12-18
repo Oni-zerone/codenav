@@ -30,6 +30,8 @@ pub mod output;
 #[cfg(feature = "indexer")]
 pub mod query;
 #[cfg(feature = "indexer")]
+pub mod resolve;
+#[cfg(feature = "indexer")]
 pub mod tests_for;
 #[cfg(feature = "indexer")]
 pub mod vcs;

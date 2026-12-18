@@ -86,6 +86,11 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 Wherever a tool takes an `id`, a unique name (`Graph::load`, `UserService`) or a file path also
 works. When the name is ambiguous the tool answers with the candidate ids.
 
+A `<file>::<name>` with the wrong file still answers when one symbol has that name: the result
+starts with `note: resolved to <id> (not in <file>)`, so check the note before trusting the file
+you assumed. With several namesakes the error lists them (`did you mean:`, nearest file first);
+when the file exists but the name is defined nowhere, it lists the closest names in that file.
+
 ## Working well with the results
 
 - **Start broad, then narrow.** Use `explore` before chaining `search_symbols`, `get_symbol`

@@ -14,6 +14,7 @@ use crate::embeddings::Embeddings;
 use crate::graph::{Confidence, EdgeKind, Graph, SymKind};
 use crate::output;
 use crate::query::{self, Direction};
+use crate::resolve;
 
 const MAX_SEEDS: usize = 8;
 const MAX_VISITED: usize = 3000;
@@ -442,12 +443,12 @@ fn pick_seeds(
         }
         let exact = g.by_name.get(&q.to_lowercase()).map_or(0, Vec::len);
         if (exact == 1 || (exact == 0 && q.contains("::")))
-            && let Ok(i) = query::resolve(g, q)
+            && let Ok(i) = resolve::strict(g, q)
         {
             return Ok((vec![i], Vec::new()));
         }
         if exact > 1 {
-            query::resolve(g, q).map_err(|e| {
+            resolve::strict(g, q).map_err(|e| {
                 anyhow::anyhow!(
                     "{e}\nPass the right one in `seeds`, or ask a more specific question."
                 )
@@ -600,7 +601,7 @@ fn explicit_seeds(g: &Graph, values: &[&str]) -> Result<(Vec<usize>, Vec<String>
     let mut seeds = Vec::new();
     let mut notes = Vec::new();
     for &v in values {
-        match query::resolve(g, v) {
+        match resolve::strict(g, v) {
             Ok(i) if !seeds.contains(&i) => seeds.push(i),
             Ok(_) => {}
             Err(e) => notes.push(format!(
