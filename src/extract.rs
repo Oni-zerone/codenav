@@ -88,7 +88,8 @@ pub struct FileFacts {
     /// JS/TS: the file has an `import` statement or CommonJS exports: a module, not a
     /// plain script (whose top-level definitions are globals).
     pub is_module: bool,
-    /// JS/TS: names bound by `import { a } from 'p'` / `import a from 'p'`, with `p`.
+    /// Names bound by `import { a } from 'p'` / `import a from 'p'` (JS/TS) or
+    /// `from p import a` (Python), with `p`; not those given another name (`a as b`).
     pub import_bindings: Vec<(String, String)>,
     /// Fields and constant keys declared, and where names are used as members. Empty for
     /// languages without a member query.

@@ -173,6 +173,7 @@ const PYTHON_QUERY: &str = r#"
 (import_from_statement module_name: (_) @path name: (dotted_name) @import.name) @import
 (import_from_statement module_name: (_) @path name: (aliased_import name: (dotted_name) @import.name)) @import
 (import_from_statement module_name: (_) @path (wildcard_import)) @import
+(import_from_statement module_name: (_) @import.from name: (dotted_name) @import.binding)
 
 (class_definition superclasses: (argument_list (identifier) @base))
 (class_definition superclasses: (argument_list (attribute attribute: (identifier) @base)))

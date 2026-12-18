@@ -2783,7 +2783,8 @@ fn runtime_globals_are_nodes_and_explore_starts_from_their_users() {
         assert!(seeds.contains(&format!("::{user}")), "{seeds}");
     }
     // `session` alone (in `sessionStorage`) no longer pulls in the session state names.
-    // `SessionState` comes back through its field until fields weigh less (#66).
+    // `SessionState` is a seed for now: its degree, which breaks ties between names, also
+    // counts the `contains` edges to its fields (#66).
     for unrelated in ["sessionState", "SessionUserState"] {
         assert!(
             !seeds.contains(&format!("::{unrelated},"))

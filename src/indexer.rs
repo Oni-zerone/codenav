@@ -939,8 +939,8 @@ impl<'a> Builder<'a> {
     }
 
     fn assign_ids(&mut self) {
-        let mut memo: HashMap<usize, String> = HashMap::new();
-        let mut seen: HashMap<String, u32> = HashMap::new();
+        let mut memo: FastMap<usize, String> = FastMap::default();
+        let mut seen: FastMap<String, u32> = FastMap::default();
         for i in 0..self.graph.nodes.len() {
             if self.graph.nodes[i].kind == SymKind::File {
                 continue;
@@ -953,7 +953,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn qualified(&self, i: usize, memo: &mut HashMap<usize, String>, depth: u32) -> String {
+    fn qualified(&self, i: usize, memo: &mut FastMap<usize, String>, depth: u32) -> String {
         if let Some(q) = memo.get(&i) {
             return q.clone();
         }
@@ -1160,9 +1160,11 @@ impl<'a> Builder<'a> {
     /// re-exports, transitively.
     fn collect_imported_files(&mut self) {
         for f in self.facts {
+            let is_js = f.lang.family() == Lang::JavaScript.family();
             let unresolved = f
                 .import_bindings
                 .iter()
+                .filter(|_| is_js)
                 .filter(|(_, path)| {
                     !self
                         .resolve_js_import(&f.path, path)
@@ -1192,15 +1194,32 @@ impl<'a> Builder<'a> {
             return;
         }
         for set in self.imported.values_mut() {
-            let mut queue: Vec<usize> = set.iter().copied().collect();
-            while let Some(f) = queue.pop() {
-                for &n in self.reexports.get(&f).into_iter().flatten() {
-                    if set.insert(n) {
-                        queue.push(n);
-                    }
+            add_reexported(set, &self.reexports);
+        }
+    }
+
+    /// Whether file `fi` imports `name` from the file `file`, or from one re-exporting it.
+    fn imports_name_from(&self, fi: usize, name: &str, file: usize) -> bool {
+        let f = self.facts[fi];
+        let sources = f.import_bindings.iter().filter(|(bound, _)| bound == name);
+        // An import without names is that of a JS/TS module.
+        let imports = sources.flat_map(|(_, path)| {
+            f.imports.iter().filter(move |i| {
+                i.path == *path && (i.names.is_empty() || i.names.iter().any(|n| n == name))
+            })
+        });
+        let mut files: HashSet<usize> = HashSet::new();
+        for import in imports {
+            for target in self.import_targets(fi, import).iter() {
+                if let Target::File(n) = *target {
+                    files.insert(n);
                 }
             }
         }
+        if !files.contains(&file) {
+            add_reexported(&mut files, &self.reexports);
+        }
+        files.contains(&file)
     }
 
     fn resolve_imports(&mut self) {
@@ -2032,6 +2051,18 @@ impl<'a> Builder<'a> {
 
 /// What an import resolves to, shared by the passes that need it.
 type Targets = Rc<[Target]>;
+
+/// Adds to `files` those they re-export (`reexports`: file -> files), transitively.
+fn add_reexported(files: &mut HashSet<usize>, reexports: &HashMap<usize, HashSet<usize>>) {
+    let mut queue: Vec<usize> = files.iter().copied().collect();
+    while let Some(f) = queue.pop() {
+        for &n in reexports.get(&f).into_iter().flatten() {
+            if files.insert(n) {
+                queue.push(n);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 enum Target {

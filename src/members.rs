@@ -25,6 +25,9 @@ pub struct Members {
 pub struct MemberDecl {
     pub name: String,
     pub owner: MemberOwner,
+    /// JS/TS: a `static` field or an enum member, which the type itself has and its
+    /// instances do not.
+    pub is_static: bool,
     /// Where the name is.
     pub byte: usize,
     pub line: u32,
@@ -58,6 +61,8 @@ pub struct MemberRef {
     /// What the member is accessed on; `None` for keys, destructuring patterns and keyword
     /// arguments.
     pub qualifier: Option<Qualifier>,
+    /// Accessed as `x["name"]`, not `x.name`: in Python, a key and not an attribute.
+    pub subscript: bool,
 }
 
 /// What stands before an accessed member: `SHEETS.nested` in `SHEETS.nested.still` has the
@@ -77,6 +82,8 @@ pub struct Qualifier {
 pub enum QualifierRoot {
     /// `this` of the class declaration around (JS/TS), `self` (Rust, Python).
     This,
+    /// `this` where it is the class itself: in a `static` member or block (JS/TS).
+    StaticThis,
     Name(String),
     /// Any other expression (a call, an array element, the `this` of a function or of an
     /// object's method…); the path is then empty.
@@ -107,6 +114,7 @@ pub(crate) fn members_of(
                 members.decls.push(MemberDecl {
                     name: text(m.name, source),
                     owner,
+                    is_static: is_static(node) || is_enum_member(m.name),
                     byte: m.name.start_byte(),
                     line: line_of(m.name),
                     end_line: node.end_position().row as u32 + 1,
@@ -119,6 +127,9 @@ pub(crate) fn members_of(
                 byte: m.name.start_byte(),
                 line: line_of(m.name),
                 qualifier: qualifier_of(&m, tree, lang, source, &is_local),
+                subscript: m
+                    .access
+                    .is_some_and(|a| matches!(a.kind(), "subscript" | "subscript_expression")),
             }),
         }
     }
@@ -141,6 +152,19 @@ fn declaration_of(name: Node) -> Node {
     key.parent()
         .filter(|p| !matches!(p.kind(), "object" | "enum_body"))
         .unwrap_or(key)
+}
+
+/// Whether a JS/TS class member is declared `static`.
+fn is_static(member: Node) -> bool {
+    let mut cursor = member.walk();
+    member
+        .children(&mut cursor)
+        .any(|child| child.kind() == "static")
+}
+
+fn is_enum_member(name: Node) -> bool {
+    name.parent()
+        .is_some_and(|p| matches!(p.kind(), "enum_body" | "enum_assignment"))
 }
 
 /// The line of `decl` with its `name` on it (a decorator may come before).
@@ -274,26 +298,39 @@ fn is_top_level(declarator: Node) -> bool {
         .is_some_and(|s| s.kind() == "program")
 }
 
-/// Whether a JS/TS `this` at `node` is that of the class declaration around it: arrow
-/// functions keep it, other functions, methods of an object and class expressions have
-/// their own. Walks down from the root, as each `Node::parent` does: going up would cost
-/// the square of the depth.
-fn is_class_this(tree: &Tree, node: Node) -> bool {
-    let mut of_class = false;
+/// What a JS/TS `this` at `node` is. It is that of the class declaration around (`This`, or
+/// `StaticThis` in a static member) only where nothing in between has its own: arrow
+/// functions keep it; other functions, methods of an object and class expressions do not.
+/// Walks down from the root, as each `Node::parent` does: going up would cost the square
+/// of the depth.
+fn this_at(tree: &Tree, node: Node) -> QualifierRoot {
+    let mut this = QualifierRoot::Other;
     let mut parent = tree.root_node();
     while let Some(n) = parent.child_with_descendant(node) {
-        of_class = match n.kind() {
-            "class_body" => parent.kind() != "class",
-            "arrow_function" => of_class,
-            "method_definition" if parent.kind() == "class_body" => of_class,
-            kind => of_class && !FUNCTION_KINDS.contains(&kind),
+        this = match n.kind() {
+            "class_body" if parent.kind() == "class" => QualifierRoot::Other,
+            "class_body" => QualifierRoot::This,
+            // Methods, fields and blocks.
+            _ if parent.kind() == "class_body" && is_static(n) => static_this(this),
+            "method_definition" if parent.kind() == "class_body" => this,
+            "arrow_function" => this,
+            kind if FUNCTION_KINDS.contains(&kind) => QualifierRoot::Other,
+            _ => this,
         };
         if n == node {
             break;
         }
         parent = n;
     }
-    of_class
+    this
+}
+
+/// `this` in a static member of a class whose instances `this` is elsewhere.
+fn static_this(this: QualifierRoot) -> QualifierRoot {
+    match this {
+        QualifierRoot::This => QualifierRoot::StaticThis,
+        unknown => unknown,
+    }
 }
 
 /// What the member `m` is accessed on; `None` if it is not an access.
@@ -311,8 +348,8 @@ fn qualifier_of(
         None => return None,
     };
     let is_js = lang.family() == Lang::JavaScript.family();
-    if is_js && root == QualifierRoot::This && !is_class_this(tree, m.name) {
-        root = QualifierRoot::Other;
+    if is_js && root == QualifierRoot::This {
+        root = this_at(tree, m.name);
     }
     if root == QualifierRoot::Other {
         path.clear();
@@ -451,11 +488,13 @@ mod tests {
     }
 
     /// `(name, kind, qualifier)` of each use; the qualifier as `root.path`, with `this` for
-    /// `QualifierRoot::This`, `?` for `Other`, `~` before a local root, `-` for none.
+    /// `QualifierRoot::This`, `static` for `StaticThis`, `?` for `Other`, `~` before a local
+    /// root, `-` for none.
     fn used(lang: Lang, source: &str) -> Vec<(String, MemberUseKind, String)> {
         let show = |q: &Qualifier| {
             let root = match &q.root {
                 QualifierRoot::This => "this",
+                QualifierRoot::StaticThis => "static",
                 QualifierRoot::Name(n) => n,
                 QualifierRoot::Other => "?",
             };
@@ -662,6 +701,31 @@ mod tests {
     }
 
     #[test]
+    fn static_members_are_those_of_the_type_itself() {
+        let src = "class C {\n  static a = 1;\n  private static readonly b: number = 1;\n  c = 1;\n\
+                   \x20 constructor(public d: number) {}\n}\n\
+                   enum E { e, f = 1 }\ninterface I { g: number }\nconst K = { h: 1 };\n";
+        let members = facts(Lang::TypeScript, src).members;
+        let statics = members.decls.iter().filter(|d| d.is_static);
+        let statics: Vec<&str> = statics.map(|d| d.name.as_str()).collect();
+        assert_eq!(statics, ["a", "b", "e", "f"]);
+        let js = facts(Lang::JavaScript, "class C { static a = 1; b = 1 }\n").members;
+        assert!(js.decls[0].is_static && !js.decls[1].is_static);
+    }
+
+    #[test]
+    fn subscripts_are_told_from_attributes() {
+        for lang in [Lang::Python, Lang::TypeScript] {
+            let uses = facts(lang, "S[\"x\"]\nS.x\nS.x()\nS[\"y\"].x\n")
+                .members
+                .uses;
+            let x = uses.iter().filter(|u| u.name == "x");
+            let subscripts: Vec<bool> = x.map(|u| u.subscript).collect();
+            assert_eq!(subscripts, [true, false, false, false], "{lang:?}");
+        }
+    }
+
+    #[test]
     fn javascript_qualifiers() {
         let src = "class C { f() { this.x = 1; this.p.x(); } }\n\
                    S.n.x; S[\"n\"].x; (S)?.x; S[i].x; S().p.x; super.x; `a`.x;\n\
@@ -702,7 +766,23 @@ mod tests {
             ("class C { m() { f(() => () => this.x); } }", "this"),
             ("class C { f = () => this.x; }", "this"),
             ("class C { f = { k: this.x }; }", "this"),
-            ("class C { static { this.x; } }", "this"),
+            ("class C { static { this.x; } }", "static"),
+            ("class C { static m() { f(() => this.x); } }", "static"),
+            ("class C { static get m() { return this.x; } }", "static"),
+            ("class C { static f = this.x; }", "static"),
+            ("class C { static f = () => this.x; }", "static"),
+            (
+                "class C { static m() { class D { n() { this.x; } } } }",
+                "this",
+            ),
+            (
+                "class C { static m() { f(function () { this.x; }); } }",
+                "?",
+            ),
+            (
+                "class C { m() { return class { static n() { this.x; } }; } }",
+                "?",
+            ),
             ("class C { m() { class D { n() { this.x; } } } }", "this"),
             ("class C { m() { f(function () { this.x; }); } }", "?"),
             ("class C { m() { function g() { this.x; } } }", "?"),

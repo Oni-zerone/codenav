@@ -47,7 +47,7 @@ impl<'s> PythonScopes<'s> {
         loop {
             let node = cursor.node();
             current = scopes.enclosing(current, |s| node.start_byte() < s.bytes.end);
-            if let Some(kind) = opened_scope(node, cursor.field_name()) {
+            for kind in opened_scopes(node, cursor.field_name()) {
                 current = Some(scopes.open(node, kind, current));
             }
             if let Some(scope) = current {
@@ -185,18 +185,25 @@ impl<'s> PythonScopes<'s> {
     }
 }
 
-/// The kind of scope `node` is, if it is one. That of a function or class is its body:
-/// default values, annotations and base classes belong to the scope around.
-fn opened_scope(node: Node, field: Option<&str>) -> Option<ScopeKind> {
-    match node.kind() {
+/// The kinds of scope `node` is, outermost first: two for a comprehension that is the whole
+/// body of a lambda.
+fn opened_scopes(node: Node, field: Option<&str>) -> impl Iterator<Item = ScopeKind> {
+    let body = (field == Some("body")).then(|| body_scope(node)).flatten();
+    let is_comprehension = matches!(
+        node.kind(),
         "list_comprehension"
-        | "set_comprehension"
-        | "dictionary_comprehension"
-        | "generator_expression" => return Some(ScopeKind::Comprehension),
-        _ if field != Some("body") => return None,
-        _ => {}
-    }
-    match node.parent()?.kind() {
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+    );
+    body.into_iter()
+        .chain(is_comprehension.then_some(ScopeKind::Comprehension))
+}
+
+/// The scope of a function or class is its body: default values, annotations and base
+/// classes belong to the scope around.
+fn body_scope(body: Node) -> Option<ScopeKind> {
+    match body.parent()?.kind() {
         "function_definition" | "lambda" => Some(ScopeKind::Function),
         "class_definition" => Some(ScopeKind::Class),
         _ => None,
@@ -343,6 +350,17 @@ mod tests {
         ] {
             let src = format!("{comprehension}\nS.x\n");
             assert_eq!(local_uses(&src), [true, false, false], "{comprehension}");
+        }
+        // As the body of a lambda, it sees the parameters, its iterable too.
+        for (lambda, local) in [
+            ("lambda S: [S.x for b in c]", true),
+            ("lambda S: [b for b in S.x]", true),
+            ("lambda S: {b: S.x for b in c}", true),
+            ("lambda a: [S.x for S in c]", true),
+            ("lambda a: [b for S in S.x]", false),
+        ] {
+            let src = format!("({lambda}, S.x)\n");
+            assert_eq!(local_uses(&src), [local, false], "{lambda}");
         }
         // Only the first iterable is evaluated outside.
         let second = "[a for S in b for a in S.y]\n";

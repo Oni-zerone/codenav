@@ -32,11 +32,24 @@ struct Field {
     in_type: Option<usize>,
 }
 
+/// A member used on a receiver, and what tells which of the owner's fields it can be.
+#[derive(Debug, Clone, Copy)]
+struct Access<'a> {
+    name: &'a str,
+    /// The receiver is the type itself (`Color.Red`, `this` in a static method), not one of
+    /// its instances.
+    on_type: bool,
+    /// `x["name"]`, not `x.name`.
+    subscript: bool,
+}
+
 /// The fields of the repository, by what is needed to find the one a use refers to.
 #[derive(Default)]
 pub(super) struct Fields<'a> {
     by_name: FastMap<&'a str, Vec<Field>>,
     by_owner: FastMap<(Owner<'a>, &'a str), Vec<usize>>,
+    /// Those their type has and its instances do not (see `MemberDecl::is_static`).
+    statics: FastSet<usize>,
     /// What declares at least one field.
     owners: FastSet<Owner<'a>>,
     /// Name of a constant without a node -> files (nodes) with fields of one.
@@ -149,45 +162,51 @@ impl<'a> Builder<'a> {
         let known = u
             .qualifier
             .as_ref()
-            .and_then(|q| self.fields_of_receiver(fi, scope, q, &u.name));
+            .and_then(|q| self.fields_of_receiver(fi, scope, q, u));
         known.unwrap_or_else(|| self.fields_of_named_types(fi, scope, u))
     }
 
-    /// The fields `name` of what the qualifier names: the type around for `this`, or a type
-    /// or constant by its name. `None` when that does not tell what the receiver is.
+    /// The fields used by `u` of what its qualifier names: the type around for `this`, or a
+    /// type or constant by its name. `None` when that does not tell what the receiver is.
     fn fields_of_receiver(
         &self,
         fi: usize,
         scope: usize,
         q: &'a Qualifier,
-        name: &'a str,
+        u: &'a MemberRef,
     ) -> Option<Targets> {
         let (owners, conf) = match &q.root {
-            QualifierRoot::This => {
+            QualifierRoot::This | QualifierRoot::StaticThis => {
                 let (t, conf) = self.type_around(scope)?;
                 (vec![Owner::Node(t)], conf)
             }
             QualifierRoot::Name(n) if !q.local_root => self.owners_named(fi, scope, n),
             QualifierRoot::Name(_) | QualifierRoot::Other => return None,
         };
+        let access = Access {
+            name: &u.name,
+            on_type: q.root != QualifierRoot::This,
+            subscript: u.subscript,
+        };
         let receivers: Vec<Owner> = owners
             .iter()
-            .filter_map(|&o| self.nested(o, &q.path))
+            .filter_map(|&o| self.nested(o, &q.path, access.on_type))
             .filter(|&o| self.may_declare(o))
             .collect();
         if receivers.is_empty() {
             return None;
         }
-        let declaring: Vec<&Vec<usize>> = receivers
+        let declaring: Vec<Vec<usize>> = receivers
             .iter()
-            .filter_map(|&o| self.fields.by_owner.get(&(o, name)))
+            .map(|&o| self.declared(o, access))
+            .filter(|fields| !fields.is_empty())
             .collect();
         Some(match declaring.len() {
-            0 => self.inherited(&receivers, name),
+            0 => self.inherited(&receivers, access),
             1 => (declaring[0].clone(), conf),
             // Types or constants sharing the name, all as near.
             k if k <= MAX_AMBIGUOUS => (
-                declaring.into_iter().flatten().copied().collect(),
+                declaring.into_iter().flatten().collect(),
                 Confidence::Ambiguous,
             ),
             _ => NO_TARGET,
@@ -209,22 +228,49 @@ impl<'a> Builder<'a> {
     }
 
     /// `owner`, or the field nested in it at `path`.
-    fn nested(&self, owner: Owner<'a>, path: &'a [String]) -> Option<Owner<'a>> {
+    fn nested(&self, owner: Owner<'a>, path: &'a [String], on_type: bool) -> Option<Owner<'a>> {
         path.iter().try_fold(owner, |o, name| {
-            let fields = self.fields.by_owner.get(&(o, name))?;
-            Some(Owner::Node(fields[0]))
+            let access = Access {
+                name,
+                on_type,
+                // Not told by the path: taken as the right one.
+                subscript: !self.is_type(o),
+            };
+            self.declared(o, access).first().map(|&f| Owner::Node(f))
         })
+    }
+
+    fn is_type(&self, owner: Owner<'a>) -> bool {
+        matches!(owner, Owner::Node(n) if self.graph.nodes[n].kind.is_type())
     }
 
     /// Whether the fields of `owner` are all there are. A constant or a field without any is
     /// a value of some type (`const machine: Machine = …`).
     fn may_declare(&self, owner: Owner<'a>) -> bool {
-        let is_type = matches!(owner, Owner::Node(n) if self.graph.nodes[n].kind.is_type());
-        is_type || self.fields.owners.contains(&owner)
+        self.is_type(owner) || self.fields.owners.contains(&owner)
     }
 
-    /// The fields `name` of the nearest supertypes declaring one.
-    fn inherited(&self, owners: &[Owner<'a>], name: &'a str) -> Targets {
+    /// The fields declared directly in `owner` that `access` refers to. In JS/TS a type has
+    /// its static members and an instance the others (a name used as a value is never an
+    /// interface or type alias: those have no static members). In Python attributes are
+    /// shared, but they are not keys: `SHEETS.items` is not `SHEETS["items"]`.
+    fn declared(&self, owner: Owner<'a>, access: Access<'a>) -> Vec<usize> {
+        let in_type = self.is_type(owner);
+        let fields = self.fields.by_owner.get(&(owner, access.name));
+        let reached = |&f: &usize| match self.lang_of_node[f] {
+            Lang::Python => access.subscript != in_type,
+            _ => !in_type || self.fields.statics.contains(&f) == access.on_type,
+        };
+        fields
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(reached)
+            .collect()
+    }
+
+    /// The fields `access` refers to in the nearest supertypes declaring one.
+    fn inherited(&self, owners: &[Owner<'a>], access: Access<'a>) -> Targets {
         let mut seen: FastSet<usize> = FastSet::default();
         let mut level: Vec<(usize, Confidence)> = owners
             .iter()
@@ -244,7 +290,8 @@ impl<'a> Builder<'a> {
             }
             let mut targets = NO_TARGET;
             for &(t, conf) in &above {
-                if let Some(fields) = self.fields.by_owner.get(&(Owner::Node(t), name)) {
+                let fields = self.declared(Owner::Node(t), access);
+                if !fields.is_empty() {
                     targets.0.extend(fields);
                     targets.1 = targets.1.max(conf);
                 }
@@ -260,15 +307,27 @@ impl<'a> Builder<'a> {
     /// The types and constants called `name` as seen from `scope`: the nearest ones.
     fn owners_named(&self, fi: usize, scope: usize, name: &'a str) -> (Vec<Owner<'a>>, Confidence) {
         let is_owner = |k: SymKind| k.is_type() || k == SymKind::Constant;
-        let file = self.file_nodes[fi];
         let nodes = self
             .visible_defs(fi, scope, name, is_owner)
-            .map(|n| (Owner::Node(n), self.tier_of(file, n)));
+            .map(|n| (Owner::Node(n), self.distance(fi, name, n)));
         let constants = self.fields.constants.get(name).into_iter().flatten();
         let constants = constants
             .filter(|&&f| self.sees_constant(fi, f, name))
-            .map(|&f| (Owner::Constant(f, name), self.tier_of(file, f)));
+            .map(|&f| (Owner::Constant(f, name), self.distance(fi, name, f)));
         nearest(nodes.chain(constants).collect())
+    }
+
+    /// How near to file `fi`, which uses `name`, the definition of that name at `node` is:
+    /// its `tier_of`, but a file that `fi` imports is next to it only if the name comes
+    /// from there. Otherwise the name may be that of something else: an import from
+    /// another source, one with an alias, a variable of the file.
+    fn distance(&self, fi: usize, name: &str, node: usize) -> Distance {
+        match self.tier_of(self.file_nodes[fi], node) {
+            0 => Distance::SameFile,
+            1 if self.imports_name_from(fi, name, self.node_file[node]) => Distance::Imported,
+            4 => Distance::Far,
+            tier => Distance::Near(tier),
+        }
     }
 
     /// The definitions called `name` that code in `scope` can name directly.
@@ -348,7 +407,6 @@ impl<'a> Builder<'a> {
         if let Some(types) = self.fields.types_in_scope.borrow().get(&(fi, scope)) {
             return Rc::clone(types);
         }
-        let file = self.file_nodes[fi];
         let mut types = Vec::new();
         for name in self.scope_names(fi, scope) {
             if name == "Self" {
@@ -357,7 +415,7 @@ impl<'a> Builder<'a> {
             }
             let named = self
                 .visible_defs(fi, scope, name, SymKind::is_type)
-                .map(|n| (n, self.tier_of(file, n)));
+                .map(|n| (n, self.distance(fi, name, n)));
             types.extend(nearest(named.collect()).0);
         }
         types.sort_unstable();
@@ -378,6 +436,9 @@ impl<'a> Fields<'a> {
             .entry((owner, &decl.name))
             .or_default()
             .push(field.node);
+        if decl.is_static {
+            self.statics.insert(field.node);
+        }
         if self.owners.insert(owner)
             && let Owner::Constant(file, name) = owner
         {
@@ -398,19 +459,32 @@ fn access_kind(kind: MemberUseKind, lang: Lang) -> Option<EdgeKind> {
     }
 }
 
-/// Those of `found` in the nearest tier (see `tier_of`): exact in the same file or an
-/// imported one, else inferred, and only if unique when it is nowhere near.
-fn nearest<T: Copy>(found: Vec<(T, u8)>) -> (Vec<T>, Confidence) {
-    let tier = found.iter().map(|&(_, tier)| tier).min().unwrap_or(4);
+/// How near a definition is to the file using its name, nearest first (see
+/// `Builder::distance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Distance {
+    SameFile,
+    /// In the file the name is imported from.
+    Imported,
+    /// In another imported file, the same directory or the same crate: its `tier_of`.
+    Near(u8),
+    Far,
+}
+
+/// The nearest of `found`: exact when the name is sure to be theirs, else inferred, and
+/// only if unique when it is nowhere near.
+fn nearest<T: Copy>(found: Vec<(T, Distance)>) -> (Vec<T>, Confidence) {
+    let min = found.iter().map(|&(_, distance)| distance).min();
+    let min = min.unwrap_or(Distance::Far);
     let hits: Vec<T> = found
         .iter()
-        .filter(|&&(_, t)| t == tier)
+        .filter(|&&(_, distance)| distance == min)
         .map(|&(x, _)| x)
         .collect();
-    match tier {
-        0 | 1 => (hits, Confidence::Exact),
-        4 if hits.len() > 1 => (Vec::new(), Confidence::Inferred),
-        _ => (hits, Confidence::Inferred),
+    match min {
+        Distance::SameFile | Distance::Imported => (hits, Confidence::Exact),
+        Distance::Far if hits.len() > 1 => (Vec::new(), Confidence::Inferred),
+        Distance::Near(_) | Distance::Far => (hits, Confidence::Inferred),
     }
 }
 
@@ -588,6 +662,359 @@ mod tests {
                 "use.ts::f reads lib/types.ts::SHEETS::deep exact",
                 "use.ts::f reads lib/types.ts::SHEETS::deep::x exact",
             ]
+        );
+    }
+
+    #[test]
+    fn a_type_used_as_a_value_has_only_its_static_members() {
+        let g = graph(
+            "field-type-value",
+            &[
+                (
+                    "types.ts",
+                    "export class Machine { name = \"\"; static count = 0; count = 1; static pose = P; }\n\
+                     export class Press extends Machine {}\n\
+                     export interface Shape { area: number }\nexport const Shape = makeShape();\n\
+                     export type Level = \"low\" | { low: 1 };\nexport const Level = { low: 1 };\n",
+                ),
+                (
+                    "use.ts",
+                    "import { Machine, Press, Shape, Level } from \"./types\";\n\
+                     export const f = () => [Machine.name, Machine.count, Shape.area, Level.low];\n\
+                     export const g = () => [Press.name, Press.count];\n",
+                ),
+                (
+                    "c.py",
+                    "class C:\n    kind = 1\n\ndef f():\n    return C.kind, C[\"kind\"]\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "c.py::f reads c.py::C::kind exact",
+                // The key of the constant, not the field of the type.
+                "use.ts::f reads types.ts::Level::low#2 exact",
+                "use.ts::f reads types.ts::Machine::count exact",
+                "use.ts::g reads types.ts::Machine::count inferred",
+            ]
+        );
+        let count = &g.nodes[g.by_id["types.ts::Machine::count"]];
+        assert_eq!(count.signature, "static count = 0");
+    }
+
+    #[test]
+    fn this_in_a_static_member_is_the_class() {
+        let g = graph(
+            "field-static-this",
+            &[(
+                "a.ts",
+                "class Counter {\n  static total = 0;\n  total = 1;\n  name = \"\";\n  static label = \"\";\n\
+                 \x20 static make() { return this.name + this.total; }\n\
+                 \x20 bump() { return this.label + this.total; }\n}\n\
+                 class Sub extends Counter {\n  static up() { return this.name + this.label; }\n\
+                 \x20 down() { return this.name + this.label; }\n}\n",
+            )],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "a.ts::Counter::bump reads a.ts::Counter::total#2 exact",
+                "a.ts::Counter::make reads a.ts::Counter::total exact",
+                "a.ts::Sub::down reads a.ts::Counter::name inferred",
+                "a.ts::Sub::up reads a.ts::Counter::label inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_attribute_of_a_python_dict_is_not_a_key() {
+        let g = graph(
+            "field-dict",
+            &[(
+                "a.py",
+                "SHEETS = {\"items\": 1, \"get\": 2, \"update\": 3, \"deep\": {\"copy\": 1}}\n\
+                 SHEETS.update({})\n\n\
+                 def f():\n    return SHEETS.items(), SHEETS.get(\"items\"), SHEETS[\"deep\"].copy\n\n\
+                 def g():\n    return SHEETS[\"items\"], SHEETS[\"deep\"][\"copy\"]\n\n\
+                 class C:\n    still = 1\n\n    def h(self):\n        return self[\"still\"]\n",
+            )],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "a.py::f reads a.py::SHEETS::deep exact",
+                "a.py::g reads a.py::SHEETS::deep exact",
+                "a.py::g reads a.py::SHEETS::deep::copy exact",
+                "a.py::g reads a.py::SHEETS::items exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_imported_from_elsewhere_is_never_exact() {
+        let g = graph(
+            "field-import-source",
+            &[
+                (
+                    "lib/a.ts",
+                    "export enum Color { Red }\nexport const SHEETS = { bench: 1 };\nexport const help = 1;\n",
+                ),
+                (
+                    "lib/b.ts",
+                    "export enum Color { Red }\nexport const other = 1;\n",
+                ),
+                ("lib/all.ts", "export * from \"./b\";\n"),
+                (
+                    "pkg.ts",
+                    "import { Color } from \"some-ui-lib\";\nimport { help } from \"./lib/a\";\n\
+                     export const pkg = () => Color.Red;\n",
+                ),
+                (
+                    "alias.ts",
+                    "import { Tone as Color } from \"./tones\";\nimport { help } from \"./lib/a\";\n\
+                     export const alias = () => Color.Red;\n",
+                ),
+                // Two imported files have a `Color`: the import tells which one.
+                (
+                    "both.ts",
+                    "import { help } from \"./lib/a\";\nimport { Color, other } from \"./lib/all\";\n\
+                     export const both = () => Color.Red;\n\
+                     export const typed = (c: Color) => c.Red;\n",
+                ),
+                (
+                    "conf.py",
+                    "SHEETS = {\"bench\": 1}\n\nclass Tone:\n    RED = 1\n\ndef help():\n    pass\n",
+                ),
+                (
+                    "ext.py",
+                    "from django.conf import SHEETS\nfrom enumlib import Tone\nfrom conf import help\n\n\
+                     def ext():\n    return SHEETS[\"bench\"], Tone.RED\n",
+                ),
+                (
+                    "near.py",
+                    "from conf import SHEETS, Tone\n\n\
+                     def near():\n    return SHEETS[\"bench\"], Tone.RED\n",
+                ),
+                // `Tone` is that of the package, not of its module imported with it.
+                ("kit/__init__.py", "from enumlib import Tone\n"),
+                ("kit/tools.py", "class Tone:\n    RED = 1\n"),
+                (
+                    "kit_user.py",
+                    "from kit import tools, Tone\n\ndef kit():\n    return Tone.RED\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "alias.ts::alias reads lib/a.ts::Color::Red inferred",
+                "both.ts::both reads lib/b.ts::Color::Red exact",
+                "both.ts::typed reads lib/b.ts::Color::Red inferred",
+                "ext.py::ext reads conf.py::SHEETS::bench inferred",
+                "ext.py::ext reads conf.py::Tone::RED inferred",
+                "kit_user.py::kit reads kit/tools.py::Tone::RED inferred",
+                "near.py::near reads conf.py::SHEETS::bench exact",
+                "near.py::near reads conf.py::Tone::RED exact",
+                "pkg.ts::pkg reads lib/a.ts::Color::Red inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_constant_without_keys_is_a_value_of_some_type() {
+        let g = graph(
+            "field-typed-constant",
+            &[(
+                "a.ts",
+                "interface Machine { still: boolean }\nconst press: Machine = load();\n\
+                 export function f() { const m: Machine = press; return press.still; }\n",
+            )],
+        );
+        assert_eq!(
+            accesses(&g),
+            ["a.ts::f reads a.ts::Machine::still inferred"]
+        );
+    }
+
+    #[test]
+    fn a_method_of_a_guessed_type_reads_its_fields_as_guesses() {
+        let g = graph(
+            "field-guessed-owner",
+            &[
+                ("src/p.rs", "pub struct P { pub still: bool }\n"),
+                // `P` is not imported: the one of the same directory.
+                (
+                    "src/q.rs",
+                    "impl P { fn f(&self) -> bool { self.still } }\n",
+                ),
+                (
+                    "src/r.rs",
+                    "use crate::p::P;\nimpl P {\n    fn g(&self) -> bool { self.still }\n    \
+                     fn new() -> Self { Self { still: true } }\n}\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "src/q.rs::P::f reads src/p.rs::P::still inferred",
+                "src/r.rs::P::g reads src/p.rs::P::still exact",
+                "src/r.rs::P::new writes src/p.rs::P::still inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_qualifier_that_is_not_imported_needs_a_near_or_unique_owner() {
+        let conf = "SHEETS = {\"bench\": 1}\n";
+        let use_it = "def f():\n    return SHEETS[\"bench\"]\n";
+        let g = graph(
+            "field-distance",
+            &[
+                ("a/conf.py", conf),
+                ("a/near.py", use_it),
+                // Two of them in the same directory.
+                ("b/conf.py", conf),
+                ("b/other.py", conf),
+                ("b/near.py", use_it),
+                // Too many.
+                ("c/one.py", conf),
+                ("c/two.py", conf),
+                ("c/three.py", conf),
+                ("c/four.py", conf),
+                ("c/near.py", use_it),
+                // Two, none of them near.
+                ("d/one.py", "LEVELS = {\"low\": 1}\n"),
+                ("e/two.py", "LEVELS = {\"low\": 1}\n"),
+                ("f/far.py", "def f():\n    return LEVELS[\"low\"]\n"),
+                // One, in another language.
+                ("g/live.js", "let LIVE = { on: 1 };\n"),
+                ("g/near.py", "def f():\n    return LIVE[\"on\"]\n"),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "a/near.py::f reads a/conf.py::SHEETS::bench inferred",
+                "b/near.py::f reads b/conf.py::SHEETS::bench ambiguous",
+                "b/near.py::f reads b/other.py::SHEETS::bench ambiguous",
+            ]
+        );
+    }
+
+    #[test]
+    fn inherited_fields_are_as_sure_as_the_supertypes() {
+        let g = graph(
+            "field-inherited",
+            &[
+                ("x.ts", "export class Base { id = 1; far = 1; }\n"),
+                ("y.ts", "export class Base { id = 1; }\n"),
+                ("z.ts", "export class HasId { id = 1; }\n"),
+                (
+                    "a.ts",
+                    "import { Base } from \"./x\";\nimport \"./y\";\nimport { HasId } from \"./z\";\n\
+                     class A extends Base { f() { return this.far; } }\n\
+                     class B extends Base implements HasId { f() { return this.id; } }\n\
+                     class C extends HasId implements Base { f() { return this.id; } }\n",
+                ),
+                // A loop of supertypes ends.
+                (
+                    "loop.ts",
+                    "class D extends E { f() { return this.far; } }\nclass E extends D {}\n",
+                ),
+            ],
+        );
+        let of_a: Vec<String> = accesses(&g)
+            .into_iter()
+            .filter(|a| a.starts_with("a.ts::A") || a.starts_with("loop"))
+            .collect();
+        assert_eq!(of_a, ["a.ts::A::f reads x.ts::Base::far ambiguous"]);
+        // With a sure supertype among them, as sure as that one.
+        for class in ["B", "C"] {
+            let from = format!("a.ts::{class}::f reads ");
+            let found: Vec<String> = accesses(&g)
+                .into_iter()
+                .filter_map(|a| a.strip_prefix(&from).map(str::to_string))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    "x.ts::Base::id inferred",
+                    "y.ts::Base::id inferred",
+                    "z.ts::HasId::id inferred"
+                ],
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_field_is_found_without_its_path() {
+        let g = graph(
+            "field-nested",
+            &[(
+                "a.ts",
+                "interface A { pose: { arm: number; leg: number }; leg: number }\n\
+                 export function f(x: A) { const { pose: { arm, leg } } = x; }\n",
+            )],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "a.ts::f reads a.ts::A::leg inferred",
+                "a.ts::f reads a.ts::A::pose inferred",
+                "a.ts::f reads a.ts::A::pose::arm inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_constant_without_a_node_is_seen_as_its_file_allows() {
+        let module = "export let LIVE = { on: 1 };\nexport const own = () => LIVE.on;\n";
+        let use_it = "export const f = () => LIVE.on;\n";
+        let imports =
+            |from: &str, names: &str| format!("import {names} from \"{from}\";\n{use_it}");
+        let files = |live: (&'static str, &'static str), user: String| {
+            let g = graph("field-let", &[live, ("use.ts", &user)]);
+            let of_use = accesses(&g).into_iter().find(|a| a.starts_with("use.ts"));
+            let own = accesses(&g).into_iter().find(|a| !a.starts_with("use.ts"));
+            (own, of_use)
+        };
+        let shown = |s: &str| Some(s.to_string());
+        let own = shown("lib/live.ts::own reads lib/live.ts::LIVE::on exact");
+        let live = ("lib/live.ts", module);
+        let seen = |conf: &str| shown(&format!("use.ts::f reads lib/live.ts::LIVE::on {conf}"));
+        for (user, expected) in [
+            (imports("./lib/live", "{ LIVE }"), seen("exact")),
+            // From a source that is not resolved: perhaps that file.
+            (imports("#live", "{ LIVE }"), seen("inferred")),
+            (imports("./lib/live", "{ own }"), None),
+            (use_it.to_string(), None),
+        ] {
+            assert_eq!(files(live, user.clone()), (own.clone(), expected), "{user}");
+        }
+        // The top-level names of a script are globals, but not for another language.
+        let script = files(("lib/live.js", "let LIVE = { on: 1 };\n"), use_it.into());
+        let global = shown("use.ts::f reads lib/live.js::LIVE::on inferred");
+        assert_eq!(script, (None, global));
+        let python = files(("lib/live.py", "LIVE = {\"on\": 1}\n"), use_it.into());
+        assert_eq!(python, (None, None));
+    }
+
+    #[test]
+    fn a_type_named_around_is_the_nearest_one() {
+        let g = graph(
+            "field-nearest-type",
+            &[
+                ("a/m.py", "class Config:\n    still = 1\n"),
+                ("b/m.py", "class Config:\n    still = 1\n"),
+                ("a/use.py", "def f(c: Config):\n    return c.still\n"),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            ["a/use.py::f reads a/m.py::Config::still inferred"]
         );
     }
 
