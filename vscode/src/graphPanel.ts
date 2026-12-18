@@ -348,6 +348,7 @@ export class GraphView implements vscode.Disposable {
   <script nonce="${nonce}" src="${media('vendor/layout-base.js')}"></script>
   <script nonce="${nonce}" src="${media('vendor/cose-base.js')}"></script>
   <script nonce="${nonce}" src="${media('vendor/cytoscape-fcose.js')}"></script>
+  <script nonce="${nonce}" src="${media('savedState.js')}"></script>
   <script nonce="${nonce}" src="${media('main.js')}"></script>
 </body>
 </html>`;

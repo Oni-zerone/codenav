@@ -130,6 +130,8 @@ export interface NodeDetails {
   community?: CommunityInfo;
   outgoing: Record<string, number>;
   incoming: Record<string, number>;
+  /** Whether some of the outgoing `contains` lead to fields, which views hide by default. */
+  containsFields: boolean;
 }
 
 export class GraphError extends Error {}
@@ -320,6 +322,9 @@ export class CodeGraph {
       community: n.community === undefined ? undefined : this.communities[n.community],
       outgoing: count(this.out[i]),
       incoming: count(this.in[i]),
+      containsFields: this.out[i].some(
+        (e) => this.edges[e].kind === 'contains' && this.nodes[this.edges[e].to].kind === 'field',
+      ),
     };
   }
 

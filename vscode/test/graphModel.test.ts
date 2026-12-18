@@ -315,6 +315,15 @@ test('search finds fields only when shown', () => {
   assert.deepEqual(g.search('size', 50, true).map((n) => n.id), [FIELD]);
 });
 
+test('details tell whether a symbol contains fields', () => {
+  const g = withField();
+  assert.equal(g.details('src/db/store.rs::Store')?.containsFields, true);
+  // A type with only methods, the file around the type, a function that uses the field.
+  for (const id of ['src/api/server.rs::Server', 'src/db/store.rs', 'src/api/server.rs::Server::run']) {
+    assert.equal(g.details(id)?.containsFields, false, id);
+  }
+});
+
 test('the webview knows every edge kind', () => {
   const source = (...file: string[]) => fs.readFileSync(path.join(__dirname, '..', '..', ...file), 'utf8');
   const [panel, script, css] = [source('src', 'graphPanel.ts'), source('media', 'main.js'), source('media', 'main.css')];

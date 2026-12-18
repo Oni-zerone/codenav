@@ -82,4 +82,6 @@ Layout:
 - `src/graphStore.ts`: loading `.cnav` files (cached per file) and the file watcher;
 - `src/graphPanel.ts`: webview and message protocol, command panel and custom editor for `*.cnav`;
 - `src/extension.ts`: commands;
-- `media/main.js`, `media/main.css`: webview UI (Cytoscape.js + the fcose layout).
+- `media/main.js`, `media/main.css`: webview UI (Cytoscape.js + the fcose layout);
+- `media/savedState.js`: restoring the webview state VS Code saved, also from older versions
+  (pure, tested).

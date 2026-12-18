@@ -76,7 +76,7 @@
     colorBy: 'community',
     history: [],
   };
-  const state = Object.assign({}, defaults, vscode.getState() || {});
+  const state = restoreState(defaults, vscode.getState(), FIELD_EDGE_KINDS);
   let lastRequest = '';
   let selectedId = null;
   let info = null;
@@ -544,9 +544,11 @@
     panel.querySelectorAll('.rels a').forEach((el) => {
       el.onclick = (e) => {
         e.preventDefault();
-        const changes = { mode: 'focus', center: d.id, direction: el.dataset.dir, edgeKinds: [el.dataset.kind] };
+        const { kind, dir } = el.dataset;
+        const changes = { mode: 'focus', center: d.id, direction: dir, edgeKinds: [kind] };
         // These lead to fields: with fields hidden there would be nothing to show.
-        if (FIELD_EDGE_KINDS.includes(el.dataset.kind)) changes.showFields = true;
+        const toFields = FIELD_EDGE_KINDS.includes(kind) || (kind === 'contains' && dir === 'out' && d.containsFields);
+        if (toFields) changes.showFields = true;
         go(changes);
       };
     });
