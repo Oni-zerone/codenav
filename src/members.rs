@@ -758,6 +758,52 @@ mod tests {
         assert_uses(Lang::JavaScript, "self.x;\n", &[("x", Read, "self")]);
     }
 
+    /// Each local `S` is used as `zz`, the file's own as `ok`.
+    #[test]
+    fn javascript_local_names_end_with_their_scope() {
+        for src in [
+            // Outside functions.
+            "if (x) { const S = y(); S.zz; } S.ok;",
+            "if (x) { S.zz; let S = y(); } else { S.ok; }",
+            "{ const { S } = y(); S.zz; { S.zz; } } S.ok;",
+            "for (let S = y(); S.zz; ) { S.zz; } S.ok;",
+            "for (const S of y()) S.zz; S.ok;",
+            "for (const S in y()) { S.zz; } S.ok;",
+            "for (const [S] of y()) { S.zz; } S.ok;",
+            "for (const { a: S } of y()) { S.zz; } S.ok;",
+            "try { S.ok; } catch (S) { S.zz; } S.ok;",
+            "try {} catch ({ S }) { S.zz; } S.ok;",
+            "switch (x) { case 1: const S = y(); S.zz; default: S.zz; } S.ok;",
+            "class C { static { var S = y(); if (x) { S.zz; } } } S.ok;",
+            "if (x) { const S = y(); function f() { return S.zz; } } S.ok;",
+            // A `var` in a block, and a loop that declares nothing, are the file's.
+            "if (x) { var S = y(); S.ok; } S.ok;",
+            "for (var S of y()) { S.ok; } S.ok;",
+            "for (S of y()) { S.ok; } S.ok;",
+            // Inside.
+            "function f() { if (x) { const S = y(); S.zz; } S.ok; }",
+            "function f() { if (x) { var S = y(); S.zz; } S.zz; } S.ok;",
+            "function f() { for (const { S } of y()) { S.zz; } S.ok; }",
+            "function f(S) { { S.zz; } } S.ok;",
+            "const f = S => S.zz; S.ok;",
+        ] {
+            for lang in [Lang::JavaScript, Lang::TypeScript] {
+                let uses = facts(lang, src).members.uses;
+                let uses = uses.iter().filter(|u| u.qualifier.is_some());
+                for u in uses {
+                    let local = u.qualifier.as_ref().unwrap().local_root;
+                    assert_eq!(local, u.name == "zz", "{} in {src}", u.name);
+                }
+            }
+        }
+        let namespace = "namespace N { var S = y(); S.zz; } S.ok;";
+        assert_uses(
+            Lang::TypeScript,
+            namespace,
+            &[("zz", Read, "~S"), ("ok", Read, "S")],
+        );
+    }
+
     #[test]
     fn this_is_the_class_only_where_it_is_bound_to_it() {
         for (src, root) in [

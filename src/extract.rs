@@ -394,8 +394,10 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         members: Members::default(),
     };
     let mut export_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // name -> byte ranges of the functions where a local binding shadows it
-    let mut locals: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    // Calls and values take a name as bound in the whole function around its binding;
+    // members in its own scope, also outside functions.
+    let mut locals = LocalNames::default();
+    let mut member_locals = LocalNames::default();
     let mut value_refs: Vec<Ref> = Vec::new();
 
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
@@ -474,16 +476,10 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         {
             facts.import_bindings.push((text(*n), text(*from)));
         } else if let Some(node) = caps.get("binding.pattern") {
-            if let Some(scope) = enclosing_function(*node) {
-                let mut names = Vec::new();
-                pattern_names(*node, source, &mut names);
-                for name in names {
-                    locals
-                        .entry(name)
-                        .or_default()
-                        .push((scope.start_byte(), scope.end_byte()));
-                }
-            }
+            locals.bind(*node, enclosing_function(*node), source);
+            member_locals.bind(*node, binding_scope(*node), source);
+        } else if let Some(node) = caps.get("binding.loop_pattern") {
+            member_locals.bind(*node, binding_scope(*node), source);
         } else if let Some(node) = caps.get("valueref") {
             if in_import_or_export(*node) {
                 continue;
@@ -536,23 +532,18 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         }
     }
 
-    let bound_at = |name: &str, byte: usize| {
-        locals
-            .get(name)
-            .is_some_and(|scopes| scopes.iter().any(|&(s, e)| s <= byte && byte < e))
-    };
     for r in &mut facts.refs {
         let root = r
             .qualifier_path
             .as_deref()
             .map_or(r.name.as_str(), |p| p.split(['.', '?']).next().unwrap_or(p));
-        r.local_root = bound_at(root, r.byte);
+        r.local_root = locals.bound_at(root, r.byte);
     }
     // A value ref shadowed by a local binding of an enclosing function is not the constant.
     facts.refs.extend(
         value_refs
             .into_iter()
-            .filter(|r| !bound_at(&r.name, r.byte)),
+            .filter(|r| !locals.bound_at(&r.name, r.byte)),
     );
 
     dedupe_defs(&mut facts.defs);
@@ -577,7 +568,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
     let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&tree, source));
     let is_local = |name: &str, byte: usize| match &python_scopes {
         Some(scopes) => scopes.is_local(name, byte),
-        None => bound_at(name, byte),
+        None => member_locals.bound_at(name, byte),
     };
     facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
     Ok(facts)
@@ -592,6 +583,68 @@ pub(crate) const FUNCTION_KINDS: &[&str] = &[
     "generator_function_declaration",
     "generator_function",
 ];
+
+/// The names bound below the top level of a JS/TS file -> the byte ranges where they hide
+/// the file's own.
+#[derive(Default)]
+struct LocalNames(HashMap<String, Vec<(usize, usize)>>);
+
+impl LocalNames {
+    /// Binds the names of `pattern` in `scope` (none at the top level).
+    fn bind(&mut self, pattern: Node, scope: Option<Node>, source: &[u8]) {
+        let Some(scope) = scope else { return };
+        let mut names = Vec::new();
+        pattern_names(pattern, source, &mut names);
+        for name in names {
+            let ranges = self.0.entry(name).or_default();
+            ranges.push((scope.start_byte(), scope.end_byte()));
+        }
+    }
+
+    fn bound_at(&self, name: &str, byte: usize) -> bool {
+        let ranges = self.0.get(name);
+        ranges.is_some_and(|r| r.iter().any(|&(s, e)| s <= byte && byte < e))
+    }
+}
+
+/// Where a `let` or `const` (of a loop too) or the parameter of a `catch` ends.
+const BLOCK_KINDS: &[&str] = &[
+    "statement_block",
+    "switch_body",
+    "for_statement",
+    "for_in_statement",
+    "catch_clause",
+];
+
+/// What else than a function bounds a `var`.
+const VAR_SCOPE_KINDS: &[&str] = &["class_static_block", "internal_module", "module"];
+
+/// The scope of the names bound by `pattern`: the block around for the block-scoped ones,
+/// the function for `var` and parameters; `None` at the top level.
+fn binding_scope(pattern: Node) -> Option<Node> {
+    let block_scoped = is_block_scoped(pattern);
+    std::iter::successors(pattern.parent(), |n| n.parent()).find(|n| {
+        FUNCTION_KINDS.contains(&n.kind())
+            || VAR_SCOPE_KINDS.contains(&n.kind())
+            || (block_scoped && BLOCK_KINDS.contains(&n.kind()))
+    })
+}
+
+fn is_block_scoped(pattern: Node) -> bool {
+    let Some(binder) = pattern.parent() else {
+        return false;
+    };
+    match binder.kind() {
+        "catch_clause" => true,
+        "for_in_statement" => binder
+            .child_by_field_name("kind")
+            .is_some_and(|kind| kind.kind() != "var"),
+        "variable_declarator" => binder
+            .parent()
+            .is_some_and(|declaration| declaration.kind() != "variable_declaration"),
+        _ => false,
+    }
+}
 
 /// The innermost function (of any form) containing `node`; `None` at module level.
 fn enclosing_function(node: Node) -> Option<Node> {

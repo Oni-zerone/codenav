@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::communities;
 use crate::graph::{Confidence, EdgeKind, Graph, SymKind};
 use crate::lang::Lang;
+use crate::output::listed_name;
 
 const MAX_CODE_LINES: usize = 150;
 const MAX_LINE_BYTES: usize = 300;
@@ -288,7 +289,7 @@ fn add_field_names(v: &mut Value, g: &Graph, i: usize) {
         .iter()
         .take(FIELDS_SHOWN)
         .take_while(|name| {
-            width += name.len() + 2;
+            width += listed_name(name).len() + 2;
             width <= FIELDS_WIDTH
         })
         .count();

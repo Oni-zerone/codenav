@@ -383,7 +383,13 @@ pub fn impact_of(
     }
 
     let changed_list: Vec<usize> = changed.iter().copied().collect();
-    let seeds = query::seeds_with_overrides(g, &changed_list, opts.min);
+    let mut seeds = query::seeds_with_overrides(g, &changed_list, opts.min);
+    // A changed field is listed by itself, but whoever depends on its owner may break too:
+    // not every use of a field is known. The owners come last, so that an equally sure use
+    // of the field is the one shown.
+    let owners: BTreeSet<usize> = changed.iter().map(|&n| g.field_owner(n)).collect();
+    let owners = owners.difference(&changed);
+    seeds.extend(owners.map(|&owner| (owner, Confidence::Exact)));
     // A field is among the seeds because it changed: whoever may use it counts.
     let follow = query::Follow {
         min: opts.min,

@@ -1039,6 +1039,35 @@ mod tests {
     }
 
     #[test]
+    fn a_name_bound_in_a_block_is_not_the_constant() {
+        let blocks = [
+            "if (x) { const CONF = other(); CONF.on; }",
+            "if (x) { let CONF = other(); CONF.on; }",
+            "{ const CONF = other(); CONF.on; }",
+            "for (const CONF of xs()) { CONF.on; }",
+            "for (let CONF = first(); CONF.on; ) {}",
+            "try { run(); } catch (CONF) { CONF.on; }",
+        ];
+        for block in blocks {
+            let code = format!("export const CONF = {{ on: 1 }};\n{block}\n");
+            assert_eq!(
+                accesses(&graph("field-block", &[("a.ts", &code)])),
+                [""; 0],
+                "{block}"
+            );
+            // Outside the block it still is, and so it is for the calls and values.
+            let code = format!("{code}CONF.on;\nexport function f() {{ return CONF.on; }}\n");
+            let g = graph("field-block", &[("a.ts", &code)]);
+            let on = "reads a.ts::CONF::on exact";
+            assert_eq!(
+                accesses(&g),
+                [format!("a.ts {on}"), format!("a.ts::f {on}")],
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unknown_receiver_needs_its_type_named_around() {
         let g = graph(
             "field-evidence",

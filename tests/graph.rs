@@ -1808,12 +1808,15 @@ fn diff_impact_of_fields() {
                 "src/types.ts",
                 "export interface Machine {\n  name: string;\n  still: boolean;\n  theme: {\n    \
                  ink: string;\n    paper: string;\n  };\n}\n\
-                 export const LIMITS = { low: 1, high: 9 };\n"
+                 export const LIMITS = { low: 1, high: 9 };\n\
+                 export const RATES = {\n  slow: 1,\n  fast: 2,\n};\n"
                     .into(),
             ),
             (
                 "src/use.ts",
-                "import { Machine, LIMITS } from \"./types\";\n\
+                "import { Machine, LIMITS, RATES } from \"./types\";\n\
+                 export function rates() { return Object.values(RATES); }\n\
+                 export function slowest() { return RATES.slow; }\n\
                  export function isFixed(m: Machine) { return m.still; }\n\
                  export function register(m: Machine) { return m; }\n\
                  export function top() { return LIMITS.high; }\n"
@@ -1823,6 +1826,10 @@ fn diff_impact_of_fields() {
                 "sheets.py",
                 "SHEETS = {\n    \"bar\": 1,\n    \"bench\": 2,\n}\n".into(),
             ),
+            (
+                "report.py",
+                "from sheets import SHEETS\n\n\ndef report():\n    return list(SHEETS)\n".into(),
+            ),
         ],
     );
     git_in(&repo.0, &["init", "-q", "-b", "main"]);
@@ -1830,14 +1837,31 @@ fn diff_impact_of_fields() {
     git_in(&repo.0, &["commit", "-q", "-m", "base"]);
     let types = |from, to| diff_of_edit(&repo, "src/types.ts", (from, to));
 
-    // A changed field: who uses it.
+    // A changed field is the only change, but whoever uses its type is affected too, also
+    // when it is nested and whether its uses are known or not.
     let (changed, affected, removed) = types("still: boolean;", "still: boolean | null;");
     assert_eq!(changed, json!(["Machine::still (field) L3-3"]));
     assert!(
-        affected.contains("isFixed") && !affected.contains("register"),
+        affected.contains("isFixed") && affected.contains("register (function) via referenced_by"),
         "{affected}"
     );
+    assert!(!affected.contains("Machine"), "{affected}");
     assert_eq!(removed, Value::Null);
+    let (changed, affected, _) = types("ink: string;", "ink: number;");
+    assert_eq!(changed, json!(["Machine::theme::ink (field) L5-5"]));
+    assert!(affected.contains("register"), "{affected}");
+
+    // A key of a constant: of the constant, or of the file when that has no node.
+    let (changed, affected, _) = types("slow: 1,", "slow: 3,");
+    assert_eq!(changed, json!(["RATES::slow (field) L11-11"]));
+    assert!(
+        affected.contains("rates (function) via referenced_by")
+            && affected.contains("slowest (function) via read_by"),
+        "{affected}"
+    );
+    let (changed, affected, _) = diff_of_edit(&repo, "sheets.py", ("\"bar\": 1", "\"bar\": 3"));
+    assert_eq!(changed, json!(["SHEETS::bar (field) L2-2"]));
+    assert!(affected.contains("imported_by"), "{affected}");
 
     // A new field: whoever uses the type, as they may build it.
     let (changed, affected, removed) =
@@ -4395,6 +4419,14 @@ fn fields_are_one_line_of_their_owner() {
         "field-lines",
         &[
             (
+                "src/labels.ts",
+                format!(
+                    "export const LABELS = {{\n  \"two words\": 1,\n  \"a,b\": 2,\n  \"plain-key\": 3,\n  \
+                     \"{}\": 4,\n}};\n",
+                    "a sentence used as a key ".repeat(7)
+                ),
+            ),
+            (
                 "src/wide.ts",
                 format!(
                     "export interface Wide {{\n{many}}}\n\
@@ -4418,6 +4450,14 @@ fn fields_are_one_line_of_their_owner() {
         assert!(ok, "{text}");
         text
     };
+    // Keys that are not plain names are quoted, and long ones count for the width.
+    let odd = "fields: [\"two words\", \"a,b\", plain-key, …(+1)]";
+    let text = outline("src/labels.ts", "signatures");
+    assert!(text.contains(odd), "{text}");
+    let args = json!({ "id": "src/labels.ts::LABELS", "include_code": false });
+    let (ok, text) = tool_text_in(&repo.0, "get_symbol", args);
+    assert!(ok && text.contains(odd), "{text}");
+
     let text = outline("src/wide.ts", "signatures");
     // Capped, with the count of the rest; nested fields after the direct ones; a name
     // declared twice once.
