@@ -122,11 +122,13 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
 - **Members instead of grep.** For a field, key or string, call `find_usages` rather than
   grep followed by reading the files: each use comes with its enclosing symbol, `kind` and lines.
   - With `of` (`Machine`, or the field `src/types.ts::Machine::still`): `usages` are linked to that
-    field; `unattributed` are uses of the name with no known owner in the files that reference it:
-    before renaming or removing the field, check them with `read_code` (a cut answer loses them
-    first: raise `token_budget`).
+    field; `unattributed` are uses of the name with no known owner in the files that reference it
+    (a cut answer loses them first: raise `token_budget`).
   - Without `of`: every use of the name, whatever declares it, strings included; `of` in a use says
     whose field it is, when known. For a common name (`id`, `status`) start with `of`.
+  - Before renaming or removing a field, check the `unattributed` uses with `read_code`, then call
+    again without `of` and check the uses with no `of`: only there are those in other files through
+    an import alias, `module.SHEETS.x`, a JSX attribute or a value of unknown type.
   - `impact_analysis` on the field's id instead tells what breaks: also who calls the code using it.
 
   `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;

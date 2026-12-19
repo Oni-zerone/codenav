@@ -68,7 +68,8 @@ when the code says whose field it is:
   named by the code around (its annotations, constructors, and the fields of its class) that
   declare `still`: `inferred` if there is one, `ambiguous` if they are two or three.
 
-With no such type there is no edge: only `find_usages` lists the use, as `unattributed`.
+With no such type there is no edge, and only `find_usages` lists the use: always without `of`,
+with `of` (as `unattributed`) only when the file references the owner.
 
 Fields are details of their owner, so the other tools keep them in second place: a field is in its
 owner's community, does not count in `module_graph`, in the rankings or in `insights`, comes
@@ -227,10 +228,11 @@ unattributed:
 
 `usages` are the `reads` and `writes` edges, with the confidence of the relation when it is not
 `exact`. `unattributed` are the uses of the name with no edge, because their code does not tell
-whose field it is, in the file of the owner and those that reference it: check them before
-renaming or removing the field. The uses linked to another owner are only counted, in the note.
-The files are read for this part alone: when they cannot be, the note says so and the rest of the
-answer stands. `impact_analysis` from the same field also follows who calls the code using it.
+whose field it is, in the file of the owner and those that reference it: before renaming or
+removing the field, check them and call without `of` too, for the other files. The uses linked to
+another owner are only counted, in the note. The files are read for this part alone: when they
+cannot be, the note says so and the rest of the answer stands. `impact_analysis` from the same field
+also follows who calls the code using it.
 
 Without `of`, every use of the name counts, whatever `x` is in `x.still`: the files containing the
 name are parsed when the tool is called. `kind` is then more precise (`call`,
@@ -397,10 +399,11 @@ import resolution in `indexer.rs`.
 - Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
   Go or Swift; not for Python attributes only set in methods (`self.x = …` in `__init__`), Rust enum
   variants and inline parameter types.
-- Some uses of a field get no edge, and only `find_usages` lists them, as `unattributed`: constants
-  imported with an alias (`import { SHEETS as S }`) or reached through a module
-  (`module.SHEETS.x`), `cls.x` in Python, JSX attributes (`<Card title="…">` does not write
-  `Props.title`), and values whose type the code around does not name.
+- Some uses of a field get no edge: constants imported with an alias (`import { SHEETS as S }`) or
+  reached through a module (`module.SHEETS.x`), `cls.x` in Python, JSX attributes
+  (`<Card title="…">` does not write `Props.title`), and values whose type the code around does
+  not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only those in
+  files that reference the owner, which these often do not.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
