@@ -1908,6 +1908,145 @@ fn diff_impact_of_fields() {
     let (changed, _, removed) = diff_of_edit(&repo, "sheets.py", ("    \"bench\": 2,\n", ""));
     assert_eq!(changed, json!(["(top-level code)"]));
     assert_eq!(removed, json!(["sheets.py::SHEETS::bench (field)"]));
+
+    // A constant with a type, or built by a call, has no fields, but the keys still in its
+    // literal are not gone.
+    let (_, _, removed) = types("RATES = {", "RATES: Record<string, number> = {");
+    assert_eq!(removed, Value::Null);
+    let limits = "{ low: 1, high: 9 }";
+    let (_, _, removed) = types(limits, "Object.freeze({ low: 1, high: 9 })");
+    assert_eq!(removed, Value::Null);
+    let (_, _, removed) = types(limits, "Object.freeze({ low: 1, fast: 9 })");
+    assert_eq!(removed, json!(["src/types.ts::LIMITS::high (field)"]));
+    let more =
+        "Object.freeze({ low: 1 });\nexport const MORE: Record<string, number> = { high: 1 }";
+    let (_, _, removed) = types(limits, more);
+    assert_eq!(removed, json!(["src/types.ts::LIMITS::high (field)"]));
+    // Nor are those of a type that becomes another one, on lines the diff leaves alone.
+    let fields = "  name: string;\n  still: boolean;\n  theme: {\n    ink: string;\n    paper: string;\n  };\n";
+    let (changed, _, removed) = types(
+        &format!("export interface Machine {{\n{fields}}}\n"),
+        &format!("export type Machine = () => {{\n{fields}}};\n"),
+    );
+    assert_eq!(changed, json!(["Machine (type) L1-8"]));
+    assert_eq!(removed, Value::Null);
+
+    // In a renamed file, by the old path like the other removed symbols.
+    git_in(&repo.0, &["mv", "src/types.ts", "src/kinds.ts"]);
+    let (changed, _, removed) = diff_of_edit(&repo, "src/kinds.ts", ("  still: boolean;\n", ""));
+    assert_eq!(changed, json!(["Machine (interface) L1-7"]));
+    assert_eq!(removed, json!(["src/types.ts::Machine::still (field)"]));
+}
+
+#[test]
+fn diff_impact_tells_owners_with_the_same_name_apart() {
+    let repo = TempRepo::new(
+        "diff-namesakes",
+        &[
+            (".gitignore", ".codenav/\n".into()),
+            (
+                "src/shape.ts",
+                "export const Shape = {\n  side: 1,\n};\n\
+                 export interface Shape {\n  side: number;\n  area: number;\n}\n\
+                 export function area() {\n  return 1;\n}\n"
+                    .into(),
+            ),
+            (
+                "src/mods.rs",
+                "pub mod a {\n    pub struct Opts {\n        pub x: u8,\n        pub z: u8,\n    }\n}\n\
+                 pub mod b {\n    pub struct Opts {\n        pub x: u8,\n        pub y: u8,\n    }\n}\n"
+                    .into(),
+            ),
+        ],
+    );
+    git_in(&repo.0, &["init", "-q", "-b", "main"]);
+    git_in(&repo.0, &["add", "."]);
+    git_in(&repo.0, &["commit", "-q", "-m", "base"]);
+    // A constant and an interface, also when the other still has a field called the same.
+    let shape = |from, to| diff_of_edit(&repo, "src/shape.ts", (from, to));
+    let (changed, _, removed) = shape("  side: number;\n", "");
+    assert_eq!(changed, json!(["Shape#2 (interface) L4-6"]));
+    assert_eq!(removed, json!(["src/shape.ts::Shape::side (field)"]));
+    let (changed, _, removed) = shape("  side: 1,\n", "  edge: 1,\n");
+    assert_eq!(changed, json!(["Shape (constant) L1-3"]));
+    assert_eq!(removed, json!(["src/shape.ts::Shape::side (field)"]));
+    let (changed, _, removed) = shape("  side: number;\n", "  side: number;\n  edge: number;\n");
+    assert_eq!(changed, json!(["Shape#2 (interface) L4-8"]));
+    assert_eq!(removed, Value::Null);
+    // A new namesake before it does not take its place.
+    let (_, _, removed) = diff_of_edit(
+        &repo,
+        "src/mods.rs",
+        (
+            "pub mod a {\n    pub struct Opts {\n        pub x: u8,",
+            "pub enum Opts {\n    One,\n}\npub mod a {\n    pub struct Opts {\n        pub x: u16,",
+        ),
+    );
+    assert_eq!(removed, Value::Null);
+    // A field does not stand for a function called the same.
+    let (_, _, removed) = shape("export function area() {\n  return 1;\n}\n", "");
+    assert_eq!(removed, json!(["src/shape.ts::area (function)"]));
+
+    // Two of the same kind, by their position.
+    let mods = |from, to| diff_of_edit(&repo, "src/mods.rs", (from, to));
+    let (changed, _, removed) = mods("        pub y: u8,\n", "");
+    assert_eq!(changed, json!(["b::Opts (struct) L8-10"]));
+    assert_eq!(removed, json!(["src/mods.rs::Opts::y (field)"]));
+    let (changed, _, removed) = mods("        pub z: u8,\n", "");
+    assert_eq!(changed, json!(["a::Opts (struct) L2-4"]));
+    assert_eq!(removed, json!(["src/mods.rs::Opts::z (field)"]));
+    // The one left is not the one that is gone, even where that was.
+    let a =
+        "pub mod a {\n    pub struct Opts {\n        pub x: u8,\n        pub z: u8,\n    }\n}\n";
+    let (changed, _, removed) = mods(a, "");
+    assert_eq!(
+        (changed, removed),
+        (Value::Null, json!(["src/mods.rs::a (module)"]))
+    );
+}
+
+#[test]
+fn guessed_readers_of_a_field_count_for_its_change_not_for_its_type() {
+    // `guess` names no type: its class has a field of each type declaring a `still`.
+    let repo = TempRepo::new(
+        "field-guessed-readers",
+        &[
+            (".gitignore", ".codenav/\n".into()),
+            ("src/a.ts", "export interface Machine {\n  still: boolean;\n}\n".into()),
+            ("src/b.ts", "export interface Pose {\n  still: boolean;\n}\n".into()),
+            (
+                "src/hub.ts",
+                "import { Machine } from \"./a\";\nimport { Pose } from \"./b\";\n\
+                 export class Hub {\n  m!: Machine;\n  p!: Pose;\n  guess(v: any) { return v.still; }\n}\n"
+                    .into(),
+            ),
+            (
+                "test/hub.test.ts",
+                "export function checks(h: any) { return h.guess(1); }\n".into(),
+            ),
+        ],
+    );
+    git_in(&repo.0, &["init", "-q", "-b", "main"]);
+    git_in(&repo.0, &["add", "."]);
+    git_in(&repo.0, &["commit", "-q", "-m", "base"]);
+    let edit = ("still: boolean;", "still: boolean | null;");
+    let (_, affected, _) = diff_of_edit(&repo, "src/a.ts", edit);
+    assert!(
+        affected.contains("Hub::guess (method) via read_by [depth 1, ambiguous]")
+            && affected.contains("test/hub.test.ts"),
+        "{affected}"
+    );
+
+    let tests = |id: &str| {
+        let args = json!({ "id": id, "min_confidence": "ambiguous" });
+        let (ok, text) = tool_text_in(&repo.0, "tests_for", args);
+        assert!(ok, "{text}");
+        text
+    };
+    let of_type = tests("src/a.ts::Machine");
+    assert!(of_type.contains("test_files: 0"), "{of_type}");
+    let of_field = tests("src/a.ts::Machine::still");
+    assert!(of_field.contains("test/hub.test.ts"), "{of_field}");
 }
 
 #[test]

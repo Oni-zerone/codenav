@@ -1231,7 +1231,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "explore",
-            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. Fields are shown when the question names them, or with edge_kinds. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
+            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. Fields are shown when the question names them and no symbol matches as well (else pass the field's id in seeds), or with edge_kinds. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
             "inputSchema": { "type": "object", "properties": {
                 "question": { "type": "string", "description": "Natural-language question or keywords, e.g. `how does UserService create users`." },
                 "seeds": { "type": "array", "items": { "type": "string" }, "description": "Explicit start nodes (ids, unique names or file paths) instead of matching the question." },

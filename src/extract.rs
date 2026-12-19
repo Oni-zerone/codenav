@@ -210,7 +210,7 @@ pub fn member_uses(
     Ok(nodes
         .into_iter()
         .map(|m| MemberUse {
-            name: m.name.utf8_text(source).unwrap_or("").to_string(),
+            name: member_name(m.name, source).to_string(),
             kind: m.kind,
             byte: m.name.start_byte(),
             line: m.name.start_position().row as u32 + 1,
@@ -224,6 +224,20 @@ pub(crate) struct MemberNode<'t> {
     pub kind: MemberUseKind,
     /// The whole access (`x.name`), when it is parsed as one.
     pub access: Option<Node<'t>>,
+}
+
+/// The name at a `MemberNode::name`. In a JS/TS string, `"a\tb"`, that is only the first
+/// of the parts its escape sequences split it into: the name is everything between the
+/// quotes, as written.
+pub(crate) fn member_name<'s>(name: Node, source: &'s [u8]) -> &'s str {
+    let closing_quote = matches!(name.kind(), "string_fragment" | "escape_sequence")
+        .then(|| name.parent())
+        .flatten()
+        .filter(|string| string.kind() == "string")
+        .and_then(|string| string.child(string.child_count().saturating_sub(1)));
+    let end = closing_quote.map_or(name.end_byte(), |quote| quote.start_byte());
+    let text = source.get(name.start_byte()..end);
+    text.and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("")
 }
 
 /// The nodes `member_uses` reports, for it and for the members kept in the facts.
@@ -259,7 +273,7 @@ pub(crate) fn member_nodes<'t>(
         let Some(name) = name else {
             continue;
         };
-        if only.is_some_and(|o| o != name.utf8_text(source).unwrap_or("")) {
+        if only.is_some_and(|o| o != member_name(name, source)) {
             continue;
         }
         let kind = match (access, kind) {

@@ -112,7 +112,7 @@ pub(crate) fn members_of(
                 };
                 owners.decls.insert(node.id(), members.decls.len());
                 members.decls.push(MemberDecl {
-                    name: text(m.name, source),
+                    name: extract::member_name(m.name, source).to_string(),
                     owner,
                     is_static: is_static(node) || is_enum_member(m.name),
                     byte: m.name.start_byte(),
@@ -122,7 +122,7 @@ pub(crate) fn members_of(
                 });
             }
             kind => members.uses.push(MemberRef {
-                name: text(m.name, source),
+                name: extract::member_name(m.name, source).to_string(),
                 kind,
                 byte: m.name.start_byte(),
                 line: line_of(m.name),
@@ -425,6 +425,10 @@ fn accessed_name(access: Node, source: &[u8]) -> Option<String> {
         .filter(|c| !matches!(c.kind(), "string_start" | "string_end"));
     match (parts.next(), parts.next()) {
         (Some(only), None) if only.kind() != "interpolation" => Some(text(only, source)),
+        // JS/TS, with escape sequences: the first part has the whole name.
+        (Some(first), Some(_)) if matches!(first.kind(), "string_fragment" | "escape_sequence") => {
+            Some(extract::member_name(first, source).to_string())
+        }
         _ => None,
     }
 }
@@ -671,6 +675,30 @@ mod tests {
         }
         let a = &facts(Lang::TypeScript, src).members.decls[0];
         assert_eq!(a.signature, "a: { b: { c: 1 }, \"d\": 2 }");
+    }
+
+    #[test]
+    fn a_name_with_escape_sequences_is_one_member() {
+        let keys = r#"S = { "a\tb": 1, "back\\slash": 2, "\n": { "\u0041b\t": 3 }, "": 4 }"#;
+        let names = ["a\\tb", "back\\\\slash", "\\n", "\\n::\\u0041b\\t"];
+        let ts = format!("const {keys};\ninterface I {{ \"c\\td\": number }}\n");
+        let mut expected: Vec<String> = names.iter().map(|n| format!("S::{n}")).collect();
+        expected.push("I::c\\td".to_string());
+        assert_eq!(declared(Lang::TypeScript, &ts), expected);
+        let expected: Vec<String> = names.iter().map(|n| format!("(S)::{n}")).collect();
+        let python = keys.replace(", \"\": 4", "");
+        assert_eq!(declared(Lang::Python, &python), expected);
+
+        let uses = r#"S["a\tb"]; S["\n"]["x\ty"].z; f({ "a\tb": 1 }); g(({ "a\tb": v }) => v);"#;
+        let expected = [
+            ("a\\tb", Read, "S"),
+            ("\\n", Read, "S"),
+            ("x\\ty", Read, "S.\\n"),
+            ("z", Read, "S.\\n.x\\ty"),
+            ("a\\tb", Key, "-"),
+            ("a\\tb", Pattern, "-"),
+        ];
+        assert_uses(Lang::TypeScript, uses, &expected);
     }
 
     #[test]

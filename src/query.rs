@@ -485,21 +485,20 @@ pub fn neighbors(
     })
 }
 
-/// Up to `max_paths` shortest paths between two nodes.
-pub fn find_paths(
+/// The shortest paths between two nodes: their length, and up to `max_paths` of them.
+/// `None` if there is none within `max_depth`. `through`: the nodes a path may go through
+/// on its way.
+#[allow(clippy::too_many_arguments)]
+fn shortest_paths(
     g: &Graph,
     from: usize,
     to: usize,
     filter: EdgeFilter,
-    directed: bool,
+    dir: Direction,
     max_depth: u32,
     max_paths: usize,
-) -> Value {
-    let dir = if directed {
-        Direction::Out
-    } else {
-        Direction::Both
-    };
+    through: impl Fn(usize) -> bool,
+) -> Option<(u32, Vec<Vec<Step>>)> {
     let mut dist: HashMap<usize, u32> = HashMap::from([(from, 0)]);
     let mut preds: HashMap<usize, Vec<Step>> = HashMap::new();
     let mut queue = VecDeque::from([from]);
@@ -509,6 +508,9 @@ pub fn find_paths(
             continue;
         }
         for (next, e, fwd) in steps(g, cur, dir, filter) {
+            if next != to && !through(next) {
+                continue;
+            }
             match dist.get(&next) {
                 None => {
                     dist.insert(next, d + 1);
@@ -520,12 +522,7 @@ pub fn find_paths(
             }
         }
     }
-    if !dist.contains_key(&to) {
-        return json!({
-            "found": false,
-            "message": format!("no path within {max_depth} hops; try directed=false, more edge kinds or a larger max_depth"),
-        });
-    }
+    let length = *dist.get(&to)?;
 
     // Enumerate shortest paths backwards from `to`.
     let mut paths: Vec<Vec<Step>> = Vec::new();
@@ -544,6 +541,42 @@ pub fn find_paths(
             let mut next = acc.clone();
             next.push((prev, e, fwd));
             stack.push((prev, next));
+        }
+    }
+    Some((length, paths))
+}
+
+/// Up to `max_paths` shortest paths between two nodes, those through a field last: what two
+/// nodes share a field for is often a guess, and must not hide how they depend on each
+/// other.
+pub fn find_paths(
+    g: &Graph,
+    from: usize,
+    to: usize,
+    filter: EdgeFilter,
+    directed: bool,
+    max_depth: u32,
+    max_paths: usize,
+) -> Value {
+    let dir = if directed {
+        Direction::Out
+    } else {
+        Direction::Both
+    };
+    let Some((length, with_fields)) =
+        shortest_paths(g, from, to, filter, dir, max_depth, max_paths, |_| true)
+    else {
+        return json!({
+            "found": false,
+            "message": format!("no path within {max_depth} hops; try directed=false, more edge kinds or a larger max_depth"),
+        });
+    };
+    let no_field = |n: usize| !g.is_field(n);
+    let mut paths = shortest_paths(g, from, to, filter, dir, length, max_paths, no_field)
+        .map_or_else(Vec::new, |(_, paths)| paths);
+    for path in with_fields {
+        if paths.len() < max_paths && !paths.contains(&path) {
+            paths.push(path);
         }
     }
 
@@ -568,7 +601,7 @@ pub fn find_paths(
             json!(text)
         })
         .collect();
-    json!({ "found": true, "length": dist[&to], "paths": rendered })
+    json!({ "found": true, "length": length, "paths": rendered })
 }
 
 /// How much `file_outline` shows of each symbol.
@@ -1941,6 +1974,18 @@ mod tests {
         let v = neighbors(&g, 0, Direction::Out, filter, 1, 1);
         assert_eq!(v["nodes"][0]["id"], "Machine::stop");
         assert_eq!(v["truncated"], true);
+        // Readers in another directory: no dependency between the two, nor between the
+        // files.
+        let mut g = g;
+        for (i, n) in g.nodes.iter_mut().enumerate() {
+            n.file = if i < 3 { "lib/m.rs" } else { "app/r.rs" }.into();
+        }
+        let modules = module_graph(&g, 1, 1);
+        assert_eq!(modules["dependencies"], json!([]), "{modules:#}");
+        for i in [0, 3] {
+            let related = related_files(&g, i, Detail::Full, |_| false);
+            assert!(related.is_empty(), "{related:?}");
+        }
     }
 
     #[test]
@@ -1952,6 +1997,7 @@ mod tests {
         let sizes: usize = g.communities.iter().map(|c| c.size).sum();
         assert_eq!(sizes, 4, "{:?}", g.communities);
         let c = g.nodes[0].community.unwrap();
+        assert_eq!(community_members(&g)[c as usize], [0, 2]);
         let v = community(&g, c, None, 10);
         assert_eq!(v["size"], 2, "{v:#}");
         assert!(!v["members"].to_string().contains("still"), "{v:#}");
@@ -2030,6 +2076,57 @@ mod tests {
         };
         let v = find_paths(&g, 0, 1, filter, true, 3, 1);
         assert_eq!(v["paths"], json!(["a --calls (inferred)--> b"]));
+    }
+
+    #[test]
+    fn find_paths_puts_the_paths_without_fields_first() {
+        use Confidence::*;
+        use EdgeKind::*;
+        // `a` and `b` share a type and three fields; each field adds a path of the same
+        // length.
+        let g = graph(
+            &[
+                ("a", SymKind::Function, None),
+                ("b", SymKind::Function, None),
+                ("T", SymKind::Interface, None),
+                ("T::x", SymKind::Field, Some(2)),
+                ("T::y", SymKind::Field, Some(2)),
+                ("T::z", SymKind::Field, Some(2)),
+            ],
+            &[
+                (0, References, 2, Exact),
+                (1, References, 2, Exact),
+                (0, Reads, 3, Ambiguous),
+                (1, Reads, 3, Ambiguous),
+                (0, Reads, 4, Ambiguous),
+                (1, Reads, 4, Ambiguous),
+                (0, Reads, 5, Ambiguous),
+                (1, Reads, 5, Ambiguous),
+            ],
+        );
+        let filter = EdgeFilter {
+            kinds: &[],
+            min: Ambiguous,
+        };
+        let find = |from, to, max_paths| {
+            let v = find_paths(&g, from, to, filter, false, 3, max_paths);
+            assert_eq!(v["found"], true, "{v}");
+            let paths: Vec<String> = v["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_string())
+                .collect();
+            paths
+        };
+        let sure = "a --references--> T <--references-- b";
+        assert_eq!(find(0, 1, 1), [sure]);
+        let all = find(0, 1, 10);
+        assert_eq!((all.len(), all[0].as_str()), (4, sure), "{all:?}");
+        assert_eq!(find(0, 1, 3), all[..3].to_vec());
+        // The ends may be fields, and fields are all there is here.
+        assert_eq!(find(0, 3, 5), ["a --reads (ambiguous)--> T::x"]);
+        assert_eq!(find(3, 4, 5).len(), 2);
     }
 
     #[test]

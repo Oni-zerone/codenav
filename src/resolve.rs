@@ -474,6 +474,17 @@ mod tests {
     }
 
     #[test]
+    fn a_name_in_another_file_is_the_symbol_not_the_field() {
+        let mut g = graph(&["a.ts", "b.ts::total", "b.ts::One::total"]);
+        g.nodes[2].kind = SymKind::Field;
+        assert_eq!(resolve(&g, "a.ts::total").unwrap().node, 1);
+        // With no such symbol, the field.
+        let mut g = graph(&["a.ts", "b.ts::One::total"]);
+        g.nodes[1].kind = SymKind::Field;
+        assert_eq!(resolve(&g, "a.ts::total").unwrap().node, 1);
+    }
+
+    #[test]
     fn strict_names_the_relocated_symbol_instead_of_resolving() {
         let g = graph(&["src/types.ts", "src/use.ts::isFixed"]);
         assert_eq!(

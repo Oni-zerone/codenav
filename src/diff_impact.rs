@@ -2,17 +2,18 @@
 //! symbols they belong to, finds everything that depends on them, and lists the code that
 //! was removed (which the updated graph no longer has).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::extract::{self, FileFacts};
+use crate::extract::{self, Def, FileFacts, MemberUseKind};
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::lang::Lang;
-use crate::members::MemberOwner;
+use crate::members::{MemberDecl, MemberOwner};
 use crate::query;
 use crate::tests_for;
 
@@ -55,6 +56,24 @@ pub struct FileDiff {
     pub added: bool,
     pub deleted: bool,
     pub renamed_from: Option<String>,
+    /// How many lines each change adds (or removes, when negative) after an old line.
+    shifts: Vec<(u32, i64)>,
+}
+
+impl FileDiff {
+    /// Whether the diff removes or changes one of the old lines `first..=last`.
+    fn touches_old(&self, first: u32, last: u32) -> bool {
+        self.old_ranges
+            .iter()
+            .any(|&(a, b)| first <= b && a <= last)
+    }
+
+    /// Where an old line is in the new version, or would be if it is gone.
+    fn new_line(&self, old: u32) -> u32 {
+        let before = self.shifts.iter().filter(|&&(line, _)| line < old);
+        let shift: i64 = before.map(|&(_, lines)| lines).sum();
+        (i64::from(old) + shift).max(1) as u32
+    }
 }
 
 /// Parses `git diff -U0` output (with `a/` and `b/` prefixes) per path: new paths, or the
@@ -126,9 +145,12 @@ pub fn parse_diff(text: &str) -> BTreeMap<String, FileDiff> {
             let (a, b) = side('-');
             let (c, d) = side('+');
             let entry = files.get_mut(path).expect("hunk after its file header");
+            // Without old lines, `a` is the one the new lines come after.
+            let last_old = if b > 0 { a + b - 1 } else { a };
             if b > 0 {
-                entry.old_ranges.push((a, a + b - 1));
+                entry.old_ranges.push((a, last_old));
             }
+            entry.shifts.push((last_old, i64::from(d) - i64::from(b)));
             if !entry.deleted {
                 entry.ranges.push(if d == 0 {
                     Range::After(c)
@@ -261,7 +283,11 @@ pub fn diff_impact(
         _ => "HEAD".to_string(),
     };
     let old_source = |path: &str| git(root, &["show", &format!("{old_rev}:./{path}")]).ok();
-    let mut impact = impact_of(g, source, &diff, &old_source, opts);
+    let sources = Sources {
+        old: &old_source,
+        new: &|path| std::fs::read_to_string(root.join(path)).ok(),
+    };
+    let mut impact = impact_of(g, source, &diff, &sources, opts);
 
     if let DiffSource::Base(_) = source {
         // The graph reflects the working tree: uncommitted edits shift its lines.
@@ -312,13 +338,21 @@ const GONE_NOTE: &str = "removed or moved code has no node in the updated graph,
                          are not listed: search its names (search_symbols, grep) for code that \
                          may break";
 
-/// The analysis on a parsed diff, limited to `opts.path`. `old_source` returns the old
-/// content of a path.
+/// The content of a file by path.
+pub type ReadSource<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The files before the diff, and as the graph has them.
+pub struct Sources<'a> {
+    pub old: ReadSource<'a>,
+    pub new: ReadSource<'a>,
+}
+
+/// The analysis on a parsed diff, limited to `opts.path`.
 pub fn impact_of(
     g: &Graph,
     source: &DiffSource,
     diff: &BTreeMap<String, FileDiff>,
-    old_source: &dyn Fn(&str) -> Option<String>,
+    sources: &Sources,
     opts: &Options,
 ) -> DiffImpact {
     let mut changed: BTreeSet<usize> = BTreeSet::new();
@@ -333,7 +367,7 @@ pub fn impact_of(
         if let Some(from) = &fd.renamed_from {
             renamed.push(format!("{from} → {path}"));
         }
-        let old = OldVersion::read(path, fd, old_source);
+        let old = OldVersion::read(path, fd, sources.old);
         if let Some(old) = &old {
             removed.extend(old.removed_symbols(g, path, fd));
         }
@@ -358,22 +392,18 @@ pub fn impact_of(
             .collect();
         // Whoever builds a type breaks when a field comes or goes, whether it uses that
         // field or not: the owner counts. A new field has no users to look for.
-        let old_fields = old.as_ref().map(OldVersion::fields).unwrap_or_default();
-        let is_new = |n: usize| g.is_field(n) && !old_fields.contains_key(&field_key(g, n));
+        let fields = match &old {
+            Some(old) => old.compare_fields(g, file, &syms, fd, &|| (sources.new)(path)),
+            None => FieldChanges::default(),
+        };
+        let is_new = |n: usize| g.is_field(n) && !fields.known.contains(&field_key(g, n));
         nodes = nodes
             .into_iter()
             .map(|n| if is_new(n) { g.field_owner(n) } else { n })
             .collect();
-        let kept: BTreeSet<String> = syms
-            .iter()
-            .filter(|&&n| g.is_field(n))
-            .map(|&n| field_key(g, n))
-            .collect();
-        for (key, owner) in old_fields.iter().filter(|(key, _)| !kept.contains(*key)) {
-            if let Some(owner) = surviving_owner(g, file, &syms, &kept, owner) {
-                nodes.insert(owner);
-                removed.push(format!("{path}::{key} (field)"));
-            }
+        for (name, owner) in fields.removed {
+            nodes.insert(owner);
+            removed.push(name);
         }
         // In a new file everything is new: its symbols, not its top-level gaps, matter.
         if fd.added {
@@ -682,26 +712,54 @@ struct OldVersion<'a> {
     facts: FileFacts,
 }
 
+/// The facts of a file, if it is source code.
+fn facts_of(path: &str, source: Option<String>) -> Option<FileFacts> {
+    let lang = Lang::from_path(Path::new(path))?;
+    extract::extract(path, lang, source?.as_bytes()).ok()
+}
+
 /// What a field of the old version belonged to, through the fields it was nested in.
-enum OldOwner<'a> {
-    Symbol(&'a str),
-    /// A constant without a node (see `MemberOwner::Constant`).
-    Constant(&'a str),
+#[derive(Clone, Copy)]
+struct OldOwner<'a> {
+    name: &'a str,
+    /// `None` for a constant without a node (see `MemberOwner::Constant`).
+    def: Option<&'a Def>,
+}
+
+/// A field of the old version.
+struct OldField<'a> {
+    owner: OldOwner<'a>,
+    /// Its name within the owner: `theme::ink`.
+    name: String,
+    decl: &'a MemberDecl,
+}
+
+/// A field of a file, to find it in both versions: the node of its owner, and its name
+/// there (see `query::field_name`).
+type FieldKey = (usize, String);
+
+fn field_key(g: &Graph, field: usize) -> FieldKey {
+    let owner = g.field_owner(field);
+    (owner, query::field_name(g, owner, field))
+}
+
+/// The fields of a changed file before the diff, compared with those in the graph.
+#[derive(Default)]
+struct FieldChanges {
+    /// Where the old ones are, or would be if they were still there.
+    known: BTreeSet<FieldKey>,
+    /// Those gone while their owner is not: `path::Owner::name (field)`, and the owner.
+    removed: BTreeSet<(String, usize)>,
 }
 
 impl<'a> OldVersion<'a> {
     /// `None` for a file that is new, only renamed, or not source code.
-    fn read(
-        path: &'a str,
-        fd: &'a FileDiff,
-        old_source: &dyn Fn(&str) -> Option<String>,
-    ) -> Option<OldVersion<'a>> {
+    fn read(path: &'a str, fd: &'a FileDiff, source: ReadSource) -> Option<OldVersion<'a>> {
         if fd.added || (fd.ranges.is_empty() && fd.old_ranges.is_empty()) {
             return None;
         }
         let path = fd.renamed_from.as_deref().unwrap_or(path);
-        let lang = Lang::from_path(Path::new(path))?;
-        let facts = extract::extract(path, lang, old_source(path)?.as_bytes()).ok()?;
+        let facts = facts_of(path, source(path))?;
         Some(OldVersion { path, facts })
     }
 
@@ -721,10 +779,7 @@ impl<'a> OldVersion<'a> {
         let mut out: Vec<String> = defs
             .iter()
             .filter(|d| {
-                fd.old_ranges
-                    .iter()
-                    .any(|&(a, b)| d.start_line <= b && a <= d.end_line)
-                    && !still_there.contains(d.name.as_str())
+                fd.touches_old(d.start_line, d.end_line) && !still_there.contains(d.name.as_str())
             })
             .map(|d| {
                 // Qualify by the innermost definition around it (a method's class).
@@ -750,64 +805,136 @@ impl<'a> OldVersion<'a> {
         out
     }
 
-    /// Every field by `field_key`, with its owner.
-    fn fields(&self) -> BTreeMap<String, OldOwner<'_>> {
-        let mut keys: Vec<String> = Vec::new();
-        let mut fields = BTreeMap::new();
+    /// Every field, in source order.
+    fn fields(&self) -> Vec<OldField<'_>> {
+        let mut fields: Vec<OldField> = Vec::new();
         for decl in &self.facts.members.decls {
-            let mut owner = &decl.owner;
-            let prefix = match owner {
-                MemberOwner::Def(d) => &self.facts.defs[*d].name,
-                MemberOwner::Member(m) => &keys[*m],
-                MemberOwner::Constant(name) => name,
+            let (owner, name) = match &decl.owner {
+                MemberOwner::Def(d) => {
+                    let def = &self.facts.defs[*d];
+                    let name = def.name.as_str();
+                    (
+                        OldOwner {
+                            name,
+                            def: Some(def),
+                        },
+                        decl.name.clone(),
+                    )
+                }
+                MemberOwner::Constant(name) => (OldOwner { name, def: None }, decl.name.clone()),
+                MemberOwner::Member(m) => {
+                    let outer = &fields[*m];
+                    (outer.owner, format!("{}::{}", outer.name, decl.name))
+                }
             };
-            let key = format!("{prefix}::{}", decl.name);
-            while let MemberOwner::Member(m) = owner {
-                owner = &self.facts.members.decls[*m].owner;
-            }
-            let owner = match owner {
-                MemberOwner::Def(d) => OldOwner::Symbol(&self.facts.defs[*d].name),
-                MemberOwner::Constant(name) => OldOwner::Constant(name),
-                MemberOwner::Member(_) => unreachable!("the loop stops at another owner"),
-            };
-            fields.insert(key.clone(), owner);
-            keys.push(key);
+            fields.push(OldField { owner, name, decl });
         }
         fields
     }
-}
 
-/// A field within its file, to find it in both versions: `Machine::still`,
-/// `PALETTE::dark::ink`.
-fn field_key(g: &Graph, field: usize) -> String {
-    let owner = g.field_owner(field);
-    let name = query::field_name(g, owner, field);
-    if g.nodes[owner].kind == SymKind::File {
-        name // it starts with the constant
-    } else {
-        format!("{}::{name}", g.nodes[owner].name)
+    /// Compares the old fields with those among `syms`, the symbols of the node `file`.
+    /// `new_source` reads the file as it is now.
+    fn compare_fields(
+        &self,
+        g: &Graph,
+        file: usize,
+        syms: &[usize],
+        fd: &FileDiff,
+        new_source: &dyn Fn() -> Option<String>,
+    ) -> FieldChanges {
+        let fields = syms.iter().copied().filter(|&n| g.is_field(n));
+        let now: BTreeSet<FieldKey> = fields.map(|n| field_key(g, n)).collect();
+        let literal_keys = OnceCell::new();
+        // A constant given a type, or wrapped in a call, has no fields any more, but its
+        // literal may have the same keys.
+        let still_a_key = |owner: usize, name: &str| {
+            let constant = &g.nodes[owner];
+            let keys = || literal_keys_of(&g.nodes[file].file, new_source());
+            constant.kind == SymKind::Constant
+                && literal_keys
+                    .get_or_init(keys)
+                    .range((name.to_string(), constant.line)..)
+                    .next()
+                    .is_some_and(|(key, line)| key == name && *line <= constant.end_line)
+        };
+
+        let mut owners: HashMap<(&str, Option<usize>), Option<FieldKey>> = HashMap::new();
+        let mut changes = FieldChanges::default();
+        for field in self.fields() {
+            let OldOwner { name: owner, def } = field.owner;
+            let place = owners
+                .entry((owner, def.map(|d| d.start_byte)))
+                .or_insert_with(|| self.owner_now(g, file, syms, &now, fd, field.owner));
+            let Some((node, prefix)) = place else {
+                continue;
+            };
+            let key = (*node, format!("{prefix}{}", field.name));
+            if fd.touches_old(field.decl.line, field.decl.end_line)
+                && !now.contains(&key)
+                && !still_a_key(*node, &field.decl.name)
+            {
+                let name = format!("{}::{owner}::{} (field)", self.path, field.name);
+                changes.removed.insert((name, *node));
+            }
+            changes.known.insert(key);
+        }
+        changes
     }
-}
 
-/// The node of the owner of a removed field, if the owner is still in the file: a symbol
-/// among `syms`, or the file itself for a constant that still has some of the `kept` keys.
-fn surviving_owner(
-    g: &Graph,
-    file: usize,
-    syms: &[usize],
-    kept: &BTreeSet<String>,
-    owner: &OldOwner,
-) -> Option<usize> {
-    match owner {
-        OldOwner::Symbol(name) => syms
+    /// Where the fields of `owner` are now, if it is still there: its node among `syms`,
+    /// or the file for a constant without one that still has some keys; and what their
+    /// names start with there. `now` has the fields of the file.
+    fn owner_now(
+        &self,
+        g: &Graph,
+        file: usize,
+        syms: &[usize],
+        now: &BTreeSet<FieldKey>,
+        fd: &FileDiff,
+        owner: OldOwner,
+    ) -> Option<FieldKey> {
+        // At the same distance, a definition the diff leaves alone is closer than one it
+        // removes.
+        let distance = |n: usize, d: &Def| {
+            let lines = g.nodes[n].line.abs_diff(fd.new_line(d.start_line));
+            (lines, fd.touches_old(d.start_line, d.start_line))
+        };
+        // Of several with that name (a constant and an interface, two modules), each is
+        // the closest definition of its kind.
+        let is_its_own = |n: usize| {
+            let same_kind = self.facts.defs.iter();
+            let same_kind = same_kind.filter(|d| d.name == owner.name && d.kind == g.nodes[n].kind);
+            match (same_kind.min_by_key(|d| distance(n, d)), owner.def) {
+                (None, _) => true,
+                (Some(closest), Some(def)) => std::ptr::eq(closest, def),
+                (Some(_), None) => false,
+            }
+        };
+        let kind = owner.def.map_or(SymKind::Constant, |d| d.kind);
+        let node = syms
             .iter()
             .copied()
-            .find(|&s| g.nodes[s].name == *name && !g.is_field(s)),
-        OldOwner::Constant(name) => {
-            let prefix = format!("{name}::");
-            kept.iter().any(|k| k.starts_with(&prefix)).then_some(file)
+            .filter(|&n| g.nodes[n].name == owner.name)
+            .filter(|&n| g.nodes[n].kind.is_type() || g.nodes[n].kind == SymKind::Constant)
+            .filter(|&n| is_its_own(n))
+            .min_by_key(|&n| (g.nodes[n].kind != kind, owner.def.map(|d| distance(n, d))));
+        if let Some(node) = node {
+            return Some((node, String::new()));
         }
+        let prefix = format!("{}::", owner.name);
+        now.iter()
+            .any(|(node, name)| *node == file && name.starts_with(&prefix))
+            .then_some((file, prefix))
     }
+}
+
+/// The keys of the literals of a file that are not fields in the graph, with their lines.
+fn literal_keys_of(path: &str, source: Option<String>) -> BTreeSet<(String, u32)> {
+    let uses = facts_of(path, source).map_or_else(Vec::new, |facts| facts.members.uses);
+    uses.into_iter()
+        .filter(|u| u.kind == MemberUseKind::Key)
+        .map(|u| (u.name, u.line))
+        .collect()
 }
 
 #[cfg(test)]
@@ -878,7 +1005,11 @@ mod tests {
             min: Confidence::Ambiguous,
             path,
         };
-        impact_of(g, &DiffSource::WorkingTree, &diff, &|_| None, &opts)
+        let sources = Sources {
+            old: &|_| None,
+            new: &|_| None,
+        };
+        impact_of(g, &DiffSource::WorkingTree, &diff, &sources, &opts)
     }
 
     fn sample() -> Graph {

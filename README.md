@@ -174,7 +174,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 
 | Tool | What it is for |
 |---|---|
-| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`). A field the question names is a starting node; the others are drawn only with `edge_kinds` |
+| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`). A field the question names is a starting node unless a symbol matches that name as well (then pass the field's id in `seeds`); the others are drawn only with `edge_kinds` |
 | `graph_overview` | State of the index (the Git commit and branch it was built from, uncommitted changes, warnings when HEAD moved or sources changed), languages, counts, most depended-on symbols/files, main external dependencies, largest communities |
 | `module_graph` | Architecture: dependencies aggregated between directories/components |
 | `insights` | What deserves a look: surprising connections between files (low confidence, few links between communities, peripheral code reaching a hub), bridge nodes between communities (approximate betweenness) and suggested questions |

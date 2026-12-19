@@ -336,16 +336,17 @@ const PYTHON_MEMBERS: &str = r#"
 (string (string_start) . (string_content) @member.string . (string_end))
 "#;
 
-/// Shared by JavaScript, TypeScript and TSX.
+/// Shared by JavaScript, TypeScript and TSX. Escape sequences split a string into several
+/// nodes: the first one stands for the whole name (see `extract::member_name`).
 const JS_COMMON_MEMBERS: &str = r#"
 (member_expression property: (property_identifier) @name) @member.access
-(subscript_expression index: (string (string_fragment) @name)) @member.access
+(subscript_expression index: (string . [(string_fragment) (escape_sequence)] @name)) @member.access
 (pair key: (property_identifier) @member.key)
-(pair key: (string (string_fragment) @member.key))
+(pair key: (string . [(string_fragment) (escape_sequence)] @member.key))
 (shorthand_property_identifier) @member.key
 (shorthand_property_identifier_pattern) @member.pattern
 (pair_pattern key: (property_identifier) @member.pattern)
-(pair_pattern key: (string (string_fragment) @member.pattern))
+(pair_pattern key: (string . [(string_fragment) (escape_sequence)] @member.pattern))
 (string . (string_fragment) @member.string .)
 (template_string . (string_fragment) @member.string .)
 "#;
@@ -356,7 +357,7 @@ const JS_ONLY_MEMBERS: &str = r#"
 
 const TS_MEMBERS: &str = r#"
 (property_signature name: (property_identifier) @member.field)
-(property_signature name: (string (string_fragment) @member.field))
+(property_signature name: (string . [(string_fragment) (escape_sequence)] @member.field))
 (public_field_definition name: (property_identifier) @member.field)
 (required_parameter (accessibility_modifier) pattern: (identifier) @member.field)
 (required_parameter "readonly" pattern: (identifier) @member.field)

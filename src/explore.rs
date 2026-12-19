@@ -917,6 +917,74 @@ fn node_line(g: &Graph, n: usize, dist: u32, seed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::Node;
+
+    /// Symbols without relations, from `(id, kind)`.
+    fn graph(nodes: &[(&str, SymKind)]) -> Graph {
+        let mut g = Graph::new(std::path::Path::new("/repo"));
+        for &(id, kind) in nodes {
+            g.nodes.push(Node {
+                id: id.into(),
+                kind,
+                name: id.rsplit("::").next().unwrap().into(),
+                file: "m.ts".into(),
+                lang: None,
+                line: 1,
+                end_line: 1,
+                signature: String::new(),
+                doc: None,
+                parent: None,
+                community: None,
+            });
+        }
+        g.build_indexes();
+        g
+    }
+
+    fn scores(g: &Graph, term: &str) -> Scores {
+        score_nodes(g, &[term.to_string()], &HashSet::new(), None)
+    }
+
+    #[test]
+    fn a_field_is_a_seed_only_when_no_symbol_has_its_name() {
+        use SymKind::{Field, Function, Interface};
+        let g = graph(&[
+            ("Machine", Interface),
+            ("Machine::still", Field),
+            ("Pose::still", Field),
+            ("total", Function),
+            ("One::total", Field),
+        ]);
+        // One of the fields called so; it is not the best symbol for the term, as there is
+        // none.
+        let still = scores(&g, "still");
+        assert_eq!(
+            (still.fields, &still.best_by_term[..]),
+            (vec![1], &[None][..])
+        );
+        let question = "who reads the still field";
+        let terms = query_terms(question);
+        let all = score_nodes(&g, &symbol_terms(&terms), &HashSet::new(), None);
+        let (seeds, _) = pick_seeds(&g, question, &terms, &all).unwrap();
+        assert_eq!(seeds, [1]);
+
+        let total = scores(&g, "total");
+        assert_eq!(
+            (total.fields, &total.best_by_term[..]),
+            (vec![], &[Some(3)][..])
+        );
+        assert!(total.total[4] < total.total[3]);
+    }
+
+    #[test]
+    fn fields_do_not_change_how_symbols_score() {
+        use SymKind::{Field, Function};
+        let symbols = [("total", Function), ("sum", Function), ("run", Function)];
+        let fields = [("One::total", Field), ("Two::total", Field)];
+        let with_fields = [&symbols[..], &fields].concat();
+        let score = |nodes| scores(&graph(nodes), "total").total[0];
+        assert_eq!(score(&symbols), score(&with_fields));
+    }
 
     #[test]
     fn word_forms() {
