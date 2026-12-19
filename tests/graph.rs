@@ -4333,7 +4333,8 @@ fn find_usages_of_an_owner_lists_the_uses_linked_to_its_field() {
         format!(
             "name: still\n\
              of: {of}\n\
-             note: call without `of` for every use in the repository\n\
+             note: files that do not reference src/types.ts::Machine were not searched: call \
+             without `of` for the uses there\n\
              usages:\n  \
                - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred\n  \
                - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred\n\
@@ -4382,7 +4383,8 @@ fn find_usages_of_a_name_the_owner_lacks_searches_the_files_that_reference_it() 
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         v["note"],
-        "\"name\" is not a field of src/types.ts::SHEETS in the graph: these are uses of the name in the files that reference it"
+        "\"name\" is not a field of src/types.ts::SHEETS in the graph: these are uses of the name in the files that reference it; \
+         the other files were not searched: call without `of` for the uses there"
     );
     assert_eq!(
         v["usages"],
@@ -4766,9 +4768,9 @@ fn find_usages_of_a_field_lists_apart_those_with_no_known_owner() {
         format!(
             "name: still\n\
              of: {of}\n\
-             note: `unattributed` has the uses with no known owner in the files that reference \
-             src/types.ts::Machine, some may be of this field; 1 use in those files left out, of \
-             other owners; call without `of` for every use in the repository\n\
+             note: files that do not reference src/types.ts::Machine were not searched: call \
+             without `of` for the uses there; `unattributed` uses have no known owner, some may \
+             be of this field; 1 use of other owners left out\n\
              usages:\n  \
                - in: src/use.ts::fixed; kind: read; lines: 3; confidence: inferred\n\
              declared_in:\n  \
@@ -4809,6 +4811,16 @@ fn find_usages_of_a_field_lists_apart_those_with_no_known_owner() {
         "{text}"
     );
     assert!(text.matches("many.ts::guess").count() < 40, "{text}");
+    // What was not searched is said even in the shortest answer.
+    let text = find(json!({ "name": "level", "of": "Machine", "token_budget": 200 }));
+    assert!(text.starts_with("[!] TRUNCATED"), "{text}");
+    assert!(
+        text.contains(
+            "note: files that do not reference src/types.ts::Machine were not searched: call \
+             without `of`"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -4823,8 +4835,9 @@ fn find_usages_linked_to_a_field_need_no_file() {
     let usages = |name, of| find(name, of)["usages"].as_array().unwrap().len();
     assert_eq!(
         find("still", Some("src/types.ts::Machine"))["note"],
-        "2 of the 2 files that reference src/types.ts::Machine could not be read: their \
-         unattributed uses are missing; call without `of` for every use in the repository"
+        "files that do not reference src/types.ts::Machine were not searched: call without `of` \
+         for the uses there; 2 of the 2 files that reference it could not be read: their \
+         unattributed uses are missing"
     );
     assert_eq!(usages("still", Some("src/types.ts::Machine")), 2);
     assert_eq!(usages("still", Some("src/types.ts::Machine::still")), 2);
@@ -5110,7 +5123,8 @@ fn explore_points_to_find_usages_for_members() {
     assert!(ok, "{text}");
     assert!(
         text.contains("seeds: src/types.ts::Machine::still")
-            && text.contains("read_by ← src/use.ts::isFixed (inferred)"),
+            && text.contains("read_by ← src/use.ts::isFixed (inferred)")
+            && !text.contains("low_confidence"),
         "{text}"
     );
     // A question naming nothing used anywhere gets no pointer.

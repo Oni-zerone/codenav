@@ -29,6 +29,9 @@ const SEARCHED: &str = "JS/TS, Python and Rust files";
 /// How to keep only the uses of one declaration, suggested while `of` is not given.
 const NARROW: &str = ", or pass `of` to narrow";
 
+/// What `of` leaves unsearched (said of some files), and how to search it.
+const NOT_SEARCHED: &str = "were not searched: call without `of` for the uses there";
+
 /// How to get a shorter answer when it is cut to the token budget: fewer groups, or
 /// only the uses of one declaration while `of` is not given.
 pub fn shorter_hint(of_given: bool) -> &'static str {
@@ -379,28 +382,27 @@ fn linked(g: &Graph, root: &Path, name: &str, of: usize, fields: &[usize]) -> Fo
     }
 }
 
-/// What the uses linked to a field of `owner` leave out: `unattributed` is whether some
-/// have no known owner, `others` how many belong to other owners.
+/// What the uses linked to a field of `owner` leave out, the files not searched first:
+/// `unattributed` is whether some uses have no known owner, `others` how many belong to
+/// other owners.
 fn linked_note(owner: &str, unattributed: bool, others: usize, scan: &Scan) -> String {
-    let mut notes = Vec::new();
-    if unattributed {
-        notes.push(format!(
-            "`unattributed` has the uses with no known owner in the files that reference {owner}, some may be of this field"
-        ));
-    }
-    if others > 0 {
-        let uses = if others == 1 { "use" } else { "uses" };
-        notes.push(format!(
-            "{others} {uses} in those files left out, of other owners"
-        ));
-    }
+    let mut notes = vec![format!(
+        "files that do not reference {owner} {NOT_SEARCHED}"
+    )];
     if scan.unread > 0 {
         notes.push(format!(
-            "{} of the {} files that reference {owner} could not be read: their unattributed uses are missing",
+            "{} of the {} files that reference it could not be read: their unattributed uses are missing",
             scan.unread, scan.files
         ));
     }
-    notes.push("call without `of` for every use in the repository".to_string());
+    if unattributed {
+        notes
+            .push("`unattributed` uses have no known owner, some may be of this field".to_string());
+    }
+    if others > 0 {
+        let uses = if others == 1 { "use" } else { "uses" };
+        notes.push(format!("{others} {uses} of other owners left out"));
+    }
     notes.join("; ")
 }
 
@@ -603,10 +605,10 @@ fn search_note(g: &Graph, name: &str, of: Option<usize>, nothing: bool) -> Optio
             "the fields of {id} are not in the graph, and only {SEARCHED} are searched: use grep"
         ),
         _ if nothing => format!(
-            "\"{name}\" is not used as a member, key or string in {id} or the files that reference it"
+            "\"{name}\" is not used as a member, key or string in {id} or the files that reference it; the other files {NOT_SEARCHED}"
         ),
         _ => format!(
-            "\"{name}\" is not a field of {id} in the graph: these are uses of the name in the files that reference it"
+            "\"{name}\" is not a field of {id} in the graph: these are uses of the name in the files that reference it; the other files {NOT_SEARCHED}"
         ),
     })
 }

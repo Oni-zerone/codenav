@@ -80,6 +80,31 @@ const RELATION_WORDS: &[&str] = &[
     "collegati",
 ];
 
+/// Words saying what is done with a field, or that it is one. Unlike `RELATION_WORDS` they
+/// are searched, as code is often named so (`readConfig`), but a question that found its
+/// field need not match them (`terms_to_cover`).
+const FIELD_WORDS: &[&str] = &[
+    "read",
+    "reads",
+    "write",
+    "writes",
+    "written",
+    "set",
+    "sets",
+    "field",
+    "fields",
+    "key",
+    "keys",
+    "property",
+    "properties",
+    "legge",
+    "scrive",
+    "campo",
+    "campi",
+    "chiave",
+    "chiavi",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Bfs,
@@ -650,10 +675,12 @@ fn pick_seeds(
         ));
     }
     let weighted = 2 * literal_terms + (covered_terms - literal_terms);
-    if unanchored || weighted < symbol_terms.len() {
-        let missing: Vec<&str> = (0..symbol_terms.len())
+    let to_cover = terms_to_cover(g, &symbol_terms, scores, &seeds, &covered);
+    if unanchored || weighted < to_cover.len() {
+        let missing: Vec<&str> = to_cover
+            .iter()
             .filter(|t| !covered.contains(t))
-            .map(|t| symbol_terms[t].as_str())
+            .map(|&t| symbol_terms[t].as_str())
             .collect();
         notes.insert(
             0,
@@ -661,12 +688,36 @@ fn pick_seeds(
                 "low_confidence: true: only {covered_terms} of {} terms match code names or docs \
                  (unmatched: {}); the starting points may be unrelated. Try search_symbols, \
                  other words, or explicit seeds",
-                symbol_terms.len(),
+                to_cover.len(),
                 missing.join(", ")
             ),
         );
     }
     Ok((seeds, notes))
+}
+
+/// The terms the `seeds` should match for the answer to be trusted: all of them, except the
+/// `FIELD_WORDS` nothing matches when the question found the field it is about. Such a word
+/// that names a symbol is always among the `covered` ones: fields are seeds only after the
+/// best symbol of every term.
+fn terms_to_cover(
+    g: &Graph,
+    terms: &[String],
+    scores: &Scores,
+    seeds: &[usize],
+    covered: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let field_word = |t: usize| FIELD_WORDS.contains(&terms[t].as_str());
+    // A field matching only one of those words (`key`) is the one asked about only if the
+    // question has no other term.
+    let only_field_words = (0..terms.len()).all(field_word);
+    let field_found = seeds.iter().any(|&s| {
+        g.is_field(s)
+            && (only_field_words || scores.strong_terms[s].iter().any(|&t| !field_word(t)))
+    });
+    (0..terms.len())
+        .filter(|&t| covered.contains(&t) || !field_found || !field_word(t))
+        .collect()
 }
 
 fn explicit_seeds(g: &Graph, values: &[&str]) -> Result<(Vec<usize>, Vec<String>)> {
@@ -962,11 +1013,7 @@ mod tests {
             (still.fields, &still.best_by_term[..]),
             (vec![1], &[None][..])
         );
-        let question = "who reads the still field";
-        let terms = query_terms(question);
-        let all = score_nodes(&g, &symbol_terms(&terms), &HashSet::new(), None);
-        let (seeds, _) = pick_seeds(&g, question, &terms, &all).unwrap();
-        assert_eq!(seeds, [1]);
+        assert_eq!(seeds_and_notes(&g, "who reads the still field").0, [1]);
 
         let total = scores(&g, "total");
         assert_eq!(
@@ -974,6 +1021,58 @@ mod tests {
             (vec![], &[Some(3)][..])
         );
         assert!(total.total[4] < total.total[3]);
+    }
+
+    /// What `question` starts from, and the notes on it.
+    fn seeds_and_notes(g: &Graph, question: &str) -> (Vec<usize>, String) {
+        let terms = query_terms(question);
+        let scores = score_nodes(g, &symbol_terms(&terms), &HashSet::new(), None);
+        let (seeds, notes) = pick_seeds(g, question, &terms, &scores).unwrap();
+        (seeds, notes.join("\n"))
+    }
+
+    #[test]
+    fn words_about_fields_need_no_match_once_the_field_is_found() {
+        use SymKind::{Class, Field, Function, Interface};
+        let machine = [
+            ("Machine", Interface),
+            ("Machine::still", Field),
+            ("Machine::key", Field),
+        ];
+        let g = graph(&machine);
+        for question in [
+            "who reads the still field",
+            "what sets or writes the still property",
+            "chi legge il campo still",
+            // `key` is the field here, not a word about it.
+            "who reads the key field",
+        ] {
+            let (seeds, notes) = seeds_and_notes(&g, question);
+            assert!(g.is_field(seeds[0]), "{question}: {seeds:?}");
+            assert_eq!(notes, "", "{question}");
+        }
+
+        // The words that do not describe the field still count.
+        let (_, notes) = seeds_and_notes(&g, "who reads the still field of the warp drive");
+        assert!(
+            notes.contains("only 1 of 3 terms") && notes.contains("(unmatched: warp, drive)"),
+            "{notes}"
+        );
+        // `key` describes what is looked for, and the field called so is not it.
+        let (seeds, notes) = seeds_and_notes(&g, "who reads the warp key");
+        assert_eq!(seeds, [2]);
+        assert!(notes.contains("(unmatched: reads, warp)"), "{notes}");
+        // No field found: every word counts.
+        let g = graph(&[("warp", Function), ("Machine::still", Field)]);
+        let (_, notes) = seeds_and_notes(&g, "who reads the warp field");
+        assert!(notes.contains("(unmatched: reads, field)"), "{notes}");
+
+        // A word that is also the name of a symbol is a term like the others.
+        let g = graph(&[&machine[..], &[("Property", Class)]].concat());
+        let (seeds, notes) =
+            seeds_and_notes(&g, "who reads the still property of the warp flux drive");
+        assert_eq!(seeds, [3, 1]);
+        assert!(notes.contains("only 2 of 5 terms"), "{notes}");
     }
 
     #[test]

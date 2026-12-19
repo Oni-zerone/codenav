@@ -153,7 +153,8 @@ it with other tools, `codenav export` prints it as JSON. Indexes from earlier ve
 binary since format v4) are read as they are and rewritten in the new format by the next save.
 `codenav tool` checks for sources newer than the index and re-indexes if there are any;
 `--no-refresh` (or the `CODENAV_NO_REFRESH` variable) skips the check, which helps scripts making
-many calls in a row.
+many calls in a row. Even then, an index written by an earlier version is rebuilt, once, if the way
+codenav analyzes the code has changed since.
 
 `serve` starts right away from the saved index and, while it runs, keeps it up to date by itself
 (turn it off with `--no-refresh`): a background thread checks every few seconds whether the
@@ -216,7 +217,7 @@ codenav tool find_usages '{"name":"still","of":"Machine"}'
 
 name: still
 of: src/types.ts::Machine
-note: `unattributed` has the uses with no known owner in the files that reference src/types.ts::Machine, some may be of this field; 1 use in those files left out, of other owners; call without `of` for every use in the repository
+note: files that do not reference src/types.ts::Machine were not searched: call without `of` for the uses there; `unattributed` uses have no known owner, some may be of this field; 1 use of other owners left out
 usages:
   - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred
   - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred
