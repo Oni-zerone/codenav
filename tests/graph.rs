@@ -4333,7 +4333,7 @@ fn find_usages_of_an_owner_lists_the_uses_linked_to_its_field() {
         format!(
             "name: still\n\
              of: {of}\n\
-             note: other uses of \"still\" may exist, not linked to this field: call without `of` to list them\n\
+             note: call without `of` for every use in the repository\n\
              usages:\n  \
                - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred\n  \
                - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred\n\
@@ -4719,15 +4719,113 @@ fn find_usages_says_when_the_language_has_no_fields() {
 }
 
 #[test]
-fn find_usages_of_a_field_opens_no_file() {
+fn find_usages_of_a_field_lists_apart_those_with_no_known_owner() {
+    let guesses: String = (0..40)
+        .map(|i| format!("export function guess{i}(v: any) {{ return v.level; }}\n"))
+        .collect();
+    let repo = TempRepo::new(
+        "usages-unattributed",
+        &[
+            (
+                "src/types.ts",
+                "export interface Machine {\n  still: boolean;\n  level: number;\n  theme: {\n    \
+                 ink: string;\n  };\n}\n\
+                 export interface Pose {\n  still: boolean;\n}\n"
+                    .into(),
+            ),
+            (
+                "src/use.ts",
+                "import { Machine, Pose } from \"./types\";\n\
+                 export function fixed(m: Machine) {\n  return m.still;\n}\n\
+                 export function posed(p: Pose) {\n  return p.still && !p.still;\n}\n\
+                 export function guess(v: any) {\n  v.still();\n  return v.still || pick(v, \"still\") ||\n    \
+                 v.still || v.ink;\n}\n\
+                 export function pick(v: any, key: string) { return v[key]; }\n"
+                    .into(),
+            ),
+            // Nothing here comes from the file of the types.
+            (
+                "src/apart.ts",
+                "export function apart(v: any) { return v.still; }\n".into(),
+            ),
+            (
+                "src/many.ts",
+                format!(
+                    "import {{ Machine }} from \"./types\";\n{guesses}\
+                     export function first(m: Machine) {{ return m.level; }}\n"
+                ),
+            ),
+        ],
+    );
+    let find = |args: Value| {
+        let (ok, text) = tool_text_in(&repo.0, "find_usages", args);
+        assert!(ok, "{text}");
+        text
+    };
+    let expected = |of: &str| {
+        format!(
+            "name: still\n\
+             of: {of}\n\
+             note: `unattributed` has the uses with no known owner in the files that reference \
+             src/types.ts::Machine, some may be of this field; 1 use in those files left out, of \
+             other owners; call without `of` for every use in the repository\n\
+             usages:\n  \
+               - in: src/use.ts::fixed; kind: read; lines: 3; confidence: inferred\n\
+             declared_in:\n  \
+               - in: src/types.ts::Machine; lines: 2\n\
+             unattributed:\n  \
+               - in: src/use.ts::guess; kind: call; lines: 9\n  \
+               - in: src/use.ts::guess; kind: read; lines: 10, 11\n  \
+               - in: src/use.ts::guess; kind: string; lines: 10\n"
+        )
+    };
+    let machine = "src/types.ts::Machine";
+    let still = "src/types.ts::Machine::still";
+    assert_eq!(
+        find(json!({ "name": "still", "of": machine })),
+        expected(machine)
+    );
+    // What references the owner may use the field.
+    assert_eq!(find(json!({ "of": still })), expected(still));
+    let ink = find(json!({ "of": "src/types.ts::Machine::theme::ink" }));
+    assert!(
+        ink.contains("unattributed:\n  - in: src/use.ts::guess; kind: read; lines: 11\n"),
+        "{ink}"
+    );
+
+    // `limit` holds for each section, and a cut answer loses the unattributed uses first.
+    let level = json!({ "name": "level", "of": "Machine", "limit": 3 });
+    let text = find(level);
+    assert!(
+        text.contains("; showing 3 of 40 unattributed groups: raise limit for more"),
+        "{text}"
+    );
+    assert_eq!(text.matches("many.ts::guess").count(), 3, "{text}");
+    let text = find(json!({ "name": "level", "of": "Machine", "token_budget": 300 }));
+    let notice = text.lines().next().unwrap();
+    assert!(notice.contains("unattributed"), "{text}");
+    assert!(
+        text.contains("src/many.ts::first") && text.contains("declared_in:"),
+        "{text}"
+    );
+    assert!(text.matches("many.ts::guess").count() < 40, "{text}");
+}
+
+#[test]
+fn find_usages_linked_to_a_field_need_no_file() {
     let repo = usages_repo("usages-no-files");
     let (graph, _) = codenav::indexer::index_with(&repo.0, &Default::default()).unwrap();
     std::fs::remove_dir_all(repo.0.join("src")).unwrap();
-    let usages = |name: &str, of: Option<&str>| {
+    let find = |name: &str, of: Option<&str>| {
         let of = of.map(|id| graph.by_id[id]);
-        let v = codenav::usages::find_usages(&graph, &repo.0, name, of, 100);
-        v["usages"].as_array().unwrap().len()
+        codenav::usages::find_usages(&graph, &repo.0, name, of, 100)
     };
+    let usages = |name, of| find(name, of)["usages"].as_array().unwrap().len();
+    assert_eq!(
+        find("still", Some("src/types.ts::Machine"))["note"],
+        "2 of the 2 files that reference src/types.ts::Machine could not be read: their \
+         unattributed uses are missing; call without `of` for every use in the repository"
+    );
     assert_eq!(usages("still", Some("src/types.ts::Machine")), 2);
     assert_eq!(usages("still", Some("src/types.ts::Machine::still")), 2);
     assert_eq!(usages("pullup_bar", Some("src/types.ts::SHEETS")), 1);

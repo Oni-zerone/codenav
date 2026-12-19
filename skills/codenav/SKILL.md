@@ -121,9 +121,10 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   it with `read_code`.
 - **Members instead of grep.** For a field, key or string, call `find_usages` rather than
   grep followed by reading the files: each use comes with its enclosing symbol, `kind` and lines.
-  - With `of` (`Machine`, or the field `src/types.ts::Machine::still`): the uses linked to that
-    field. They are only those whose code names the owner, so before renaming or removing a field
-    repeat the call without `of`.
+  - With `of` (`Machine`, or the field `src/types.ts::Machine::still`): `usages` are linked to that
+    field; `unattributed` are uses of the name with no known owner in the files that reference it:
+    before renaming or removing the field, check them with `read_code` (a cut answer loses them
+    first: raise `token_budget`).
   - Without `of`: every use of the name, whatever declares it, strings included; `of` in a use says
     whose field it is, when known. For a common name (`id`, `status`) start with `of`.
   - `impact_analysis` on the field's id instead tells what breaks: also who calls the code using it.

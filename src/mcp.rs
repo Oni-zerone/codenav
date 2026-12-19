@@ -34,8 +34,8 @@ edges are contains, imports, calls, inherits, references, and reads and writes o
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
-For who uses a field, key or string call find_usages: with `of` (its owner) the uses linked to that field, which \
-are only those where the code names the owner; without, every use of the name. \
+For who uses a field, key or string call find_usages: with `of` (its owner) the uses linked to that field, then \
+as `unattributed` those that may be of it (no known owner); without, every use of the name. \
 An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
 saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
@@ -496,9 +496,9 @@ impl Server {
         if name == "list_projects" {
             return Ok(json!({ "projects": self.list_projects() }));
         }
-        // diff_impact and find_usages (unless the graph alone answers) match lines of the
-        // current files to the graph's: it must reflect them. Other tools answer from the
-        // latest graph, refreshed in the background.
+        // diff_impact and find_usages match lines of the current files to the graph's: it
+        // must reflect them. Other tools answer from the latest graph, refreshed in the
+        // background.
         if matches!(name, "diff_impact" | "find_usages") {
             self.cur.live.refresh()?;
         }
@@ -1254,11 +1254,11 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_usages",
-            "description": "Who reads or writes a field, or where a key or string is used, by enclosing symbol with kind and lines; then declared_in lists what declares it. Use it instead of grep. With `of` (the type or constant declaring the field): the uses the graph links to that field, read or write, with their confidence when not exact. Without: every use of the name in JS/TS, Python and Rust files, whatever declares it (accesses `x.name` and `x[\"name\"]`, object, dict and struct literal keys, destructuring, keyword arguments, JSX attributes, strings equal to it), with `of` when the graph knows the owner. For what breaks if a field changes, see impact_analysis.",
+            "description": "Who reads or writes a field, or where a key or string is used, by enclosing symbol with kind and lines; then declared_in lists what declares it. Use it instead of grep. With `of` (the type or constant declaring the field): the uses the graph links to that field, read or write, with their confidence when not exact; then, as unattributed, the uses with no known owner in the files that reference it, to check before renaming or removing the field. Without: every use of the name in JS/TS, Python and Rust files, whatever declares it (accesses `x.name` and `x[\"name\"]`, object, dict and struct literal keys, destructuring, keyword arguments, JSX attributes, strings equal to it), with `of` when the graph knows the owner. For what breaks if a field changes, see impact_analysis.",
             "inputSchema": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`. Not needed when `of` is a field." },
                 "of": { "type": "string", "description": "Owner (id or unique name), e.g. `Machine`, or the field itself, `src/types.ts::Machine::still`. If the name is not one of its fields, the uses in the files that reference it are listed, with a note." },
-                "limit": { "type": "integer", "description": "Usage groups, and declaring symbols, listed (default 100)." }
+                "limit": { "type": "integer", "description": "Usage groups, declaring symbols and unattributed groups listed, each (default 100)." }
             } }
         },
         {

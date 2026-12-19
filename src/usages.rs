@@ -1,16 +1,18 @@
 //! `find_usages`: where a name is used as a member or key, grouped by the symbol around
 //! each use.
 //!
-//! The uses of one field, when its owner is given, are the `reads` and `writes` edges to
-//! it: no file is opened. Otherwise the answer is lexical: the files containing the name
-//! are parsed (`extract::member_uses`), with no type resolution, each use (field accesses,
-//! object, dict and struct literal keys, destructuring, keyword arguments, string literals
-//! equal to the name) is attached to the graph's symbols by line, and the edges tell whose
-//! field it is, when they do.
+//! The answer is lexical: the files containing the name are parsed
+//! (`extract::member_uses`), with no type resolution, each use (field accesses, object,
+//! dict and struct literal keys, destructuring, keyword arguments, string literals equal to
+//! the name) is attached to the graph's symbols by line, and the `reads` and `writes` edges
+//! tell whose field it is, when they do.
+//!
+//! When the owner of a field is given, its uses come from those edges alone, and the files
+//! referencing it are searched for the uses with no edge at all, which may be its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -44,25 +46,42 @@ struct FileUses {
     uses: Vec<MemberUse>,
 }
 
+/// What a search in the files found.
+struct Scan {
+    /// In path order.
+    found: Vec<FileUses>,
+    /// How many files it could not read, of how many.
+    unread: usize,
+    files: usize,
+}
+
 /// The uses of `name` as a member or key in the indexed files (only `files`, file nodes,
-/// when given), in path order.
-fn scan(g: &Graph, root: &Path, name: &str, files: Option<&HashSet<usize>>) -> Vec<FileUses> {
-    let mut found: Vec<FileUses> = searchable_files(g, files)
+/// when given).
+fn scan(g: &Graph, root: &Path, name: &str, files: Option<&HashSet<usize>>) -> Scan {
+    let files = searchable_files(g, files);
+    let read: Vec<io::Result<FileUses>> = files
         .par_iter()
-        .filter_map(|&(file, lang)| {
+        .map(|&(file, lang)| {
             let uses = uses_in(root, &g.nodes[file].file, lang, name)?;
-            Some(FileUses { file, lang, uses })
+            Ok(FileUses { file, lang, uses })
         })
         .collect();
+    let mut found: Vec<FileUses> = read.into_iter().flatten().collect();
+    let unread = files.len() - found.len();
+    found.retain(|f| !f.uses.is_empty());
     found.sort_by(|a, b| g.nodes[a.file].file.cmp(&g.nodes[b.file].file));
-    found
+    Scan {
+        found,
+        unread,
+        files: files.len(),
+    }
 }
 
 /// Whether `name` is used as a member, key or string literal anywhere in the repository.
 pub fn occurs(g: &Graph, root: &Path, name: &str) -> bool {
-    searchable_files(g, None)
-        .par_iter()
-        .any(|&(f, lang)| uses_in(root, &g.nodes[f].file, lang, name).is_some())
+    searchable_files(g, None).par_iter().any(|&(f, lang)| {
+        uses_in(root, &g.nodes[f].file, lang, name).is_ok_and(|uses| !uses.is_empty())
+    })
 }
 
 /// For a tool that found no symbol: which of `names` are used as members, keys or strings,
@@ -98,16 +117,16 @@ fn searchable_files(g: &Graph, only: Option<&HashSet<usize>>) -> Vec<(usize, Lan
         .collect()
 }
 
-/// The uses of `name` in one file; `None` when there are none (or it cannot be read).
-fn uses_in(root: &Path, path: &str, lang: Lang, name: &str) -> Option<Vec<MemberUse>> {
-    let source = fs::read(root.join(path)).ok()?;
+/// The uses of `name` in one file, if it can be read.
+fn uses_in(root: &Path, path: &str, lang: Lang, name: &str) -> io::Result<Vec<MemberUse>> {
+    let source = fs::read(root.join(path))?;
     // Most files do not contain the name at all: skip them before parsing.
     if !String::from_utf8_lossy(&source).contains(name) {
-        return None;
+        return Ok(Vec::new());
     }
-    let tree = extract::parse(path, lang, &source).ok()?;
-    let uses = extract::member_uses(&tree, lang, &source, Some(name)).ok()?;
-    (!uses.is_empty()).then_some(uses)
+    let uses = extract::parse(path, lang, &source)
+        .and_then(|tree| extract::member_uses(&tree, lang, &source, Some(name)));
+    Ok(uses.unwrap_or_default())
 }
 
 /// Symbols nested in `owner` (itself included); for a file, every symbol in it.
@@ -234,20 +253,17 @@ impl<'g> Accesses<'g> {
         links
     }
 
-    /// The links of a use found by the scan in the symbol `node` of `file`. The edges start
-    /// from the symbol around the byte of the use, `node` is the one around its line: when
-    /// they differ, any edge of that line will do.
-    fn links_of(&self, g: &Graph, file: usize, node: usize, u: &MemberUse) -> Vec<Link> {
-        let file = &g.nodes[file];
-        let edges = file
-            .lang
-            .and_then(|lang| access_kind(u.kind, lang))
-            .and_then(|kind| self.at.get(&(file.file.as_str(), u.line, kind)));
+    /// The edges of a use found by the scan in the symbol `node` of a file. They start from
+    /// the symbol around the byte of the use, `node` is the one around its line: when the
+    /// two differ, any edge of that line will do.
+    fn edges_of(&self, g: &Graph, f: &FileUses, node: usize, u: &MemberUse) -> Vec<&'g Edge> {
+        let edges = access_kind(u.kind, f.lang)
+            .and_then(|kind| self.at.get(&(g.nodes[f.file].file.as_str(), u.line, kind)));
         let Some(edges) = edges else {
             return Vec::new();
         };
         let own: Vec<&Edge> = edges.iter().copied().filter(|e| e.from == node).collect();
-        self.links(if own.is_empty() { edges } else { &own })
+        if own.is_empty() { edges.clone() } else { own }
     }
 }
 
@@ -324,11 +340,72 @@ impl Groups {
 struct Found {
     usages: Vec<Group>,
     declared: Vec<Group>,
+    /// With `of`: the uses in the files that reference it with no known owner.
+    unattributed: Vec<Group>,
     note: Option<String>,
 }
 
-/// The uses and declarations of `fields`, all called `name`, from the graph alone.
-fn linked(g: &Graph, name: &str, fields: &[usize]) -> Found {
+/// The uses and declarations of `fields`, the ones of `of` called `name`, from the graph;
+/// then, from the files, the uses that the graph does not link to any field.
+fn linked(g: &Graph, root: &Path, name: &str, of: usize, fields: &[usize]) -> Found {
+    let (usages, declared) = from_edges(g, fields);
+    // What references the owner may use the field, whichever of its fields is asked for.
+    let owner = if g.is_field(of) {
+        g.field_owner(of)
+    } else {
+        of
+    };
+    let files = files_referencing(g, &subtree(g, owner));
+    let scan = scan(g, root, name, Some(&files));
+    let (mut unattributed, mut others) = (Groups::default(), Groups::default());
+    for u in place(g, name, &scan.found).uses {
+        if u.edges.is_empty() {
+            unattributed.add(u.node, u.kind, None, u.line);
+        } else if !u.edges.iter().any(|e| fields.contains(&e.to)) {
+            others.add(u.node, u.kind, None, u.line);
+        }
+    }
+    let others = others.list.iter().map(|u| u.lines.len()).sum();
+    Found {
+        usages,
+        declared,
+        note: Some(linked_note(
+            &g.nodes[owner].id,
+            !unattributed.list.is_empty(),
+            others,
+            &scan,
+        )),
+        unattributed: unattributed.list,
+    }
+}
+
+/// What the uses linked to a field of `owner` leave out: `unattributed` is whether some
+/// have no known owner, `others` how many belong to other owners.
+fn linked_note(owner: &str, unattributed: bool, others: usize, scan: &Scan) -> String {
+    let mut notes = Vec::new();
+    if unattributed {
+        notes.push(format!(
+            "`unattributed` has the uses with no known owner in the files that reference {owner}, some may be of this field"
+        ));
+    }
+    if others > 0 {
+        let uses = if others == 1 { "use" } else { "uses" };
+        notes.push(format!(
+            "{others} {uses} in those files left out, of other owners"
+        ));
+    }
+    if scan.unread > 0 {
+        notes.push(format!(
+            "{} of the {} files that reference {owner} could not be read: their unattributed uses are missing",
+            scan.unread, scan.files
+        ));
+    }
+    notes.push("call without `of` for every use in the repository".to_string());
+    notes.join("; ")
+}
+
+/// The uses and declarations of `fields`, from the graph alone.
+fn from_edges(g: &Graph, fields: &[usize]) -> (Vec<Group>, Vec<Group>) {
     let accesses = Accesses::to(g, fields);
     let owners: HashSet<&String> = accesses.owners.values().collect();
     let mut usages = Groups::default();
@@ -352,13 +429,7 @@ fn linked(g: &Graph, name: &str, fields: &[usize]) -> Found {
         let field = &g.nodes[f];
         declared.add(field.parent.unwrap_or(f), "declaration", None, field.line);
     }
-    Found {
-        usages: usages.list,
-        declared: declared.list,
-        note: Some(format!(
-            "other uses of \"{name}\" may exist, not linked to this field: call without `of` to list them"
-        )),
-    }
+    (usages.list, declared.list)
 }
 
 /// The uses and declarations of `name` read from the files: with `of`, only those that
@@ -366,20 +437,54 @@ fn linked(g: &Graph, name: &str, fields: &[usize]) -> Found {
 fn search(g: &Graph, root: &Path, name: &str, of: Option<usize>) -> Found {
     let owner = of.map(|o| subtree(g, o));
     let files = owner.as_ref().map(|o| files_referencing(g, o));
-    let found = scan(g, root, name, files.as_ref());
-    let (usages, mut declared) = group(g, name, &found);
+    let scan = scan(g, root, name, files.as_ref());
+    let Placed {
+        uses,
+        mut declared,
+        accesses,
+    } = place(g, name, &scan.found);
+    let mut usages = Groups::default();
+    for u in uses {
+        let links = accesses.links(&u.edges);
+        if links.is_empty() {
+            usages.add(u.node, u.kind, None, u.line);
+        }
+        for link in links {
+            usages.add(u.node, u.kind, Some(link), u.line);
+        }
+    }
+    let usages = usages.list;
     declared.retain(|d| owner.as_ref().is_none_or(|o| o.contains(&d.node)));
     let nothing = usages.is_empty() && declared.is_empty();
     Found {
         note: search_note(g, name, of, nothing),
         usages,
         declared,
+        unattributed: Vec::new(),
     }
 }
 
-/// The uses found, grouped by the innermost symbol around them, kind and owner, in file
-/// and line order; then the declarations.
-fn group(g: &Graph, name: &str, found: &[FileUses]) -> (Vec<Group>, Vec<Group>) {
+/// A use found in a file.
+struct PlacedUse<'g> {
+    /// The innermost symbol around it, or the file.
+    node: usize,
+    kind: &'static str,
+    line: u32,
+    /// Those telling whose field it is.
+    edges: Vec<&'g Edge>,
+}
+
+/// What a scan found, put in the graph.
+struct Placed<'g> {
+    /// In file and line order.
+    uses: Vec<PlacedUse<'g>>,
+    declared: Vec<Group>,
+    /// Those to every field with the name searched.
+    accesses: Accesses<'g>,
+}
+
+/// Puts the uses and declarations of `name` in the symbols around them.
+fn place<'g>(g: &'g Graph, name: &str, found: &[FileUses]) -> Placed<'g> {
     let files: HashSet<&str> = found
         .iter()
         .map(|f| g.nodes[f.file].file.as_str())
@@ -398,7 +503,7 @@ fn group(g: &Graph, name: &str, found: &[FileUses]) -> (Vec<Group>, Vec<Group>) 
         }
     }
     let accesses = Accesses::to(g, &fields);
-    let mut usages = Groups::default();
+    let mut uses = Vec::new();
     let mut declared = Groups::default();
     for f in found {
         let file_syms = syms
@@ -411,36 +516,41 @@ fn group(g: &Graph, name: &str, found: &[FileUses]) -> (Vec<Group>, Vec<Group>) 
                 declared.add(node, kind, None, u.line);
                 continue;
             }
-            let links = accesses.links_of(g, f.file, node, u);
-            if links.is_empty() {
-                usages.add(node, kind, None, u.line);
-            }
-            for link in links {
-                usages.add(node, kind, Some(link), u.line);
-            }
+            uses.push(PlacedUse {
+                node,
+                kind,
+                line: u.line,
+                edges: accesses.edges_of(g, f, node, u),
+            });
         }
     }
-    (usages.list, declared.list)
+    Placed {
+        uses,
+        declared: declared.list,
+        accesses,
+    }
 }
 
 /// `find_usages`: where `name` is used as a member or key, grouped by symbol. With `of`,
-/// the uses the graph links to that field, or to the field called `name` of that node;
-/// when there is none, those found in the files that reference it.
-/// `usages` come before `declared_in`, so that a cut answer drops declarations first: a
-/// name many types declare (`id`) would otherwise leave no room for its uses.
+/// the uses the graph links to that field, or to the field called `name` of that node,
+/// and apart those that may be of it; when there is no such field, those found in the files
+/// that reference the node.
+/// The sections go from the most to the least useful, as a cut answer drops the last ones
+/// first: the declarations of a common name (`id`) would leave no room for its uses.
 pub fn find_usages(g: &Graph, root: &Path, name: &str, of: Option<usize>, limit: usize) -> Value {
-    let fields = of.map_or_else(Vec::new, |o| fields_of(g, o, name));
-    let found = if fields.is_empty() {
-        search(g, root, name, of)
-    } else {
-        linked(g, name, &fields)
+    let field = of
+        .map(|o| (o, fields_of(g, o, name)))
+        .filter(|(_, fields)| !fields.is_empty());
+    let found = match field {
+        Some((of, fields)) => linked(g, root, name, of, &fields),
+        None => search(g, root, name, of),
     };
 
     let mut out = json!({ "name": name });
     if let Some(o) = of {
         out["of"] = json!(g.nodes[o].id);
     }
-    let cut = limit_note(found.usages.len(), found.declared.len(), of, limit);
+    let cut = limit_note(&found, of, limit);
     let notes: Vec<String> = found.note.into_iter().chain(cut).collect();
     if !notes.is_empty() {
         out["note"] = json!(notes.join("; "));
@@ -451,6 +561,9 @@ pub fn find_usages(g: &Graph, root: &Path, name: &str, of: Option<usize>, limit:
     out["usages"] = json!(shown(&found.usages, usage));
     if !found.declared.is_empty() {
         out["declared_in"] = json!(shown(&found.declared, declaration));
+    }
+    if !found.unattributed.is_empty() {
+        out["unattributed"] = json!(shown(&found.unattributed, usage));
     }
     out
 }
@@ -499,9 +612,15 @@ fn search_note(g: &Graph, name: &str, of: Option<usize>, nothing: bool) -> Optio
 }
 
 /// What `limit` leaves out, if anything.
-fn limit_note(used: usize, declared: usize, of: Option<usize>, limit: usize) -> Option<String> {
-    let shown: Vec<String> = [(used, "usage groups"), (declared, "declaring symbols")]
+fn limit_note(found: &Found, of: Option<usize>, limit: usize) -> Option<String> {
+    let sections = [
+        (&found.usages, "usage groups"),
+        (&found.declared, "declaring symbols"),
+        (&found.unattributed, "unattributed groups"),
+    ];
+    let shown: Vec<String> = sections
         .into_iter()
+        .map(|(groups, what)| (groups.len(), what))
         .filter(|&(n, _)| n > limit)
         .map(|(n, what)| format!("{limit} of {n} {what}"))
         .collect();
