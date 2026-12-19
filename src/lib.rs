@@ -26,12 +26,18 @@ pub mod live;
 #[cfg(feature = "indexer")]
 pub mod mcp;
 #[cfg(feature = "indexer")]
+pub mod members;
+#[cfg(feature = "indexer")]
 pub mod output;
+#[cfg(feature = "indexer")]
+mod python_scopes;
 #[cfg(feature = "indexer")]
 pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;
 #[cfg(feature = "indexer")]
 pub mod tests_for;
+#[cfg(feature = "indexer")]
+pub mod usages;
 #[cfg(feature = "indexer")]
 pub mod vcs;

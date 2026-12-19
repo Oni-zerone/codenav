@@ -1,15 +1,17 @@
 //! Per-file extraction: parses a source file with tree-sitter and turns query matches
-//! into raw facts (definitions, impl blocks, references, imports). No cross-file
+//! into raw facts (definitions, impl blocks, references, imports, members). No cross-file
 //! resolution happens here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
 use crate::lang::Lang;
+use crate::members::{Members, members_of};
+use crate::python_scopes::PythonScopes;
 
 #[derive(Debug, Clone)]
 pub struct Def {
@@ -86,26 +88,95 @@ pub struct FileFacts {
     /// JS/TS: the file has an `import` statement or CommonJS exports: a module, not a
     /// plain script (whose top-level definitions are globals).
     pub is_module: bool,
-    /// JS/TS: names bound by `import { a } from 'p'` / `import a from 'p'`, with `p`.
+    /// Names bound by `import { a } from 'p'` / `import a from 'p'` (JS/TS) or
+    /// `from p import a` (Python), with `p`; not those given another name (`a as b`).
     pub import_bindings: Vec<(String, String)>,
+    /// Imported names that may be something else than what their source calls so: the
+    /// default import of a JS/TS module, a Python name that the file also binds in another
+    /// way (an assignment, a definition, another import).
+    pub unsure_names: HashSet<String>,
+    /// Fields and constant keys declared, and where names are used as members. Empty for
+    /// languages without a member query.
+    pub members: Members,
+}
+
+/// How a name is used as a member or key (see the member queries in `lang.rs`). The
+/// order is the priority when one name matches several patterns (a dict key is also a
+/// string): the first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberUseKind {
+    /// A field, property or enum member declared in a type, class or enum, or a key of
+    /// the literal a top-level constant is initialised with.
+    Declaration,
+    /// A key in an object, dict or struct literal.
+    Key,
+    /// A key in a destructuring pattern.
+    Pattern,
+    /// A keyword argument or JSX attribute.
+    Argument,
+    Write,
+    Call,
+    Read,
+    /// A string literal equal to the name.
+    Text,
+}
+
+impl MemberUseKind {
+    fn of_capture(capture: &str) -> Option<MemberUseKind> {
+        Some(match capture {
+            "member.field" => MemberUseKind::Declaration,
+            "member.key" => MemberUseKind::Key,
+            "member.pattern" => MemberUseKind::Pattern,
+            "member.argument" => MemberUseKind::Argument,
+            "member.string" => MemberUseKind::Text,
+            _ => return None,
+        })
+    }
+}
+
+/// A use of a name as a member or key: where the name itself is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberUse {
+    pub name: String,
+    pub kind: MemberUseKind,
+    pub byte: usize,
+    pub line: u32,
+}
+
+/// One query per language (`Lang::ALL` order), compiled on first use: a tool call that
+/// parses a few files compiles only their languages' queries. `None`: no query.
+type Compiled = [OnceLock<Option<Result<Query, String>>>; Lang::ALL.len()];
+
+/// `lang`'s query in `cache`, compiled from `source` the first time.
+fn compiled(
+    cache: &'static Compiled,
+    lang: Lang,
+    source: impl FnOnce(Lang) -> Option<String>,
+    what: &str,
+) -> Result<Option<&'static Query>> {
+    let slot = Lang::ALL.iter().position(|&l| l == lang);
+    let slot = &cache[slot.expect("every language is in Lang::ALL")];
+    let query = slot.get_or_init(|| {
+        let source = source(lang)?;
+        Some(Query::new(&lang.grammar(), &source).map_err(|e| format!("{e:?}")))
+    });
+    match query {
+        Some(Ok(q)) => Ok(Some(q)),
+        Some(Err(e)) => Err(anyhow!("invalid {lang:?} {what}: {e}")),
+        None => Ok(None),
+    }
 }
 
 fn query_for(lang: Lang) -> Result<&'static Query> {
-    static QUERIES: OnceLock<HashMap<Lang, Result<Query, String>>> = OnceLock::new();
-    let map = QUERIES.get_or_init(|| {
-        Lang::ALL
-            .iter()
-            .map(|&l| {
-                let q = Query::new(&l.grammar(), &l.query_source()).map_err(|e| format!("{e:?}"));
-                (l, q)
-            })
-            .collect()
-    });
-    match map.get(&lang) {
-        Some(Ok(q)) => Ok(q),
-        Some(Err(e)) => Err(anyhow!("invalid {lang:?} query: {e}")),
-        None => Err(anyhow!("no query for {lang:?}")),
-    }
+    static QUERIES: Compiled = [const { OnceLock::new() }; Lang::ALL.len()];
+    compiled(&QUERIES, lang, |l| Some(l.query_source()), "query")?
+        .ok_or_else(|| anyhow!("no query for {lang:?}"))
+}
+
+/// The member query of `lang`, if it has one.
+fn member_query_for(lang: Lang) -> Result<Option<&'static Query>> {
+    static QUERIES: Compiled = [const { OnceLock::new() }; Lang::ALL.len()];
+    compiled(&QUERIES, lang, Lang::member_query_source, "member query")
 }
 
 /// Validates all built-in queries.
@@ -113,16 +184,217 @@ fn query_for(lang: Lang) -> Result<&'static Query> {
 pub fn check_queries() -> Vec<(Lang, Result<()>)> {
     Lang::ALL
         .iter()
-        .map(|&l| (l, query_for(l).map(|_| ())))
+        .map(|&l| (l, query_for(l).and(member_query_for(l)).map(|_| ())))
         .collect()
 }
 
-pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+pub fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar())?;
-    let tree = parser
+    parser
         .parse(source, None)
-        .with_context(|| format!("failed to parse {path}"))?;
+        .with_context(|| format!("failed to parse {path}"))
+}
+
+/// Where a name is used as a member or key in a file (`tree`, parsed from `source`), in
+/// source order: member accesses, literal and pattern keys, field declarations, keyword
+/// arguments and string literals equal to it. Only uses of `only` when given. Empty for
+/// languages without a member query.
+pub fn member_uses(
+    tree: &Tree,
+    lang: Lang,
+    source: &[u8],
+    only: Option<&str>,
+) -> Result<Vec<MemberUse>> {
+    let nodes = member_nodes(tree, lang, source, only)?;
+    Ok(nodes
+        .into_iter()
+        .map(|m| MemberUse {
+            name: member_name(m.name, source).to_string(),
+            kind: m.kind,
+            byte: m.name.start_byte(),
+            line: m.name.start_position().row as u32 + 1,
+        })
+        .collect())
+}
+
+/// A name used as a member or key, as a node of the tree.
+pub(crate) struct MemberNode<'t> {
+    pub name: Node<'t>,
+    pub kind: MemberUseKind,
+    /// The whole access (`x.name`), when it is parsed as one.
+    pub access: Option<Node<'t>>,
+}
+
+/// The name at a `MemberNode::name`. In a JS/TS string, `"a\tb"`, that is only the first
+/// of the parts its escape sequences split it into: the name is everything between the
+/// quotes, as written.
+pub(crate) fn member_name<'s>(name: Node, source: &'s [u8]) -> &'s str {
+    let closing_quote = matches!(name.kind(), "string_fragment" | "escape_sequence")
+        .then(|| name.parent())
+        .flatten()
+        .filter(|string| string.kind() == "string")
+        .and_then(|string| string.child(string.child_count().saturating_sub(1)));
+    let end = closing_quote.map_or(name.end_byte(), |quote| quote.start_byte());
+    let text = source.get(name.start_byte()..end);
+    text.and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("")
+}
+
+/// The nodes `member_uses` reports, for it and for the members kept in the facts.
+pub(crate) fn member_nodes<'t>(
+    tree: &'t Tree,
+    lang: Lang,
+    source: &[u8],
+    only: Option<&str>,
+) -> Result<Vec<MemberNode<'t>>> {
+    let Some(query) = member_query_for(lang)? else {
+        return Ok(Vec::new());
+    };
+    let names = query.capture_names();
+    let mut uses = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), source);
+    while let Some(m) = matches.next() {
+        let (mut access, mut name, mut kind) = (None, None, None);
+        for c in m.captures() {
+            match names[c.index as usize] {
+                "member.access" => access = Some(c.node),
+                "name" => name = Some(c.node),
+                "member.token" => {
+                    kind = token_access_kind(c.node);
+                    name = Some(c.node);
+                }
+                capture => {
+                    kind = MemberUseKind::of_capture(capture);
+                    name = Some(c.node);
+                }
+            }
+        }
+        let Some(name) = name else {
+            continue;
+        };
+        if only.is_some_and(|o| o != member_name(name, source)) {
+            continue;
+        }
+        let kind = match (access, kind) {
+            (Some(access), _) => access_kind(access),
+            (None, Some(MemberUseKind::Key)) if declares_constant_key(name) => {
+                MemberUseKind::Declaration
+            }
+            (None, Some(kind)) => kind,
+            (None, None) => continue,
+        };
+        uses.push(MemberNode { name, kind, access });
+    }
+    uses.sort_by_key(|u| (u.name.start_byte(), u.kind));
+    uses.dedup_by_key(|u| u.name.start_byte());
+    Ok(uses)
+}
+
+/// Whether a member access (`x.name`, `x["name"]`) is written, called or read.
+fn access_kind(access: Node) -> MemberUseKind {
+    let Some(parent) = access.parent() else {
+        return MemberUseKind::Read;
+    };
+    let is = |field: &str| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|c| c.id() == access.id())
+    };
+    match parent.kind() {
+        "assignment_expression"
+        | "augmented_assignment_expression"
+        | "assignment"
+        | "augmented_assignment"
+        | "compound_assignment_expr"
+            if is("left") =>
+        {
+            MemberUseKind::Write
+        }
+        "update_expression" | "delete_statement" => MemberUseKind::Write,
+        "unary_expression" if parent.child(0).is_some_and(|op| op.kind() == "delete") => {
+            MemberUseKind::Write
+        }
+        "call_expression" | "call" if is("function") => MemberUseKind::Call,
+        _ => MemberUseKind::Read,
+    }
+}
+
+/// An identifier among a macro's tokens (Rust `format!("{}", x.name)`), which are not
+/// parsed as expressions: a member access when it follows a `.`, called when a
+/// parenthesised token tree follows it (after a turbofish, `x.collect::<Vec<_>>()`), read
+/// otherwise. `None`: not after a `.`.
+fn token_access_kind(token: Node) -> Option<MemberUseKind> {
+    token.prev_sibling().filter(|p| p.kind() == ".")?;
+    let called = skip_turbofish(token.next_sibling())
+        .filter(|n| n.kind() == "token_tree")
+        .and_then(|n| n.child(0))
+        .is_some_and(|open| open.kind() == "(");
+    Some(if called {
+        MemberUseKind::Call
+    } else {
+        MemberUseKind::Read
+    })
+}
+
+/// The token after a macro's `::<…>` turbofish starting at `token`, or `token` itself
+/// when no turbofish starts there.
+fn skip_turbofish(token: Option<Node>) -> Option<Node> {
+    let open = token
+        .filter(|t| t.kind() == "::")
+        .and_then(|colons| colons.next_sibling())
+        .filter(|t| t.kind() == "<");
+    let Some(open) = open else { return token };
+    let mut depth = 0usize;
+    let mut cur = Some(open);
+    while let Some(t) = cur {
+        match t.kind() {
+            "<" => depth += 1,
+            ">" => depth = depth.saturating_sub(1),
+            ">>" => depth = depth.saturating_sub(2),
+            _ => {}
+        }
+        cur = t.next_sibling();
+        if depth == 0 {
+            return cur;
+        }
+    }
+    None
+}
+
+/// A key of the literal a top-level constant is initialised with (`const SHEETS = { a: 1 }`,
+/// also `as const`, in JS/TS; `SHEETS = {"a": 1}` in Python), nested keys included: the
+/// constant declares it. A literal given a type (`: T`, `as T`, `satisfies T`) writes the
+/// fields of that type instead.
+fn declares_constant_key(key: Node) -> bool {
+    let mut cur = key.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "pair" | "object" | "dictionary" | "string" | "parenthesized_expression" => {
+                cur = n.parent()
+            }
+            // `x as const` has no type child.
+            "as_expression" if n.named_child_count() == 1 => cur = n.parent(),
+            "variable_declarator" => {
+                return n.child_by_field_name("type").is_none()
+                    && n.parent()
+                        .and_then(|d| d.parent())
+                        .is_some_and(|p| matches!(p.kind(), "program" | "export_statement"));
+            }
+            "assignment" => {
+                return n
+                    .parent()
+                    .and_then(|s| s.parent())
+                    .is_some_and(|p| p.kind() == "module");
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+    let tree = parse(path, lang, source)?;
     let query = query_for(lang)?;
     let names = query.capture_names();
 
@@ -137,10 +409,14 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         has_exports: false,
         is_module: false,
         import_bindings: Vec::new(),
+        unsure_names: HashSet::new(),
+        members: Members::default(),
     };
-    let mut export_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // name -> byte ranges of the functions where a local binding shadows it
-    let mut locals: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut export_names: HashSet<String> = HashSet::new();
+    // Calls and values take a name as bound in the whole function around its binding;
+    // members in its own scope, also outside functions.
+    let mut locals = LocalNames::default();
+    let mut member_locals = LocalNames::default();
     let mut value_refs: Vec<Ref> = Vec::new();
 
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
@@ -217,18 +493,15 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
             export_names.insert(text(*n));
         } else if let (Some(n), Some(from)) = (caps.get("import.binding"), caps.get("import.from"))
         {
+            if n.parent().is_some_and(|p| p.kind() == "import_clause") {
+                facts.unsure_names.insert(text(*n));
+            }
             facts.import_bindings.push((text(*n), text(*from)));
         } else if let Some(node) = caps.get("binding.pattern") {
-            if let Some(scope) = enclosing_function(*node) {
-                let mut names = Vec::new();
-                pattern_names(*node, source, &mut names);
-                for name in names {
-                    locals
-                        .entry(name)
-                        .or_default()
-                        .push((scope.start_byte(), scope.end_byte()));
-                }
-            }
+            locals.bind(*node, enclosing_function(*node), source);
+            member_locals.bind(*node, binding_scope(*node), source);
+        } else if let Some(node) = caps.get("binding.of_members") {
+            member_locals.bind(*node, binding_scope(*node), source);
         } else if let Some(node) = caps.get("valueref") {
             if in_import_or_export(*node) {
                 continue;
@@ -281,23 +554,18 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         }
     }
 
-    let bound_at = |name: &str, byte: usize| {
-        locals
-            .get(name)
-            .is_some_and(|scopes| scopes.iter().any(|&(s, e)| s <= byte && byte < e))
-    };
     for r in &mut facts.refs {
         let root = r
             .qualifier_path
             .as_deref()
             .map_or(r.name.as_str(), |p| p.split(['.', '?']).next().unwrap_or(p));
-        r.local_root = bound_at(root, r.byte);
+        r.local_root = locals.bound_at(root, r.byte);
     }
     // A value ref shadowed by a local binding of an enclosing function is not the constant.
     facts.refs.extend(
         value_refs
             .into_iter()
-            .filter(|r| !bound_at(&r.name, r.byte)),
+            .filter(|r| !locals.bound_at(&r.name, r.byte)),
     );
 
     dedupe_defs(&mut facts.defs);
@@ -310,7 +578,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         }
     }
     // A supertype is also matched as a plain type reference: keep only the inheritance.
-    let bases: std::collections::HashSet<usize> = facts
+    let bases: HashSet<usize> = facts
         .refs
         .iter()
         .filter(|r| r.kind == RefKind::Base)
@@ -319,10 +587,20 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
     facts
         .refs
         .retain(|r| r.kind != RefKind::TypeRef || !bases.contains(&r.byte));
+    let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&tree, source));
+    if let Some(scopes) = &python_scopes {
+        let rebound = scopes.rebound_imports();
+        facts.unsure_names.extend(rebound.map(str::to_string));
+    }
+    let is_local = |name: &str, byte: usize| match &python_scopes {
+        Some(scopes) => scopes.is_local(name, byte),
+        None => member_locals.bound_at(name, byte),
+    };
+    facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
     Ok(facts)
 }
 
-const FUNCTION_KINDS: &[&str] = &[
+pub(crate) const FUNCTION_KINDS: &[&str] = &[
     "function_declaration",
     "function_expression",
     "function",
@@ -331,6 +609,85 @@ const FUNCTION_KINDS: &[&str] = &[
     "generator_function_declaration",
     "generator_function",
 ];
+
+/// The names bound below the top level of a JS/TS file -> the byte ranges where they hide
+/// the file's own.
+#[derive(Default)]
+struct LocalNames(HashMap<String, Vec<(usize, usize)>>);
+
+impl LocalNames {
+    /// Binds the names of `pattern` in `scope` (none at the top level).
+    fn bind(&mut self, pattern: Node, scope: Option<Node>, source: &[u8]) {
+        let Some(scope) = scope else { return };
+        let mut names = Vec::new();
+        pattern_names(pattern, source, &mut names);
+        for name in names {
+            let ranges = self.0.entry(name).or_default();
+            ranges.push((scope.start_byte(), scope.end_byte()));
+        }
+    }
+
+    fn bound_at(&self, name: &str, byte: usize) -> bool {
+        let ranges = self.0.get(name);
+        ranges.is_some_and(|r| r.iter().any(|&(s, e)| s <= byte && byte < e))
+    }
+}
+
+/// Where a `let` or `const` (of a loop too) or the parameter of a `catch` ends.
+const BLOCK_KINDS: &[&str] = &[
+    "statement_block",
+    "switch_body",
+    "for_statement",
+    "for_in_statement",
+    "catch_clause",
+];
+
+/// What else than a function bounds a `var`.
+const VAR_SCOPE_KINDS: &[&str] = &["class_static_block", "internal_module", "module"];
+
+/// Whether `name` is that of a function declaration: bound around it, not only inside.
+fn is_declared_function(name: Node) -> bool {
+    let is_declaration = |n: Node| {
+        matches!(
+            n.kind(),
+            "function_declaration" | "generator_function_declaration"
+        )
+    };
+    name.kind() == "identifier" && name.parent().is_some_and(is_declaration)
+}
+
+/// The scope of the names bound by `pattern`: the block around for the block-scoped ones,
+/// the function for `var`, parameters and the name of a function expression; `None` at the
+/// top level.
+fn binding_scope(pattern: Node) -> Option<Node> {
+    let block_scoped = is_block_scoped(pattern);
+    let binder = pattern.parent();
+    let around = match binder {
+        Some(function) if is_declared_function(pattern) => function.parent(),
+        _ => binder,
+    };
+    std::iter::successors(around, |n| n.parent()).find(|n| {
+        FUNCTION_KINDS.contains(&n.kind())
+            || VAR_SCOPE_KINDS.contains(&n.kind())
+            || (block_scoped && BLOCK_KINDS.contains(&n.kind()))
+    })
+}
+
+fn is_block_scoped(pattern: Node) -> bool {
+    let Some(binder) = pattern.parent() else {
+        return false;
+    };
+    match binder.kind() {
+        "catch_clause" => true,
+        "for_in_statement" => binder
+            .child_by_field_name("kind")
+            .is_some_and(|kind| kind.kind() != "var"),
+        "variable_declarator" => binder
+            .parent()
+            .is_some_and(|declaration| declaration.kind() != "variable_declaration"),
+        _ => is_declared_function(pattern),
+    }
+}
 
 /// The innermost function (of any form) containing `node`; `None` at module level.
 fn enclosing_function(node: Node) -> Option<Node> {
@@ -376,33 +733,18 @@ fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
 
 /// Identifiers in import/export clauses name bindings, not uses of a value.
 fn in_import_or_export(node: Node) -> bool {
-    // `export default name`
-    if node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement")
-    {
-        return true;
-    }
-    let mut cur = node.parent();
-    for _ in 0..3 {
-        match cur {
-            Some(p)
-                if matches!(
-                    p.kind(),
-                    "import_specifier"
-                        | "import_clause"
-                        | "namespace_import"
-                        | "export_specifier"
-                        | "import_statement"
-                ) =>
-            {
-                return true;
-            }
-            Some(p) => cur = p.parent(),
-            None => return false,
-        }
-    }
-    false
+    node.parent().is_some_and(|p| {
+        matches!(
+            p.kind(),
+            "import_specifier"
+                | "import_clause"
+                | "import_require_clause"
+                | "namespace_import"
+                | "export_specifier"
+                // `export default name`
+                | "export_statement"
+        )
+    })
 }
 
 /// `export function f`, `export class C`, `export const x = …`, `export default …`.
@@ -445,7 +787,11 @@ fn dedupe_defs(defs: &mut Vec<Def>) {
 }
 
 fn signature_of(node: Node, source: &[u8]) -> String {
-    let body = &source[node.start_byte()..node.end_byte()];
+    signature_text(&source[node.start_byte()..node.end_byte()])
+}
+
+/// The first line of a declaration, without the brace opening its body.
+pub(crate) fn signature_text(body: &[u8]) -> String {
     let first = String::from_utf8_lossy(body.split(|&b| b == b'\n').next().unwrap_or(b""))
         .trim()
         .trim_end_matches('{')
@@ -604,6 +950,176 @@ mod tests {
         for (lang, res) in check_queries() {
             assert!(res.is_ok(), "{lang:?}: {:?}", res.err());
         }
+    }
+
+    /// `(line, kind)` of each use of `name` in `source`.
+    fn uses(lang: Lang, source: &str, name: &str) -> Vec<(u32, MemberUseKind)> {
+        let tree = parse("x", lang, source.as_bytes()).unwrap();
+        member_uses(&tree, lang, source.as_bytes(), Some(name))
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.line, u.kind))
+            .collect()
+    }
+
+    use MemberUseKind::*;
+
+    #[test]
+    fn typescript_member_uses() {
+        let src = "interface M { still: boolean; other: number }\n\
+                   class C { still = 1; f() { this.still = 2; this.still += 1; this.still++; delete o.still; } }\n\
+                   export const SHEETS = { still: true, nested: { still: 1 } } as const;\n\
+                   function g() { const { still, b: { still: s } } = m; return { still }; }\n\
+                   f(m[\"still\"], m?.still, m.still(), \"still\", `still`, \"stillness\", `${a}still`);\n\
+                   function h() { let t: { still: boolean } = { \"still\": true }; }\n\
+                   enum E { still, B = 2 }\n";
+        assert_eq!(
+            uses(Lang::TypeScript, src, "still"),
+            [
+                (1, Declaration),
+                (2, Declaration),
+                (2, Write),
+                (2, Write),
+                (2, Write),
+                (2, Write),
+                (3, Declaration),
+                (3, Declaration),
+                (4, Pattern),
+                (4, Pattern),
+                (4, Key),
+                (5, Read),
+                (5, Read),
+                (5, Call),
+                (5, Text),
+                (5, Text),
+                (6, Declaration),
+                (6, Key),
+                (7, Declaration),
+            ]
+        );
+        // `other` is declared once and never used.
+        assert_eq!(uses(Lang::TypeScript, src, "other"), [(1, Declaration)]);
+    }
+
+    #[test]
+    fn typed_constant_literals_write_their_type_fields() {
+        let src = "const A = { k: 1 } as const;\nconst B: T = { k: 1 };\n\
+                   const C = { k: 1 } as T;\nconst D = { k: 1 } satisfies T;\n";
+        assert_eq!(
+            uses(Lang::TypeScript, src, "k"),
+            [(1, Declaration), (2, Key), (3, Key), (4, Key)]
+        );
+    }
+
+    #[test]
+    fn javascript_fields_and_jsx_attributes() {
+        let src = "class A { still = 1 }\nconst e = <X still={1} />;\n";
+        assert_eq!(
+            uses(Lang::JavaScript, src, "still"),
+            [(1, Declaration), (2, Argument)]
+        );
+        assert_eq!(
+            uses(Lang::Tsx, "const e = <X still={1} />;\n", "still"),
+            [(1, Argument)]
+        );
+    }
+
+    #[test]
+    fn python_member_uses() {
+        let src = "class C:\n    still: bool = True\n    def f(self):\n        self.still = 1\n\
+                   \x20       self.still += 1\n        x = o.still\n        o.still()\n\
+                   \x20       d = {\"still\": 1}\n        d[\"still\"] = 2\n        y = d['still']\n\
+                   \x20       g(still=3)\n        z = \"still\"\n        del d[\"still\"]\n\
+                   SHEETS = {\"still\": 1}\n";
+        assert_eq!(
+            uses(Lang::Python, src, "still"),
+            [
+                (2, Declaration),
+                (4, Write),
+                (5, Write),
+                (6, Read),
+                (7, Call),
+                (8, Key),
+                (9, Write),
+                (10, Read),
+                (11, Argument),
+                (12, Text),
+                (13, Write),
+                (14, Declaration),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_member_uses() {
+        let src = "struct S { still: bool }\n\
+                   fn f(s: &mut S) {\n    let a = s.still;\n    s.still = true;\n    s.still += 1;\n\
+                   \x20   s.still();\n    let t = S { still: true };\n    let u = S { still };\n\
+                   \x20   let S { still, .. } = s;\n    let S { still: q } = s;\n    let z = \"still\";\n}\n";
+        assert_eq!(
+            uses(Lang::Rust, src, "still"),
+            [
+                (1, Declaration),
+                (3, Read),
+                (4, Write),
+                (5, Write),
+                (6, Call),
+                (7, Key),
+                (8, Key),
+                (9, Pattern),
+                (10, Pattern),
+                (11, Text),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_member_uses_inside_macros() {
+        // Macro arguments are tokens, not expressions: `.still` is an access after a `.`.
+        let src = "fn f(s: &S) {\n    println!(\"{}\", s.still);\n    assert!(a.b.still > still);\n\
+                   \x20   let v = json!({ \"k\": s.still() });\n    m!(still, ..still);\n\
+                   \x20   vec![x.still::<Vec<_>>()];\n    m!(x.still::<HashMap<K, Vec<V>>>(), x.still::<T>);\n}\n";
+        assert_eq!(
+            uses(Lang::Rust, src, "still"),
+            [
+                (2, Read),
+                (3, Read),
+                (4, Call),
+                (6, Call),
+                (7, Call),
+                (7, Read)
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_constructor_parameter_properties_are_fields() {
+        let src = "class E {\n  constructor(m: string, public code: number, readonly hint?: string,\n\
+                   \x20   private readonly z = 1, readonly x: number, public y?: number) {}\n}\n\
+                   function f(code: number) { return code; }\n";
+        assert_eq!(uses(Lang::TypeScript, src, "code"), [(2, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "hint"), [(2, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "z"), [(3, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "x"), [(3, Declaration)]);
+        assert_eq!(uses(Lang::TypeScript, src, "y"), [(3, Declaration)]);
+        assert!(uses(Lang::TypeScript, src, "m").is_empty());
+    }
+
+    #[test]
+    fn languages_without_a_member_query_have_no_uses() {
+        let src = "package p\ntype S struct { Still bool }\nfunc f(s S) bool { return s.Still }\n";
+        assert!(uses(Lang::Go, src, "Still").is_empty());
+    }
+
+    #[test]
+    fn names_in_import_and_export_clauses_are_not_values() {
+        let src = "import a, { b, c as d } from \"m\";\nimport * as e from \"m\";\n\
+                   import f = require(\"m\");\nexport { g, h as i };\nexport { j } from \"m\";\n\
+                   export default k;\nexport const l = m;\nexport default { n, o: p(q) };\n";
+        let facts = extract("x.ts", Lang::TypeScript, src.as_bytes()).unwrap();
+        let values = facts.refs.iter().filter(|r| r.kind == RefKind::Value);
+        let values: Vec<_> = values.map(|r| r.name.as_str()).collect();
+        assert_eq!(values, ["l", "m", "n", "p", "q"]);
     }
 
     #[test]

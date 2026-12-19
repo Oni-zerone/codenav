@@ -1,6 +1,6 @@
 ---
 name: codenav
-description: Navigate a repository as a code graph (files, symbols, calls, imports, inheritance) through the codenav MCP server. Use for architecture questions, "who calls X", "how are A and B connected", the impact of a change, which tests to run after it, and dependency cycles, in Rust, Python, TypeScript/JavaScript, Go and Swift repositories. Also use when the user asks to install or set up codenav.
+description: Navigate a repository as a code graph (files, symbols, calls, imports, inheritance) through the codenav MCP server. Use for architecture questions, "who calls X", "how are A and B connected", "who reads this field or object key", the impact of a change, which tests to run after it, and dependency cycles, in Rust, Python, TypeScript/JavaScript, Go and Swift repositories. Also use when the user asks to install or set up codenav.
 license: MIT
 ---
 
@@ -10,8 +10,11 @@ codenav indexes a repository into a graph and serves it over MCP. One graph quer
 many rounds of grep and file reads when the question is about how code relates. Answers are
 compact and cut to a token budget.
 
-Prefer it for questions about **structure**. Keep using grep and plain reads for string
-literals, comments, config files and languages it does not parse.
+Prefer it for questions about **structure**. In TypeScript/JavaScript, Python and Rust the fields
+of types and the keys of constants are nodes too (`<file>::<Owner>::<field>`), and `find_usages`
+says which symbols use a field, an object key or a string literal. Keep using grep and plain reads
+for comments, partial strings, config files, languages it does not parse, and the fields of Go and
+Swift types.
 
 ## Setup
 
@@ -71,11 +74,12 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | Where is X defined? What is its node id? | `search_symbols` |
 | What is this symbol: signature, doc, relations, source? | `get_symbol` |
 | Who calls X? | `get_neighbors` with `id`, `direction: "in"`, `edge_kinds: ["calls"]` |
+| Who reads or writes this field? Where is this object key or string used? | `find_usages` with `name` and `of` (the type or constant declaring it), or just `name` for every use |
 | What does X depend on? | `get_neighbors` with `direction: "out"`, `depth: 2` |
 | How are A and B connected? | `find_paths` |
 | What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
-| What breaks if I change X? | `impact_analysis` |
-| What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index, `path` for one directory, its tests included wherever they are); a large diff starts with changed and affected directories and the tests to run |
+| What breaks if I change X? | `impact_analysis` (X can be a field, `<file>::<Owner>::<field>`: only then its `ambiguous` uses count too) |
+| What does my current diff affect? | `diff_impact` (`base: "main"` for a branch, `staged: true` for the index, `path` for one directory, its tests included wherever they are); for a changed field it lists the field, and as affected also what depends on its type or constant; a large diff starts with changed and affected directories and the tests to run |
 | Which tests should I run? | `tests_for` |
 | Are there dependency cycles? | `find_cycles` (`level: "module"` for directories) |
 | Which parts form a real component? | `get_community` |
@@ -115,6 +119,20 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `impact_analysis`, `explore` or `diff_impact` to follow only surer edges. `tests_for` and
   `find_cycles` already default to `inferred`. Before stating an `ambiguous` link as fact, check
   it with `read_code`.
+- **Members instead of grep.** For a field, key or string, call `find_usages` rather than
+  grep followed by reading the files: each use comes with its enclosing symbol, `kind` and lines.
+  - With `of` (`Machine`, or the field `src/types.ts::Machine::still`): `usages` are linked to that
+    field; `unattributed` are uses of the name with no known owner in the files that reference it
+    (a cut answer loses them first: raise `token_budget`).
+  - Without `of`: every use of the name, whatever declares it, strings included; `of` in a use says
+    whose field it is, when known. For a common name (`id`, `status`) start with `of`.
+  - Before renaming or removing a field, check the `unattributed` uses with `read_code`, then call
+    again without `of` and check the uses with no `of`: only there are those in other files through
+    an import alias, `module.SHEETS.x`, a JSX attribute or a value of unknown type.
+  - `impact_analysis` on the field's id instead tells what breaks: also who calls the code using it.
+
+  `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;
+  `file_outline` with `detail: "full"` gives all of them with their signatures).
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass

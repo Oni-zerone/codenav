@@ -80,6 +80,31 @@ const RELATION_WORDS: &[&str] = &[
     "collegati",
 ];
 
+/// Words saying what is done with a field, or that it is one. Unlike `RELATION_WORDS` they
+/// are searched, as code is often named so (`readConfig`), but a question that found its
+/// field need not match them (`terms_to_cover`).
+const FIELD_WORDS: &[&str] = &[
+    "read",
+    "reads",
+    "write",
+    "writes",
+    "written",
+    "set",
+    "sets",
+    "field",
+    "fields",
+    "key",
+    "keys",
+    "property",
+    "properties",
+    "legge",
+    "scrive",
+    "campo",
+    "campi",
+    "chiave",
+    "chiavi",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Bfs,
@@ -134,6 +159,32 @@ pub fn explore(g: &Graph, question: &str, seeds: &[String], opts: &Options) -> R
         ));
     }
     Ok(render(g, question, &seeds, &visited, &scores, &notes, opts))
+}
+
+/// The error of a question no node matches: its words may name fields or keys, which are
+/// not nodes (see `member_words`).
+#[derive(Debug)]
+pub struct NoMatch(String);
+
+impl std::fmt::Display for NoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoMatch {}
+
+/// The words of `question` that could name a member, as written (case kept): those that
+/// are neither stop words nor relation words.
+pub fn member_words(question: &str) -> Vec<&str> {
+    let terms = symbol_terms(&query_terms(question));
+    let mut out: Vec<&str> = Vec::new();
+    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if terms.contains(&word.to_lowercase()) && !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    out
 }
 
 /// Terms that can name a symbol: relation words describe the question, not a target.
@@ -267,8 +318,10 @@ struct Scores {
     total: Vec<f64>,
     /// Some term matches the node's name (not just its path or doc).
     name_match: Vec<bool>,
-    /// Best name match for each term, if any.
+    /// Best symbol or file matching each term by name, if any.
     best_by_term: Vec<Option<usize>>,
+    /// The best field for each term that names fields more closely than any symbol.
+    fields: Vec<usize>,
     /// Terms each node matches by name or by a word of its doc.
     strong_terms: Vec<Vec<usize>>,
     /// Of those, the ones matched only through a synonym (embeddings).
@@ -380,13 +433,24 @@ fn score_nodes(
         }
     }
     let mut best_by_term = Vec::new();
+    // How rare a term is depends on symbols and files alone: a field's name must not change
+    // how they rank.
+    let fields = (0..n).filter(|&i| g.is_field(i)).count();
     for weights in &per_term {
-        let df = weights.iter().filter(|&&w| w > 0.0).count();
+        let matching = |field: bool| {
+            (0..n)
+                .filter(|&i| weights[i] > 0.0 && g.is_field(i) == field)
+                .count()
+        };
+        let (df, among) = match matching(false) {
+            0 => (matching(true), n),
+            df => (df, n - fields),
+        };
         if df == 0 {
             best_by_term.push(None);
             continue;
         }
-        let idf = ((n as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+        let idf = ((among as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
         let mut best: Option<(f64, usize)> = None;
         for i in 0..n {
             let w = weights[i];
@@ -398,6 +462,9 @@ fn score_nodes(
                 continue;
             }
             name_match[i] = true;
+            if g.is_field(i) {
+                continue;
+            }
             let key = w * kind_factor(g.nodes[i].kind) + g.degree(i).min(100) as f64 * 1e-4;
             if best.is_none_or(|(b, _)| key > b) {
                 best = Some((key, i));
@@ -408,20 +475,44 @@ fn score_nodes(
     for (i, s) in total.iter_mut().enumerate() {
         *s *= kind_factor(g.nodes[i].kind);
     }
+    let mut fields: Vec<usize> = Vec::new();
+    for field in per_term.iter().filter_map(|w| closest_field(g, w, &total)) {
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
     Scores {
         total,
         name_match,
         best_by_term,
+        fields,
         strong_terms,
         synonym_terms,
         synonyms,
     }
 }
 
-/// Symbols are better starting points than files and external packages.
+/// The field a term names, given its `weights` on every node: of those whose name it
+/// matches better than anything else in the graph, the most relevant to the question.
+fn closest_field(g: &Graph, weights: &[f64], total: &[f64]) -> Option<usize> {
+    let best = weights.iter().copied().fold(0.0, f64::max);
+    let closest = || (0..weights.len()).filter(|&i| weights[i] == best);
+    if best < NAME_MATCH || closest().any(|i| !g.is_field(i)) {
+        return None;
+    }
+    closest().max_by(|&a, &b| {
+        total[a]
+            .total_cmp(&total[b])
+            .then(g.degree(a).cmp(&g.degree(b)))
+            .then(b.cmp(&a))
+    })
+}
+
+/// Symbols are better starting points than files, fields and external packages.
 fn kind_factor(kind: SymKind) -> f64 {
     match kind {
         SymKind::File => 0.6,
+        SymKind::Field => 0.5,
         SymKind::External => 0.4,
         _ => 1.0,
     }
@@ -441,7 +532,7 @@ fn pick_seeds(
         if let Some(&i) = g.by_id.get(q).or(g.by_file.get(q)) {
             return Ok((vec![i], Vec::new()));
         }
-        let exact = g.by_name.get(&q.to_lowercase()).map_or(0, Vec::len);
+        let exact = resolve::by_name(g, q).len();
         if (exact == 1 || (exact == 0 && q.contains("::")))
             && let Ok(i) = resolve::strict(g, q)
         {
@@ -457,18 +548,20 @@ fn pick_seeds(
     }
 
     if symbol_terms(terms).is_empty() {
-        bail!(
+        return Err(NoMatch(format!(
             "the question has no term naming code ({terms:?}); mention a symbol, file or concept, \
              or pass explicit seeds"
-        );
+        ))
+        .into());
     }
     let mut ranked: Vec<usize> = (0..g.nodes.len())
-        .filter(|&i| scores.total[i] > 0.0)
+        .filter(|&i| scores.total[i] > 0.0 && !g.is_field(i))
         .collect();
-    if ranked.is_empty() {
-        bail!(
+    if ranked.is_empty() && scores.fields.is_empty() {
+        return Err(NoMatch(format!(
             "no node matches the question terms {terms:?}; try search_symbols or pass explicit seeds"
-        );
+        ))
+        .into());
     }
     ranked.sort_by(|&a, &b| {
         scores.total[b]
@@ -497,13 +590,14 @@ fn pick_seeds(
         .copied()
         .filter(|&i| scores.name_match[i] || scores.strong_terms[i].len() >= doc_quorum)
         .collect();
-    let pool = if anchored.is_empty() {
+    let unanchored = anchored.is_empty() && scores.fields.is_empty();
+    let pool = if unanchored {
         notes.push("no symbol name matches the question; seeds come from paths/docs".to_string());
         &ranked
     } else {
         &anchored
     };
-    let top = scores.total[pool[0]];
+    let top = pool.first().map_or(0.0, |&i| scores.total[i]);
     let mut seeds: Vec<usize> = pool
         .iter()
         .copied()
@@ -541,6 +635,9 @@ fn pick_seeds(
             }
         }
     }
+    // Fields join the seeds the symbols give, they never replace them.
+    let room = MAX_SEEDS.saturating_sub(seeds.len());
+    seeds.extend(scores.fields.iter().take(room));
     // Say so when the starting points cover few of the question's terms.
     let covered: BTreeSet<usize> = seeds
         .iter()
@@ -578,10 +675,12 @@ fn pick_seeds(
         ));
     }
     let weighted = 2 * literal_terms + (covered_terms - literal_terms);
-    if anchored.is_empty() || weighted < symbol_terms.len() {
-        let missing: Vec<&str> = (0..symbol_terms.len())
+    let to_cover = terms_to_cover(g, &symbol_terms, scores, &seeds, &covered);
+    if unanchored || weighted < to_cover.len() {
+        let missing: Vec<&str> = to_cover
+            .iter()
             .filter(|t| !covered.contains(t))
-            .map(|t| symbol_terms[t].as_str())
+            .map(|&t| symbol_terms[t].as_str())
             .collect();
         notes.insert(
             0,
@@ -589,12 +688,36 @@ fn pick_seeds(
                 "low_confidence: true: only {covered_terms} of {} terms match code names or docs \
                  (unmatched: {}); the starting points may be unrelated. Try search_symbols, \
                  other words, or explicit seeds",
-                symbol_terms.len(),
+                to_cover.len(),
                 missing.join(", ")
             ),
         );
     }
     Ok((seeds, notes))
+}
+
+/// The terms the `seeds` should match for the answer to be trusted: all of them, except the
+/// `FIELD_WORDS` nothing matches when the question found the field it is about. Such a word
+/// that names a symbol is always among the `covered` ones: fields are seeds only after the
+/// best symbol of every term.
+fn terms_to_cover(
+    g: &Graph,
+    terms: &[String],
+    scores: &Scores,
+    seeds: &[usize],
+    covered: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let field_word = |t: usize| FIELD_WORDS.contains(&terms[t].as_str());
+    // A field matching only one of those words (`key`) is the one asked about only if the
+    // question has no other term.
+    let only_field_words = (0..terms.len()).all(field_word);
+    let field_found = seeds.iter().any(|&s| {
+        g.is_field(s)
+            && (only_field_words || scores.strong_terms[s].iter().any(|&t| !field_word(t)))
+    });
+    (0..terms.len())
+        .filter(|&t| covered.contains(&t) || !field_found || !field_word(t))
+        .collect()
 }
 
 fn explicit_seeds(g: &Graph, values: &[&str]) -> Result<(Vec<usize>, Vec<String>)> {
@@ -643,9 +766,13 @@ fn traverse(g: &Graph, seeds: &[usize], opts: &Options) -> Visited {
     // a file would pull in every symbol it contains.
     let expandable =
         |i: usize, d: u32| d == 0 || !matches!(g.nodes[i].kind, SymKind::File | SymKind::External);
+    // Fields that are not seeds are only reached through edges asked for by kind: there
+    // would be one or more lines of them under most symbols.
+    let with_fields = !opts.kinds.is_empty();
     let steps = |i: usize| -> Vec<usize> {
         query::steps(g, i, opts.direction, opts.filter())
             .map(|(n, _, _)| n)
+            .filter(|&n| with_fields || !g.is_field(n))
             .collect()
     };
 
@@ -841,6 +968,122 @@ fn node_line(g: &Graph, n: usize, dist: u32, seed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::Node;
+
+    /// Symbols without relations, from `(id, kind)`.
+    fn graph(nodes: &[(&str, SymKind)]) -> Graph {
+        let mut g = Graph::new(std::path::Path::new("/repo"));
+        for &(id, kind) in nodes {
+            g.nodes.push(Node {
+                id: id.into(),
+                kind,
+                name: id.rsplit("::").next().unwrap().into(),
+                file: "m.ts".into(),
+                lang: None,
+                line: 1,
+                end_line: 1,
+                signature: String::new(),
+                doc: None,
+                parent: None,
+                community: None,
+            });
+        }
+        g.build_indexes();
+        g
+    }
+
+    fn scores(g: &Graph, term: &str) -> Scores {
+        score_nodes(g, &[term.to_string()], &HashSet::new(), None)
+    }
+
+    #[test]
+    fn a_field_is_a_seed_only_when_no_symbol_has_its_name() {
+        use SymKind::{Field, Function, Interface};
+        let g = graph(&[
+            ("Machine", Interface),
+            ("Machine::still", Field),
+            ("Pose::still", Field),
+            ("total", Function),
+            ("One::total", Field),
+        ]);
+        // One of the fields called so; it is not the best symbol for the term, as there is
+        // none.
+        let still = scores(&g, "still");
+        assert_eq!(
+            (still.fields, &still.best_by_term[..]),
+            (vec![1], &[None][..])
+        );
+        assert_eq!(seeds_and_notes(&g, "who reads the still field").0, [1]);
+
+        let total = scores(&g, "total");
+        assert_eq!(
+            (total.fields, &total.best_by_term[..]),
+            (vec![], &[Some(3)][..])
+        );
+        assert!(total.total[4] < total.total[3]);
+    }
+
+    /// What `question` starts from, and the notes on it.
+    fn seeds_and_notes(g: &Graph, question: &str) -> (Vec<usize>, String) {
+        let terms = query_terms(question);
+        let scores = score_nodes(g, &symbol_terms(&terms), &HashSet::new(), None);
+        let (seeds, notes) = pick_seeds(g, question, &terms, &scores).unwrap();
+        (seeds, notes.join("\n"))
+    }
+
+    #[test]
+    fn words_about_fields_need_no_match_once_the_field_is_found() {
+        use SymKind::{Class, Field, Function, Interface};
+        let machine = [
+            ("Machine", Interface),
+            ("Machine::still", Field),
+            ("Machine::key", Field),
+        ];
+        let g = graph(&machine);
+        for question in [
+            "who reads the still field",
+            "what sets or writes the still property",
+            "chi legge il campo still",
+            // `key` is the field here, not a word about it.
+            "who reads the key field",
+        ] {
+            let (seeds, notes) = seeds_and_notes(&g, question);
+            assert!(g.is_field(seeds[0]), "{question}: {seeds:?}");
+            assert_eq!(notes, "", "{question}");
+        }
+
+        // The words that do not describe the field still count.
+        let (_, notes) = seeds_and_notes(&g, "who reads the still field of the warp drive");
+        assert!(
+            notes.contains("only 1 of 3 terms") && notes.contains("(unmatched: warp, drive)"),
+            "{notes}"
+        );
+        // `key` describes what is looked for, and the field called so is not it.
+        let (seeds, notes) = seeds_and_notes(&g, "who reads the warp key");
+        assert_eq!(seeds, [2]);
+        assert!(notes.contains("(unmatched: reads, warp)"), "{notes}");
+        // No field found: every word counts.
+        let g = graph(&[("warp", Function), ("Machine::still", Field)]);
+        let (_, notes) = seeds_and_notes(&g, "who reads the warp field");
+        assert!(notes.contains("(unmatched: reads, field)"), "{notes}");
+
+        // A word that is also the name of a symbol is a term like the others.
+        let g = graph(&[&machine[..], &[("Property", Class)]].concat());
+        let (seeds, notes) =
+            seeds_and_notes(&g, "who reads the still property of the warp flux drive");
+        assert_eq!(seeds, [3, 1]);
+        assert!(notes.contains("only 2 of 5 terms"), "{notes}");
+    }
+
+    #[test]
+    fn fields_do_not_change_how_symbols_score() {
+        use SymKind::{Field, Function};
+        let symbols = [("total", Function), ("sum", Function), ("run", Function)];
+        let fields = [("One::total", Field), ("Two::total", Field)];
+        let with_fields = [&symbols[..], &fields].concat();
+        let score = |nodes| scores(&graph(nodes), "total").total[0];
+        assert_eq!(score(&symbols), score(&with_fields));
+    }
 
     #[test]
     fn word_forms() {
@@ -888,6 +1131,14 @@ mod tests {
         assert_eq!(
             query_terms("Come viene usato lo UserService con il Repository?"),
             vec!["viene", "usato", "userservice", "repository"]
+        );
+    }
+
+    #[test]
+    fn member_words_keep_their_case() {
+        assert_eq!(
+            member_words("who uses the widgetId field of the widgetId?"),
+            ["widgetId", "field"]
         );
     }
 

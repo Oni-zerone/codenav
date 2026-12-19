@@ -49,7 +49,11 @@ fn omit_exact(c: &Confidence) -> bool {
 /// v3: `Edge::confidence` replaces the `ambiguous` flag.
 /// v4: binary (see `MAGIC`); the fields are v3's. Changing a serialized type changes the
 ///     binary layout: bump it then (a test fails until `LAYOUT_FINGERPRINT` is updated).
-pub const FORMAT_VERSION: u32 = 4;
+/// v5: `SymKind::Field`, `EdgeKind::Reads` and `EdgeKind::Writes`, added last: the numbers
+///     of v4's kinds are the same, so v4 files are read as they are.
+pub const FORMAT_VERSION: u32 = 5;
+/// The oldest binary format still read. Raise it when a change makes older files unreadable.
+const OLDEST_BINARY_VERSION: u32 = 4;
 /// The last JSON format, still read.
 const JSON_FORMAT_VERSION: u32 = 3;
 /// Version of what the indexer extracts and how it resolves names. Bump it when the
@@ -61,7 +65,8 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    qualifiers must be single names.
 /// 4: imports of local packages (npm workspaces, Cargo crates) resolve to their files.
 /// 5: JS/TS runtime globals (`localStorage`, `fetch`…) are nodes with edges to them.
-pub const ANALYSIS_VERSION: u32 = 5;
+/// 6: fields and constant keys are nodes, with `reads` and `writes` edges to them.
+pub const ANALYSIS_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +83,9 @@ pub enum SymKind {
     Method,
     Constant,
     Macro,
+    /// A field, property or enum member of a named type, or a key of a constant.
+    Field,
+    // New kinds go last: bincode stores their position.
 }
 
 impl SymKind {
@@ -95,6 +103,7 @@ impl SymKind {
             "method" => SymKind::Method,
             "constant" => SymKind::Constant,
             "macro" => SymKind::Macro,
+            "field" => SymKind::Field,
             _ => return None,
         })
     }
@@ -113,6 +122,7 @@ impl SymKind {
             SymKind::Method => "method",
             SymKind::Constant => "constant",
             SymKind::Macro => "macro",
+            SymKind::Field => "field",
         }
     }
 
@@ -213,6 +223,11 @@ pub enum EdgeKind {
     Inherits,
     /// symbol -> type used in its signature or body
     References,
+    /// symbol -> field whose value it uses
+    Reads,
+    /// symbol -> field it sets
+    Writes,
+    // New kinds go last, as in `SymKind`.
 }
 
 impl EdgeKind {
@@ -223,6 +238,8 @@ impl EdgeKind {
             "calls" => EdgeKind::Calls,
             "inherits" | "implements" => EdgeKind::Inherits,
             "references" | "uses" => EdgeKind::References,
+            "reads" => EdgeKind::Reads,
+            "writes" => EdgeKind::Writes,
             _ => return None,
         })
     }
@@ -234,6 +251,8 @@ impl EdgeKind {
             EdgeKind::Calls => "calls",
             EdgeKind::Inherits => "inherits",
             EdgeKind::References => "references",
+            EdgeKind::Reads => "reads",
+            EdgeKind::Writes => "writes",
         }
     }
 
@@ -245,7 +264,15 @@ impl EdgeKind {
             EdgeKind::Calls => "called_by",
             EdgeKind::Inherits => "inherited_by",
             EdgeKind::References => "referenced_by",
+            EdgeKind::Reads => "read_by",
+            EdgeKind::Writes => "written_by",
         }
+    }
+
+    /// The use of a field. The structure of the repository (degrees, communities, module
+    /// dependencies, rankings) is that of its symbols: it leaves these edges out.
+    pub fn is_field_access(self) -> bool {
+        matches!(self, EdgeKind::Reads | EdgeKind::Writes)
     }
 }
 
@@ -373,6 +400,9 @@ pub struct Graph {
     pub out_edges: Vec<Vec<usize>>,
     #[serde(skip)]
     pub in_edges: Vec<Vec<usize>>,
+    /// See `degree`.
+    #[serde(skip)]
+    degrees: Vec<usize>,
     #[serde(skip)]
     pub by_id: HashMap<String, usize>,
     #[serde(skip)]
@@ -402,9 +432,9 @@ fn binary_body(data: &[u8]) -> Option<Result<&[u8]>> {
             .context("truncated codenav graph")?;
         let version = u32::from_le_bytes(*version);
         anyhow::ensure!(
-            version == FORMAT_VERSION,
+            (OLDEST_BINARY_VERSION..=FORMAT_VERSION).contains(&version),
             "index format v{version} is {}, re-run `codenav index`",
-            if version < FORMAT_VERSION {
+            if version < OLDEST_BINARY_VERSION {
                 "outdated"
             } else {
                 "newer than this codenav"
@@ -550,9 +580,9 @@ impl Graph {
         Ok(path)
     }
 
-    /// Loads the saved graph. A JSON index of an older version is read as is: the next
-    /// save rewrites it in binary (loading never writes, so older readers of the same
-    /// repository keep working until then).
+    /// Loads the saved graph. An index of an older version (JSON or binary) is read as is:
+    /// the next save rewrites it in the current format (loading never writes, so older
+    /// readers of the same repository keep working until then).
     pub fn load(root: &Path) -> Result<Graph> {
         let path = Self::index_path(root);
         let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -565,9 +595,14 @@ impl Graph {
         let n = self.nodes.len();
         self.out_edges = vec![Vec::new(); n];
         self.in_edges = vec![Vec::new(); n];
+        self.degrees = vec![0; n];
         for (i, e) in self.edges.iter().enumerate() {
             self.out_edges[e.from].push(i);
             self.in_edges[e.to].push(i);
+            self.degrees[e.to] += 1;
+            if self.nodes[e.to].kind != SymKind::Field {
+                self.degrees[e.from] += 1;
+            }
         }
         self.by_id.clear();
         self.by_name.clear();
@@ -586,8 +621,28 @@ impl Graph {
         }
     }
 
+    /// Edges of node `i`. Those to a field count for the field alone: a type is not better
+    /// connected for having many, nor a function for reading them.
     pub fn degree(&self, i: usize) -> usize {
-        self.out_edges[i].len() + self.in_edges[i].len()
+        self.degrees[i]
+    }
+
+    pub fn is_field(&self, i: usize) -> bool {
+        self.nodes[i].kind == SymKind::Field
+    }
+
+    /// What field `i` belongs to: the type or constant it is declared in (through the
+    /// fields it is nested in), or the file for the key of a constant without a node. Any
+    /// other node is its own owner.
+    pub fn field_owner(&self, i: usize) -> usize {
+        let mut owner = i;
+        while self.is_field(owner) {
+            match self.nodes[owner].parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
+        owner
     }
 
     /// Display-friendly qualified name without the file prefix.
@@ -732,6 +787,101 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Written by codenav 0.1.0 with format v4: every node and edge kind it had.
+    const V4_FILE: &[u8] = include_bytes!("../tests/fixtures/graph-v4.cnav");
+
+    #[test]
+    fn a_v4_index_loads_as_is_and_the_next_save_writes_the_current_format() {
+        let root = std::env::temp_dir().join(format!("codenav-unit-v4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(INDEX_DIR)).unwrap();
+        let path = Graph::index_path(&root);
+        fs::write(&path, V4_FILE).unwrap();
+        let version = |data: &[u8]| u32::from_le_bytes(data[4..8].try_into().unwrap());
+        assert_eq!(version(V4_FILE), 4);
+
+        let g = Graph::load(&root).unwrap();
+        assert_eq!(g.version, FORMAT_VERSION);
+        assert_eq!(Graph::saved_hub_percentile(&root), Some(99.0));
+        let kinds: Vec<(&str, &str)> = g
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("a.ts", "file"),
+                ("a.ts::Base", "interface"),
+                ("a.ts::Machine", "class"),
+                ("a.ts::Machine::run", "method"),
+                ("a.ts::Alias", "type"),
+                ("a.ts::Color", "enum"),
+                ("a.ts::LIMITS", "constant"),
+                ("a.ts::build", "function"),
+                ("b.rs", "file"),
+                ("b.rs::shout", "macro"),
+                ("b.rs::inner", "module"),
+                ("b.rs::inner::S", "struct"),
+                ("ext:pkg", "external"),
+            ]
+        );
+        let edges: Vec<String> = g
+            .edges
+            .iter()
+            .filter(|e| e.from != 0 && e.from != 8)
+            .map(|e| {
+                let name = |i: usize| &g.nodes[i].name;
+                format!("{} {} {}", name(e.from), e.kind.as_str(), name(e.to))
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                "Machine contains run",
+                "inner contains S",
+                "Machine inherits Base",
+                "run calls build",
+                "Alias references Machine",
+                "run references LIMITS",
+            ]
+        );
+
+        assert_eq!(fs::read(&path).unwrap(), V4_FILE, "loading does not write");
+        g.save(&root).unwrap();
+        assert_eq!(version(&fs::read(&path).unwrap()), FORMAT_VERSION);
+        assert_eq!(json(&Graph::load(&root).unwrap()), json(&g));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fields_and_their_accesses_round_trip() {
+        let mut g = sample(Path::new("/r"));
+        g.nodes[0].kind = SymKind::Field;
+        g.edges[0].kind = EdgeKind::Reads;
+        g.edges[1].kind = EdgeKind::Writes;
+        let read = Graph::from_bytes(&g.to_bytes().unwrap()).unwrap();
+        assert_eq!(json(&read), json(&g));
+        assert_eq!(json(&read)["nodes"][0]["kind"], "field");
+        assert_eq!(json(&read)["edges"][0]["kind"], "reads");
+        assert_eq!(json(&read)["edges"][1]["kind"], "writes");
+    }
+
+    #[test]
+    fn field_and_access_kinds_have_names() {
+        assert_eq!(SymKind::parse("field"), Some(SymKind::Field));
+        assert_eq!(SymKind::Field.as_str(), "field");
+        assert!(!SymKind::Field.is_type() && !SymKind::Field.is_callable());
+        for (kind, name, inverse) in [
+            (EdgeKind::Reads, "reads", "read_by"),
+            (EdgeKind::Writes, "writes", "written_by"),
+        ] {
+            assert_eq!(EdgeKind::parse(name), Some(kind));
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.inverse_str(), inverse);
+        }
+    }
+
     #[test]
     fn unreadable_files_say_why() {
         let err = |data: &[u8]| format!("{:#}", Graph::from_bytes(data).unwrap_err());
@@ -739,9 +889,9 @@ mod tests {
             err(br#"{"version":1,"root":"","indexed_at":0,"nodes":[],"edges":[]}"#)
                 .contains("outdated")
         );
-        let mut newer = MAGIC.to_vec();
-        newer.extend((FORMAT_VERSION + 1).to_le_bytes());
-        assert!(err(&newer).contains("newer"));
+        let header = |version: u32| [MAGIC.as_slice(), &version.to_le_bytes()].concat();
+        assert!(err(&header(FORMAT_VERSION + 1)).contains("newer"));
+        assert!(err(&header(OLDEST_BINARY_VERSION - 1)).contains("outdated"));
         assert!(err(b"hello").contains("not a codenav graph"));
         let mut cut = sample(Path::new("/r")).to_bytes().unwrap();
         cut.truncate(cut.len() / 2);
@@ -751,9 +901,10 @@ mod tests {
     /// FNV-1a of the declarations of the stored types (fields, variants and their order,
     /// without comments) and of the binary file of `sample("/repo")` (the encoding). It
     /// changes with the binary layout: then bump `FORMAT_VERSION` (older files must not be
-    /// misread) and update this value. A change that only looks like one (a renamed
+    /// misread: if they would be, raise `OLDEST_BINARY_VERSION` too) and update this value.
+    /// A change that only looks like one (a renamed
     /// field) needs the new value alone.
-    const LAYOUT_FINGERPRINT: u64 = 0xad19_95b9_174f_dcde;
+    const LAYOUT_FINGERPRINT: u64 = 0x6ba2_05f7_0cb2_db24;
 
     /// `pub struct Name { … }` / `pub enum Name { … }` in `source`, without comments.
     fn declaration(source: &str, name: &str) -> String {

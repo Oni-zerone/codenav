@@ -397,11 +397,35 @@ fn write_fields(m: &Map<String, Value>, indent: usize, out: &mut Vec<String>) {
     }
 }
 
+/// The array of names written on one line whatever they hold: keys of constants can be any
+/// string. Its length is limited where it is made.
+const NAME_LIST: &str = "fields";
+
+/// `name` as an item of `NAME_LIST`: quoted when it would not read as one item.
+pub fn listed_name(name: &str) -> String {
+    let splits =
+        |c: char| c.is_whitespace() || c.is_control() || matches!(c, ',' | '[' | ']' | '"');
+    if name.is_empty() || name.contains(splits) {
+        Value::from(name).to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// The items of the field `k` on one line, if it is a `NAME_LIST`.
+fn names_line(k: &str, items: &[Value]) -> Option<String> {
+    if k != NAME_LIST {
+        return None;
+    }
+    let names: Option<Vec<String>> = items.iter().map(|v| v.as_str().map(listed_name)).collect();
+    Some(names?.join(", "))
+}
+
 fn write_field(k: &str, v: &Value, indent: usize, out: &mut Vec<String>) {
     match v {
         Value::Array(a) if a.is_empty() => out.push(format!("{}{k}: []", pad(indent))),
         Value::Object(o) if o.is_empty() => out.push(format!("{}{k}: {{}}", pad(indent))),
-        Value::Array(a) => match inline(v) {
+        Value::Array(a) => match names_line(k, a).or_else(|| inline(v)) {
             Some(s) => out.push(format!("{}{k}: [{s}]", pad(indent))),
             None => {
                 out.push(format!("{}{k}:", pad(indent)));
@@ -449,6 +473,30 @@ fn write_item(item: &Value, indent: usize, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn field_names_stay_on_one_line() {
+        let names = [
+            "a-b",
+            "a b",
+            "a,b",
+            "a\nb",
+            "",
+            "[x]",
+            "a\"b",
+            "dark::ink",
+            "…(+5)",
+        ];
+        assert_eq!(
+            to_lines(&json!({ "fields": names })),
+            [r#"fields: [a-b, "a b", "a,b", "a\nb", "", "[x]", "a\"b", dark::ink, …(+5)]"#]
+        );
+        // Other lists, and fields with their signatures, keep an item per line.
+        assert_eq!(
+            to_lines(&json!({ "doc": ["a b"], "fields": [{ "name": "a b" }] })),
+            ["doc:", "  - a b", "fields:", "  - name: a b"]
+        );
+    }
 
     #[test]
     fn renders_compact_yaml_like_text() {

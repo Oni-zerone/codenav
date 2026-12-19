@@ -204,6 +204,8 @@ input[type='checkbox'] {
 .e-imports { background: #4e79a7; }
 .e-references { background: #9467bd; }
 .e-inherits { background: #e15759; }
+.e-reads { background: #76b7b2; }
+.e-writes { background: #ff9da7; }
 .e-contains { background: #8a8a8a; }
 
 /* ---------- Canvas ---------- */

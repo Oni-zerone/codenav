@@ -6,19 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use crate::communities;
-use crate::graph::{Confidence, Edge, EdgeKind, Graph, SymKind, dir_of};
+use crate::communities::{self, is_member as active, links_symbols as is_dependency};
+use crate::graph::{Confidence, Edge, Graph, dir_of};
 
 /// Betweenness is computed from at most this many source nodes (evenly spaced).
 const MAX_SOURCES: usize = 256;
-
-fn is_dependency(e: &Edge) -> bool {
-    e.kind != EdgeKind::Contains
-}
-
-fn active(g: &Graph, i: usize) -> bool {
-    g.nodes[i].kind != SymKind::External
-}
 
 fn label(g: &Graph, c: Option<u32>) -> String {
     c.and_then(|c| g.communities.get(c as usize))
@@ -329,7 +321,7 @@ pub fn insights(g: &Graph, top: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::Node;
+    use crate::graph::{EdgeKind, Node, SymKind};
     use std::path::Path;
 
     #[test]

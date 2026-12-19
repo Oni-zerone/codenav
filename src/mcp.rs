@@ -20,6 +20,7 @@ use crate::packages;
 use crate::query::{self, Direction, EdgeFilter};
 use crate::resolve;
 use crate::tests_for;
+use crate::usages;
 use crate::vcs;
 use std::sync::Arc;
 
@@ -27,11 +28,14 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "codenav exposes a pre-built graph of this repository. \
 Nodes are files, symbols (classes, structs, interfaces/traits/protocols, functions, methods, ...) \
+with their fields (of types, and keys of constants: `<file>::<Owner>::<field>`), \
 external packages and JS/TS runtime globals (global:localStorage, global:fetch, ...: who uses them); \
-edges are contains, imports, calls, inherits and references. \
+edges are contains, imports, calls, inherits, references, and reads and writes of a field. \
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
+For who uses a field, key or string call find_usages: with `of` (its owner) the uses linked to that field, then \
+as `unattributed` those with no known owner in the files that reference it; without, every use of the name. \
 An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
 saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
@@ -443,7 +447,11 @@ impl Server {
     /// Runs a tool and renders its result: plain text tools as is, structured ones as
     /// compact text cut to `token_budget`, or as full JSON with `format: "json"`.
     pub fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
-        self.render_tool(name, a, narrow_hint(name))
+        let hint = match name {
+            "find_usages" => usages::shorter_hint(matches!(opt_str(a, "of"), Ok(Some(_)))),
+            _ => narrow_hint(name),
+        };
+        self.render_tool(name, a, hint)
     }
 
     /// A tool's answer as text (or JSON); `hint` says how to get a smaller one when cut.
@@ -488,9 +496,10 @@ impl Server {
         if name == "list_projects" {
             return Ok(json!({ "projects": self.list_projects() }));
         }
-        // diff_impact matches diff lines to the graph's: it must reflect the current files.
-        // Other tools answer from the latest graph, refreshed in the background.
-        if name == "diff_impact" {
+        // diff_impact and find_usages match lines of the current files to the graph's: it
+        // must reflect them. Other tools answer from the latest graph, refreshed in the
+        // background.
+        if matches!(name, "diff_impact" | "find_usages") {
             self.cur.live.refresh()?;
         }
         self.cur.sync();
@@ -569,9 +578,10 @@ impl Server {
                     None => Direction::Both,
                 };
                 let kinds = edge_kinds(a)?;
+                let question = opt_str(a, "question")?.unwrap_or("");
                 let text = explore::explore(
                     g,
-                    opt_str(a, "question")?.unwrap_or(""),
+                    question,
                     &list(a, "seeds")?,
                     &explore::Options {
                         mode,
@@ -582,7 +592,18 @@ impl Server {
                         token_budget: token_budget(a)?,
                         embeddings: self.embeddings.as_ref(),
                     },
-                )?;
+                )
+                .map_err(|e| {
+                    // No node matches: the question may name a member nothing indexed declares.
+                    if !e.is::<explore::NoMatch>() {
+                        return e;
+                    }
+                    let words = explore::member_words(question);
+                    match usages::pointer(g, self.cur.root(), &words) {
+                        Some(pointer) => anyhow!("{e}; {pointer}"),
+                        None => e,
+                    }
+                })?;
                 Ok(Value::String(text))
             }
             "search_symbols" => {
@@ -590,12 +611,39 @@ impl Server {
                     .iter()
                     .map(|k| SymKind::parse(k).ok_or_else(|| anyhow!("unknown kind `{k}`")))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(query::search(
+                let q = a.get("query").and_then(Value::as_str).unwrap_or("");
+                let mut v = query::search(
                     g,
-                    a.get("query").and_then(Value::as_str).unwrap_or(""),
+                    q,
                     &kinds,
                     a.get("path").and_then(Value::as_str),
                     uint(a, "limit", 20)?,
+                );
+                // No node has the name: it may be a member nothing indexed declares.
+                if let Some(note) = v["note"].as_str()
+                    && let Some(pointer) = usages::pointer(g, self.cur.root(), &[q.trim()])
+                {
+                    v["note"] = json!(format!("{note}; {pointer}"));
+                }
+                Ok(v)
+            }
+            "find_usages" => {
+                let of = match opt_str(a, "of")? {
+                    Some(_) => Some(node_arg(g, a, "of", &mut self.notes)?),
+                    None => None,
+                };
+                let name = match (opt_str(a, "name")?, of) {
+                    (Some(name), _) => name.trim(),
+                    (None, Some(field)) if g.is_field(field) => &g.nodes[field].name,
+                    _ => anyhow::bail!("pass `name`, or a field as `of`"),
+                };
+                anyhow::ensure!(!name.is_empty(), "`name` must not be empty");
+                Ok(usages::find_usages(
+                    g,
+                    self.cur.root(),
+                    name,
+                    of,
+                    uint(a, "limit", 100)?.max(1),
                 ))
             }
             "get_symbol" => {
@@ -1153,7 +1201,7 @@ fn tests_for_description() -> String {
 fn base_tool_definitions() -> Value {
     let edge_kinds = json!({
         "type": "array",
-        "items": { "type": "string", "enum": ["contains", "imports", "calls", "inherits", "references"] },
+        "items": { "type": "string", "enum": ["contains", "imports", "calls", "inherits", "references", "reads", "writes"] },
         "description": "Edge kinds to follow (default: all)."
     });
     json!([
@@ -1183,7 +1231,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "explore",
-            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context.",
+            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. Fields are shown when the question names them and no symbol matches as well (else pass the field's id in seeds), or with edge_kinds. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
             "inputSchema": { "type": "object", "properties": {
                 "question": { "type": "string", "description": "Natural-language question or keywords, e.g. `how does UserService create users`." },
                 "seeds": { "type": "array", "items": { "type": "string" }, "description": "Explicit start nodes (ids, unique names or file paths) instead of matching the question." },
@@ -1196,17 +1244,26 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "search_symbols",
-            "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched.",
+            "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched. Fields come after the symbols matching as well and take at most half of the results when enough symbols match, unless kinds=[field] asks for them.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Name or fragment, e.g. `UserService`, `auth login`, `Graph::load`." },
-                "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro"] } },
+                "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro", "field"] } },
                 "path": { "type": "string", "description": "Only nodes whose file path contains this string." },
                 "limit": { "type": "integer", "description": "Default 20." }
             }, "required": ["query"] }
         },
         {
+            "name": "find_usages",
+            "description": "Who reads or writes a field, or where a key or string is used, by enclosing symbol with kind and lines; then declared_in lists what declares it. Use it instead of grep. With `of` (the type or constant declaring the field): the uses the graph links to that field, read or write, with their confidence when not exact; then, as unattributed, the uses with no known owner in the files that reference it (before renaming or removing the field, check them and call without `of` too). Without: every use of the name in JS/TS, Python and Rust files, whatever declares it (accesses `x.name` and `x[\"name\"]`, object, dict and struct literal keys, destructuring, keyword arguments, JSX attributes, strings equal to it), with `of` when the graph knows the owner. For what breaks if a field changes, see impact_analysis.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`. Not needed when `of` is a field." },
+                "of": { "type": "string", "description": "Owner (id or unique name), e.g. `Machine`, or the field itself, `src/types.ts::Machine::still`. If the name is not one of its fields, the uses in the files that reference it are listed, with a note." },
+                "limit": { "type": "integer", "description": "Usage groups, declaring symbols and unattributed groups listed, each (default 100)." }
+            } }
+        },
+        {
             "name": "get_symbol",
-            "description": "Details of one node: signature, doc, parent, all incoming/outgoing relations grouped by kind, and its source code.",
+            "description": "Details of one node: signature, doc, parent, names of its fields, all incoming/outgoing relations grouped by kind, and its source code.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string", "description": "Node id (or unique name / file path). `<file>::<name>` with the wrong file resolves to the only symbol with that name, with a note." },
                 "include_code": { "type": "boolean", "description": "Include source (default true)." }
@@ -1240,7 +1297,7 @@ fn base_tool_definitions() -> Value {
             "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only what fits within the file's size is kept: the importers, then the symbol names.",
             "inputSchema": { "type": "object", "properties": {
                 "path": { "type": "string", "description": "Repo-relative file path." },
-                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions; full: the whole signature, the doc comment, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions, and the fields of a type or constant by name, on one line; full: the whole signature, the doc comment, every field with its signature, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
             }, "required": ["path"] }
         },
         {
@@ -1250,7 +1307,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "diff_impact",
-            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
+            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code; a changed field is listed alone, but what depends on its type or constant counts as affected too; an added or removed field is listed as a change to its type or constant), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
             "inputSchema": { "type": "object", "properties": {
                 "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
@@ -1282,7 +1339,7 @@ fn base_tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "level": { "type": "string", "enum": ["file", "module"], "description": "Units to find cycles between (default file)." },
                 "depth": { "type": "integer", "description": "module level: directory depth of a module (default 2)." },
-                "edge_kinds": { "type": "array", "items": { "type": "string", "enum": ["imports", "calls", "inherits", "references"] }, "description": "Dependencies to follow (default imports)." },
+                "edge_kinds": { "type": "array", "items": { "type": "string", "enum": ["imports", "calls", "inherits", "references", "reads", "writes"] }, "description": "Dependencies to follow (default imports)." },
                 "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Least confidence of the edges followed (default inferred: guesses would add spurious cycles)." },
                 "max_length": { "type": "integer", "description": "Longest cycle reported, in units (2-20, default 6)." },
                 "limit": { "type": "integer", "description": "Components listed (default 20)." }
@@ -1300,7 +1357,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "impact_analysis",
-            "description": "Everything that transitively depends on a symbol or file (and its members): what may break if it changes. Grouped by file. Methods also count callers of the interface/base-class methods they override (listed in overridden_members). When the text answer exceeds token_budget it starts with a summary (counts per directory, test files, every direct dependent) and only the per-file detail of indirect dependents is cut; format=json is always the full list.",
+            "description": "Everything that transitively depends on a symbol or file (and its members): what may break if it changes. Grouped by file. A type includes who reads or writes its fields, except ambiguous uses, followed only from the field itself. Methods also count callers of the interface/base-class methods they override (listed in overridden_members). When the text answer exceeds token_budget it starts with a summary (counts per directory, test files, every direct dependent) and only the per-file detail of indirect dependents is cut; format=json is always the full list.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string" },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
@@ -1390,6 +1447,37 @@ mod tests {
             v.to_string(),
             r#"{"note":"resolved to b.ts::f (not in a.ts); summary first","target":"f"}"#
         );
+    }
+
+    #[test]
+    fn schemas_list_the_kinds_of_fields_and_their_accesses() {
+        let tools = tool_definitions();
+        let allowed = |tool: &str, argument: &str| -> Vec<&str> {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .and_then(|t| t["inputSchema"]["properties"][argument]["items"]["enum"].as_array())
+                .unwrap_or_else(|| panic!("{tool} has no enum for {argument}"))
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        };
+        let kinds = allowed("search_symbols", "kinds");
+        assert!(kinds.contains(&"field"));
+        assert!(kinds.iter().all(|k| SymKind::parse(k).is_some()));
+        for tool in [
+            "explore",
+            "get_neighbors",
+            "find_paths",
+            "find_cycles",
+            "audit_edges",
+        ] {
+            let kinds = allowed(tool, "edge_kinds");
+            assert!(kinds.ends_with(&["reads", "writes"]), "{tool}: {kinds:?}");
+            assert!(kinds.iter().all(|k| EdgeKind::parse(k).is_some()));
+        }
     }
 
     #[test]

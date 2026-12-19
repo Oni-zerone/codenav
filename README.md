@@ -13,15 +13,18 @@ repo ──walk (.gitignore)──▶ tree-sitter parse (parallel) ──▶ fac
 ```
 
 - **Nodes**: files, symbols (`class`, `struct`, `enum`, `interface` = trait/protocol, `type`,
-  `function`, `method`, `module`, `constant`, `macro`), external packages (`ext:requests`) and, in
+  `function`, `method`, `module`, `constant`, `macro`), `field`s (fields of types and keys of
+  constants, in TypeScript/JavaScript, Python and Rust), external packages (`ext:requests`) and, in
   JS/TS, the runtime global APIs the code uses (`global:localStorage`, `global:fetch`,
   `document`, `window`, `navigator`, `sessionStorage`, `indexedDB`, `globalThis`, `process`), so
   that "who uses localStorage" has an answer (`get_neighbors`, `explore`).
 - **Edges**: `contains`, `imports`, `calls`, `inherits` (extends/implements/conformance),
-  `references` (use of a type). Every edge has an occurrence count, the lines where it occurs
-  (`call_sites` for calls, shown by `get_symbol`, `get_neighbors` and `explore`) and a confidence
-  (`exact`, `inferred`, `ambiguous`).
-- **Stable, readable ids**: `src/graph.rs::Graph::load`, `py/app/models.py::User`.
+  `references` (use of a type), and to a field `reads` and `writes`. Every
+  edge has an occurrence count, the lines where it occurs (`call_sites` for calls, shown by
+  `get_symbol`, `get_neighbors` and `explore`) and a confidence (`exact`, `inferred`,
+  `ambiguous`).
+- **Stable, readable ids**: `src/graph.rs::Graph::load`, `py/app/models.py::User`,
+  `src/types.ts::Machine::still` (a field; nested keys follow: `src/theme.ts::COLORS::dark::ink`).
 
 Supported languages: **Rust, Python, TypeScript/TSX, JavaScript/JSX, Go, Swift**.
 
@@ -54,6 +57,26 @@ priority: same file → imported files → same directory → same crate (Rust) 
   nodes, and the identifiers using them become `references` edges (except those shadowed by a
   parameter or a local variable with the same name, and names inside `import`/`export`).
 
+A field is linked to the code using it, `reads` (accesses, destructuring, calls of a function in a
+field) or `writes` (assignments, object, dict and struct literal keys, Python keyword arguments),
+when the code says whose field it is:
+
+- `this.still` / `self.still`: the field of the type around, or of one it inherits from;
+- `SHEETS.pullup_bar`, `Color.Red`: the field of the type or constant with that name, unless a
+  parameter or local variable has it there (in JS/TS also one of a block outside functions);
+- `m.still`, `{ still: true }`: the type of the value is not known, so the field of the types
+  named by the code around (its annotations, constructors, and the fields of its class) that
+  declare `still`: `inferred` if there is one, `ambiguous` if they are two or three.
+
+With no such type there is no edge, and only `find_usages` lists the use: always without `of`,
+with `of` (as `unattributed`) only when the file references the owner.
+
+Fields are details of their owner, so the other tools keep them in second place: a field is in its
+owner's community, does not count in `module_graph`, in the rankings or in `insights`, comes
+after the symbols that match a search as well, and a bare name shared with a symbol means the
+symbol. `impact_analysis` and `tests_for` follow the `ambiguous` uses of a field only when asked
+about the field itself, not about its type or file.
+
 When the way the graph is extracted or resolved changes, indexes built by earlier versions are
 considered out of date and rebuilt automatically.
 
@@ -61,8 +84,8 @@ Every edge says how sure the link is (`confidence`):
 
 | Confidence | When |
 |---|---|
-| `exact` | containment and imports; a single candidate in the same file, in an imported file, or named by a qualifier (`self.foo()`, `Store::new()`, `store.New()`) |
-| `inferred` | a single candidate found by proximity (same directory or crate) or unique in the repository, or a unique method called on a value of unknown type (`x.save()`) |
+| `exact` | containment and imports; a single candidate in the same file, in an imported file, or named by a qualifier (`self.foo()`, `Store::new()`, `store.New()`, `SHEETS.bench`) |
+| `inferred` | a single candidate found by proximity (same directory or crate) or unique in the repository, or a unique method or field used on a value of unknown type (`x.save()`, `x.still`), or an inherited field, or one whose owner is reached through a file re-exporting it, a default import, or a name the module also binds in another way |
 | `ambiguous` | one of several same-named candidates, or a common method on a value of unknown type: it may be a false positive |
 
 When the same relation occurs several times, one sure occurrence is enough to make it sure.
@@ -126,10 +149,12 @@ the root. On macOS and Windows patterns are case-insensitive, as in git.
 
 The index is saved in `.codenav/` (which holds its own `.gitignore`, so it stays out of version
 control): `graph.cnav`, in a binary format that loads in a few milliseconds. To read it or process
-it with other tools, `codenav export` prints it as JSON. JSON indexes from earlier versions are
-read as they are and rewritten in the new format by the next save. `codenav tool` checks for
-sources newer than the index and re-indexes if there are any; `--no-refresh` (or the
-`CODENAV_NO_REFRESH` variable) skips the check, which helps scripts making many calls in a row.
+it with other tools, `codenav export` prints it as JSON. Indexes from earlier versions (JSON, or
+binary since format v4) are read as they are and rewritten in the new format by the next save.
+`codenav tool` checks for sources newer than the index and re-indexes if there are any;
+`--no-refresh` (or the `CODENAV_NO_REFRESH` variable) skips the check, which helps scripts making
+many calls in a row. Even then, an index written by an earlier version is rebuilt, once, if the way
+codenav analyzes the code has changed since.
 
 `serve` starts right away from the saved index and, while it runs, keeps it up to date by itself
 (turn it off with `--no-refresh`): a background thread checks every few seconds whether the
@@ -137,8 +162,8 @@ sources changed or HEAD moved, reads only the modified files again (the facts ex
 others stay in memory), recomputes the links and swaps the graph in. Queries always answer from
 the latest graph without waiting for scans or re-indexing; `graph_overview` reports `reindexing`
 while one is running. The graph is identical to the one a full `codenav index` builds, which
-remains the way to start from scratch, like the `reindex` tool. `diff_impact` updates the graph
-before answering, because it must match the current files.
+remains the way to start from scratch, like the `reindex` tool. `diff_impact` and `find_usages`
+update the graph before answering, because it must match the current files.
 
 ## VS Code extension
 
@@ -151,21 +176,22 @@ code, compiled to WebAssembly (the `wasm/` crate).
 
 | Tool | What it is for |
 |---|---|
-| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`) |
+| `explore` | A natural-language question → the relevant subgraph in one call (BFS/DFS, explicit seeds, `token_budget`). Starting nodes are picked from names and doc comments (word variants included); when the question barely matches the code, the answer says so (`low_confidence: true`). A field the question names is a starting node unless a symbol matches that name as well (then pass the field's id in `seeds`); the others are drawn only with `edge_kinds` |
 | `graph_overview` | State of the index (the Git commit and branch it was built from, uncommitted changes, warnings when HEAD moved or sources changed), languages, counts, most depended-on symbols/files, main external dependencies, largest communities |
 | `module_graph` | Architecture: dependencies aggregated between directories/components |
 | `insights` | What deserves a look: surprising connections between files (low confidence, few links between communities, peripheral code reaching a hub), bridge nodes between communities (approximate betweenness) and suggested questions |
-| `diff_impact` | Impact of a set of Git changes (uncommitted, staged, or `base...HEAD`): changed symbols, new/deleted files, everything that depends on them, communities and modules touched. `path` limits both sides to a directory, but keeps the tests depending on it wherever they are. When the text exceeds the budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols are cut first |
+| `diff_impact` | Impact of a set of Git changes (uncommitted, staged, or `base...HEAD`): changed symbols, new/deleted files, everything that depends on them, communities and modules touched. A changed field is listed alone, but what depends on its owner (the type, the constant, or the file of a constant without a node) is affected as well as who uses the field; an added or removed one counts as a change to its owner, and the removed ones are listed. `path` limits both sides to a directory, but keeps the tests depending on it wherever they are. When the text exceeds the budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols are cut first |
 | `tests_for` | Tests to run after a change: test files (by path convention, never by name similarity) that depend on the symbol or file, direct and indirect, with distance and path |
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
-| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for |
-| `get_symbol` | Details of a node: signature, doc, incoming/outgoing relations by kind, source code |
+| `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string). Fields take at most half of the results when other things match too, unless `kinds` asks for them |
+| `find_usages` | Who reads or writes a field, where a key or string is used: the uses by enclosing symbol, with kind and lines, then what declares the name (`declared_in`). With `of` (the owner, or the field itself) the uses linked to that field in the graph, then apart (`unattributed`) those with no known owner in the files that reference it; without, every use of the name in the files. See [Member usages](#member-usages-find_usages) |
+| `get_symbol` | Details of a node: signature, doc, names of its `fields`, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
-| `file_outline` | Symbols of a file (nested, named relative to the file: the id is `<file>::<name>`), imports, importers, other files it interacts with most (`related_files`, up to 25). `detail`: `names` (name, kind, lines), `signatures` (default: signatures without the body of one-line definitions), `full` (whole signatures and docs). Except with `full`, `related_files` leaves out the files already in `imports` and `imported_by`. When the outline would be larger than the file, a `note` says `read_code` is cheaper and the default answer keeps only what fits within the file's size: `imported_by` first, which reading the file does not tell, then the symbol names |
+| `file_outline` | Symbols of a file (nested, named relative to the file: the id is `<file>::<name>`), imports, importers, other files it interacts with most (`related_files`, up to 25). `detail`: `names` (name, kind, lines), `signatures` (default: signatures without the body of one-line definitions, and the field names of a type or constant on one line, `fields: [name, "two words", …(+5)]`, quoted when they are not plain names), `full` (whole signatures, docs, and every field with its signature). Except with `full`, `related_files` leaves out the files already in `imports` and `imported_by`. When the outline would be larger than the file, a `note` says `read_code` is cheaper and the default answer keeps only what fits within the file's size: `imported_by` first, which reading the file does not tell, then the symbol names |
 | `audit_edges` | Checking the resolver: edges by kind and confidence, then those of one level (default `ambiguous`) with file and line |
-| `impact_analysis` | Everything that transitively depends on a symbol/file: what breaks if it changes. For a method it also counts callers of the methods it overrides (interfaces, base classes). When the text exceeds the budget it starts with a summary (counts per directory, test files, every direct dependent) and only the detail of indirect dependents is cut |
+| `impact_analysis` | Everything that transitively depends on a symbol/file: what breaks if it changes. For a type, also who reads or writes its fields. For a method it also counts callers of the methods it overrides (interfaces, base classes). When the text exceeds the budget it starts with a summary (counts per directory, test files, every direct dependent) and only the detail of indirect dependents is cut |
 | `read_code` | Reads a range of lines of a file of the repository |
 | `list_projects` | The repositories served (the name to pass as `project` to any tool), which one is the default and which are loaded |
 | `reindex` | Rebuilds the graph from scratch (reads every file again) |
@@ -178,6 +204,64 @@ line says so and gives the `token_budget` needed to see everything, plus a hint 
 request. A cut drops whole trailing sections of the result where it can, and the notice names what
 was left out (`; cut: indirect, tests`). With `format: "json"` you get the full JSON result
 instead, with no budget.
+
+### Member usages (`find_usages`)
+
+`find_usages` answers "who reads this field" or "where is this key used" with the enclosing
+symbols instead of raw lines. With `of`, the type or constant declaring the field, it lists first the
+uses the graph links to that field (`{"of":"src/types.ts::Machine::still"}`, the field itself, does
+the same without `name`):
+
+```
+codenav tool find_usages '{"name":"still","of":"Machine"}'
+
+name: still
+of: src/types.ts::Machine
+note: files that do not reference src/types.ts::Machine were not searched: call without `of` for the uses there; `unattributed` uses have no known owner, some may be of this field; 1 use of other owners left out
+usages:
+  - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred
+  - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred
+declared_in:
+  - in: src/types.ts::Machine; lines: 1
+unattributed:
+  - in: src/use.ts::guess; kind: read; lines: 7
+```
+
+`usages` are the `reads` and `writes` edges, with the confidence of the relation when it is not
+`exact`. `unattributed` are the uses of the name with no edge, because their code does not tell
+whose field it is, in the file of the owner and those that reference it: before renaming or
+removing the field, check them and call without `of` too, for the other files. The uses linked to
+another owner are only counted, in the note. The files are read for this part alone: when they
+cannot be, the note says so and the rest of the answer stands. `impact_analysis` from the same field
+also follows who calls the code using it.
+
+Without `of`, every use of the name counts, whatever `x` is in `x.still`: the files containing the
+name are parsed when the tool is called. `kind` is then more precise (`call`,
+`read (destructuring)`, `write (object literal)`, `string`…), and a use with an edge says whose
+field it is in `of` (several owners when it is `ambiguous`), in a form to pass as `of`.
+
+```
+codenav tool find_usages '{"name":"still"}'
+
+name: still
+usages:
+  - in: src/use.ts::isFixed; kind: read; lines: 2; of: Machine; confidence: inferred
+  - in: src/use.ts::build; kind: write (object literal); lines: 4; of: Machine; confidence: inferred
+  - in: src/water.ts::calm; kind: read (destructuring); lines: 2
+…
+```
+
+When the name is not a field of `of` in the graph, a note says so and the uses are searched the
+same way, only in the file of `of` and those that reference it.
+
+The search covers TypeScript/JavaScript (member accesses, object keys, destructuring, class fields,
+constructor parameter properties, interface and type-literal properties, enum members, JSX
+attributes, strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class
+attributes, strings) and Rust (fields, `.field` also inside macro arguments, struct literals and
+patterns, strings); Go and Swift files are not searched. A string literal counts only when it is
+exactly the name. `limit` caps each list. A cut answer loses `unattributed` first, then
+`declared_in`, so a name many types declare (`id`) still shows its usages. When `search_symbols` or
+`explore` find no node for a name used as a member or key, they point to `find_usages`.
 
 ### Synonyms in `explore` (optional)
 
@@ -286,10 +370,14 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | File | Role |
 |---|---|
 | `src/lang.rs` | Supported languages, tree-sitter grammars and queries (the capture convention is documented at the top) |
-| `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types |
+| `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
+| `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
+| `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
+| `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
+| `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
@@ -297,7 +385,8 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
 
 Adding a language: the grammar in `Cargo.toml`, a variant in `Lang`, a query following the
-capture convention in `lang.rs`, and possibly import resolution in `indexer.rs`.
+capture convention in `lang.rs` (optionally a member query, for fields and `find_usages`), and possibly
+import resolution in `indexer.rs`.
 `codenav ast file.ext` helps to find the node names.
 
 ## Known limits and roadmap
@@ -308,6 +397,16 @@ capture convention in `lang.rs`, and possibly import resolution in `indexer.rs`.
   whole repository (about 17 ms for one file in a 360-file repository, 50 ms with 13k symbols, in
   the background); resolving only what a change affects would make it faster on large
   repositories.
+- Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
+  Go or Swift; not for Python attributes only set in methods (`self.x = …` in `__init__`), Rust enum
+  variants and inline parameter types.
+- Some uses of a field get no edge: constants imported with an alias (`import { SHEETS as S }`) or
+  reached through a module (`module.SHEETS.x`), `cls.x` in Python, JSX attributes
+  (`<Card title="…">` does not write `Props.title`), and values whose type the code around does
+  not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only those in
+  files that reference the owner, which these often do not.
+- A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
+  or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.

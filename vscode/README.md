@@ -6,7 +6,7 @@ the same graph LLMs navigate over MCP.
 To see it, just **open a `.cnav` file** (from the Explorer, from Quick Open or with
 `code .codenav/graph.cnav`): the extension opens it as a graph. The file is binary: it is decoded
 by codenav's own Rust code, compiled to WebAssembly and shipped with the extension (to see it as
-JSON: `codenav export`). JSON `.cnav` files from earlier versions open too. A `.cnav` copied out
+JSON: `codenav export`). `.cnav` files from earlier versions (JSON, binary v4) open too. A `.cnav` copied out
 of `.codenav/` works as well: sources are looked up in the root recorded at indexing time.
 
 ## Views
@@ -24,8 +24,11 @@ Interactions:
 - **double-click**: goes one level down (directory → file → focus, or re-centres the focus);
 - **Open** / click the path: opens the source at the symbol's line;
 - symbol search in the toolbar (`Cmd/Ctrl+F`), `Alt+←` to go back;
-- filters by edge kind (`calls`, `imports`, `references`, `inherits`, `contains`) and layouts
-  (force, tree, concentric, circle, grid).
+- filters by edge kind (`calls`, `imports`, `references`, `inherits`, `reads`, `writes`,
+  `contains`) and layouts (force, tree, concentric, circle, grid);
+- **fields** (format v5: fields of types, keys of constants) are hidden by default, with the edges
+  that read and write them, in the views and in the search: tick *fields* next to the edge filters
+  to see them. A field you focus on is always drawn.
 
 **Colours by community**: with a recent codenav index (format v2 or later) nodes are coloured by
 structural *community*, that is the groups of code that depend on each other more than on the
@@ -42,7 +45,7 @@ with the number of occurrences.
 | Command | |
 |---|---|
 | `CodeNav: Show Code Graph` | Opens the graph panel (also from the icon in the editor title bar). |
-| `CodeNav: Reveal in Code Graph` | Focuses on the symbol under the cursor (editor context menu) or on the file (Explorer menu). |
+| `CodeNav: Reveal in Code Graph` | Focuses on the symbol under the cursor (editor context menu; a field only when fields are shown, its type or constant otherwise) or on the file (Explorer menu). |
 | `CodeNav: Re-index Repository` | Runs `codenav index` on the folder. |
 
 The graph refreshes by itself when the `.cnav` file changes (for instance when `codenav serve`
@@ -79,4 +82,6 @@ Layout:
 - `src/graphStore.ts`: loading `.cnav` files (cached per file) and the file watcher;
 - `src/graphPanel.ts`: webview and message protocol, command panel and custom editor for `*.cnav`;
 - `src/extension.ts`: commands;
-- `media/main.js`, `media/main.css`: webview UI (Cytoscape.js + the fcose layout).
+- `media/main.js`, `media/main.css`: webview UI (Cytoscape.js + the fcose layout);
+- `media/savedState.js`: restoring the webview state VS Code saved, also from older versions
+  (pure, tested).

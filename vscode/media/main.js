@@ -9,7 +9,8 @@
   }
   const $ = (id) => document.getElementById(id);
 
-  const ALL_EDGE_KINDS = ['calls', 'imports', 'references', 'inherits', 'contains'];
+  const FIELD_EDGE_KINDS = ['reads', 'writes'];
+  const ALL_EDGE_KINDS = ['calls', 'imports', 'references', 'inherits', ...FIELD_EDGE_KINDS, 'contains'];
   const NODE_COLORS = {
     dir: '#7f8c8d',
     file: '#4e79a7',
@@ -24,12 +25,15 @@
     method: '#8cd17d',
     constant: '#bab0ac',
     macro: '#e15759',
+    field: '#d7b5a6',
   };
   const EDGE_COLORS = {
     calls: '#e8a33d',
     imports: '#4e79a7',
     references: '#9467bd',
     inherits: '#e15759',
+    reads: '#76b7b2',
+    writes: '#ff9da7',
     contains: '#8a8a8a',
   };
   // Categorical palette for communities (Tableau 10, then golden-angle hues).
@@ -55,16 +59,24 @@
     calls: 'called by',
     inherits: 'inherited by',
     references: 'referenced by',
+    reads: 'read by',
+    writes: 'written by',
   };
 
   const defaults = {
-    params: { mode: 'modules', edgeKinds: ALL_EDGE_KINDS.slice(), showExternal: false, direction: 'both' },
+    params: {
+      mode: 'modules',
+      edgeKinds: ALL_EDGE_KINDS.slice(),
+      showExternal: false,
+      showFields: false,
+      direction: 'both',
+    },
     depths: { modules: 2, focus: 1 },
     layout: window.cytoscapeFcose ? 'fcose' : 'cose',
     colorBy: 'community',
     history: [],
   };
-  const state = Object.assign({}, defaults, vscode.getState() || {});
+  const state = restoreState(defaults, vscode.getState(), FIELD_EDGE_KINDS);
   let lastRequest = '';
   let selectedId = null;
   let info = null;
@@ -204,6 +216,7 @@
       case 'type': return 'round-tag';
       case 'constant': return 'triangle';
       case 'macro': return 'star';
+      case 'field': return 'pentagon';
       default: return 'ellipse';
     }
   }
@@ -358,6 +371,7 @@
     $('layout').value = state.layout;
     $('colorBy').value = state.colorBy;
     $('showExternal').checked = !!p.showExternal;
+    $('showFields').checked = !!p.showFields;
     document.querySelectorAll('#edgeKinds input[value]').forEach((cb) => {
       cb.checked = p.edgeKinds.includes(cb.value);
       // Containment is drawn as nesting outside of Focus.
@@ -530,7 +544,12 @@
     panel.querySelectorAll('.rels a').forEach((el) => {
       el.onclick = (e) => {
         e.preventDefault();
-        go({ mode: 'focus', center: d.id, direction: el.dataset.dir, edgeKinds: [el.dataset.kind] });
+        const { kind, dir } = el.dataset;
+        const changes = { mode: 'focus', center: d.id, direction: dir, edgeKinds: [kind] };
+        // These lead to fields: with fields hidden there would be nothing to show.
+        const toFields = FIELD_EDGE_KINDS.includes(kind) || (kind === 'contains' && dir === 'out' && d.containsFields);
+        if (toFields) changes.showFields = true;
+        go(changes);
       };
     });
   }
@@ -607,7 +626,8 @@
       closeResults();
       return;
     }
-    searchTimer = setTimeout(() => vscode.postMessage({ type: 'search', query: q }), 120);
+    const showFields = !!state.params.showFields;
+    searchTimer = setTimeout(() => vscode.postMessage({ type: 'search', query: q, showFields }), 120);
   });
 
   $('search').addEventListener('keydown', (e) => {
@@ -698,6 +718,7 @@
     renderLegend();
   };
   $('showExternal').onchange = (e) => go({ showExternal: e.target.checked }, false);
+  $('showFields').onchange = (e) => go({ showFields: e.target.checked }, false);
   document.querySelectorAll('#edgeKinds input[value]').forEach((cb) => {
     cb.onchange = () => {
       const kinds = [...document.querySelectorAll('#edgeKinds input[value]:checked')].map((c) => c.value);
