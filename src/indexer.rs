@@ -1194,32 +1194,34 @@ impl<'a> Builder<'a> {
             return;
         }
         for set in self.imported.values_mut() {
-            add_reexported(set, &self.reexports);
+            let mut queue: Vec<usize> = set.iter().copied().collect();
+            while let Some(f) = queue.pop() {
+                for &n in self.reexports.get(&f).into_iter().flatten() {
+                    if set.insert(n) {
+                        queue.push(n);
+                    }
+                }
+            }
         }
     }
 
-    /// Whether file `fi` imports `name` from the file `file`, or from one re-exporting it.
+    /// Whether file `fi` imports `name` from the file `file` itself. Not through a file
+    /// re-exporting it: the name may be that of something else there.
     fn imports_name_from(&self, fi: usize, name: &str, file: usize) -> bool {
         let f = self.facts[fi];
         let sources = f.import_bindings.iter().filter(|(bound, _)| bound == name);
         // An import without names is that of a JS/TS module.
-        let imports = sources.flat_map(|(_, path)| {
+        let mut imports = sources.flat_map(|(_, path)| {
             f.imports.iter().filter(move |i| {
                 i.path == *path && (i.names.is_empty() || i.names.iter().any(|n| n == name))
             })
         });
-        let mut files: HashSet<usize> = HashSet::new();
-        for import in imports {
-            for target in self.import_targets(fi, import).iter() {
-                if let Target::File(n) = *target {
-                    files.insert(n);
-                }
-            }
-        }
-        if !files.contains(&file) {
-            add_reexported(&mut files, &self.reexports);
-        }
-        files.contains(&file)
+        imports.any(|import| {
+            let targets = self.import_targets(fi, import);
+            targets
+                .iter()
+                .any(|t| matches!(*t, Target::File(n) if n == file))
+        })
     }
 
     fn resolve_imports(&mut self) {
@@ -2051,18 +2053,6 @@ impl<'a> Builder<'a> {
 
 /// What an import resolves to, shared by the passes that need it.
 type Targets = Rc<[Target]>;
-
-/// Adds to `files` those they re-export (`reexports`: file -> files), transitively.
-fn add_reexported(files: &mut HashSet<usize>, reexports: &HashMap<usize, HashSet<usize>>) {
-    let mut queue: Vec<usize> = files.iter().copied().collect();
-    while let Some(f) = queue.pop() {
-        for &n in reexports.get(&f).into_iter().flatten() {
-            if files.insert(n) {
-                queue.push(n);
-            }
-        }
-    }
-}
 
 #[derive(Clone)]
 enum Target {

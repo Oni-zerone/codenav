@@ -2,7 +2,7 @@
 //! into raw facts (definitions, impl blocks, references, imports, members). No cross-file
 //! resolution happens here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
@@ -91,6 +91,10 @@ pub struct FileFacts {
     /// Names bound by `import { a } from 'p'` / `import a from 'p'` (JS/TS) or
     /// `from p import a` (Python), with `p`; not those given another name (`a as b`).
     pub import_bindings: Vec<(String, String)>,
+    /// Imported names that may be something else than what their source calls so: the
+    /// default import of a JS/TS module, a Python name that the file also binds in another
+    /// way (an assignment, a definition, another import).
+    pub unsure_names: HashSet<String>,
     /// Fields and constant keys declared, and where names are used as members. Empty for
     /// languages without a member query.
     pub members: Members,
@@ -391,9 +395,10 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         has_exports: false,
         is_module: false,
         import_bindings: Vec::new(),
+        unsure_names: HashSet::new(),
         members: Members::default(),
     };
-    let mut export_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut export_names: HashSet<String> = HashSet::new();
     // Calls and values take a name as bound in the whole function around its binding;
     // members in its own scope, also outside functions.
     let mut locals = LocalNames::default();
@@ -474,11 +479,14 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
             export_names.insert(text(*n));
         } else if let (Some(n), Some(from)) = (caps.get("import.binding"), caps.get("import.from"))
         {
+            if n.parent().is_some_and(|p| p.kind() == "import_clause") {
+                facts.unsure_names.insert(text(*n));
+            }
             facts.import_bindings.push((text(*n), text(*from)));
         } else if let Some(node) = caps.get("binding.pattern") {
             locals.bind(*node, enclosing_function(*node), source);
             member_locals.bind(*node, binding_scope(*node), source);
-        } else if let Some(node) = caps.get("binding.loop_pattern") {
+        } else if let Some(node) = caps.get("binding.of_members") {
             member_locals.bind(*node, binding_scope(*node), source);
         } else if let Some(node) = caps.get("valueref") {
             if in_import_or_export(*node) {
@@ -556,7 +564,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         }
     }
     // A supertype is also matched as a plain type reference: keep only the inheritance.
-    let bases: std::collections::HashSet<usize> = facts
+    let bases: HashSet<usize> = facts
         .refs
         .iter()
         .filter(|r| r.kind == RefKind::Base)
@@ -566,6 +574,10 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         .refs
         .retain(|r| r.kind != RefKind::TypeRef || !bases.contains(&r.byte));
     let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&tree, source));
+    if let Some(scopes) = &python_scopes {
+        let rebound = scopes.rebound_imports();
+        facts.unsure_names.extend(rebound.map(str::to_string));
+    }
     let is_local = |name: &str, byte: usize| match &python_scopes {
         Some(scopes) => scopes.is_local(name, byte),
         None => member_locals.bound_at(name, byte),
@@ -619,11 +631,28 @@ const BLOCK_KINDS: &[&str] = &[
 /// What else than a function bounds a `var`.
 const VAR_SCOPE_KINDS: &[&str] = &["class_static_block", "internal_module", "module"];
 
+/// Whether `name` is that of a function declaration: bound around it, not only inside.
+fn is_declared_function(name: Node) -> bool {
+    let is_declaration = |n: Node| {
+        matches!(
+            n.kind(),
+            "function_declaration" | "generator_function_declaration"
+        )
+    };
+    name.kind() == "identifier" && name.parent().is_some_and(is_declaration)
+}
+
 /// The scope of the names bound by `pattern`: the block around for the block-scoped ones,
-/// the function for `var` and parameters; `None` at the top level.
+/// the function for `var`, parameters and the name of a function expression; `None` at the
+/// top level.
 fn binding_scope(pattern: Node) -> Option<Node> {
     let block_scoped = is_block_scoped(pattern);
-    std::iter::successors(pattern.parent(), |n| n.parent()).find(|n| {
+    let binder = pattern.parent();
+    let around = match binder {
+        Some(function) if is_declared_function(pattern) => function.parent(),
+        _ => binder,
+    };
+    std::iter::successors(around, |n| n.parent()).find(|n| {
         FUNCTION_KINDS.contains(&n.kind())
             || VAR_SCOPE_KINDS.contains(&n.kind())
             || (block_scoped && BLOCK_KINDS.contains(&n.kind()))
@@ -642,7 +671,7 @@ fn is_block_scoped(pattern: Node) -> bool {
         "variable_declarator" => binder
             .parent()
             .is_some_and(|declaration| declaration.kind() != "variable_declaration"),
-        _ => false,
+        _ => is_declared_function(pattern),
     }
 }
 

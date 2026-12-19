@@ -221,8 +221,12 @@ const JS_COMMON_QUERY: &str = r#"
 (variable_declarator name: (_) @binding.pattern)
 (catch_clause parameter: (_) @binding.pattern)
 (for_in_statement left: (identifier) @binding.pattern)
-; Only for the members: calls and values do not look at it.
-(for_in_statement left: [(object_pattern) (array_pattern)] @binding.loop_pattern)
+; Only for the members: calls and values do not look at them.
+(for_in_statement left: [(object_pattern) (array_pattern)] @binding.of_members)
+(function_declaration name: (identifier) @binding.of_members)
+(generator_function_declaration name: (identifier) @binding.of_members)
+(function_expression name: (identifier) @binding.of_members)
+(generator_function name: (identifier) @binding.of_members)
 
 ; Values that may name a top-level constant.
 (identifier) @valueref

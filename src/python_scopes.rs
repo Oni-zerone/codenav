@@ -1,16 +1,22 @@
-//! The names bound inside the functions, classes and comprehensions of a Python file, to
-//! tell a local `settings` from the module's constant of the same name.
+//! The names bound in the scopes of a Python file, to tell a local `settings` from the
+//! module's constant of the same name, and an imported name from one bound again.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-/// The scopes of a file below the module, in source order (an outer one comes first).
+/// The scopes of a file, in source order (an outer one comes first).
 pub(crate) struct PythonScopes<'s> {
     source: &'s [u8],
+    /// The module is the first.
     scopes: Vec<Scope<'s>>,
+    /// Name imported for the module or a function -> the module it comes from (empty for
+    /// `import name`).
+    imports: HashMap<&'s str, &'s str>,
 }
+
+const MODULE: usize = 0;
 
 struct Scope<'s> {
     kind: ScopeKind,
@@ -24,6 +30,7 @@ struct Scope<'s> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
+    Module,
     Function,
     /// Its names are not visible in the scopes inside.
     Class,
@@ -40,19 +47,24 @@ impl<'s> PythonScopes<'s> {
     pub fn new(tree: &Tree, source: &'s [u8]) -> Self {
         let mut scopes = PythonScopes {
             source,
-            scopes: Vec::new(),
+            scopes: vec![Scope {
+                kind: ScopeKind::Module,
+                bytes: 0..usize::MAX,
+                iterable: 0..0,
+                parent: None,
+                names: HashMap::new(),
+            }],
+            imports: HashMap::new(),
         };
         let mut cursor = tree.walk();
-        let mut current = None;
+        let mut current = MODULE;
         loop {
             let node = cursor.node();
             current = scopes.enclosing(current, |s| node.start_byte() < s.bytes.end);
             for kind in opened_scopes(node, cursor.field_name()) {
-                current = Some(scopes.open(node, kind, current));
+                current = scopes.open(node, kind, current);
             }
-            if let Some(scope) = current {
-                scopes.bind_names_of(node, scope);
-            }
+            scopes.bind_names_of(node, current);
             if cursor.goto_first_child() {
                 continue;
             }
@@ -68,25 +80,35 @@ impl<'s> PythonScopes<'s> {
     /// Names imported inside a function are not local: they stand for the imported ones.
     pub fn is_local(&self, name: &str, byte: usize) -> bool {
         let last_started = self.scopes.partition_point(|s| s.bytes.start <= byte);
-        let mut around = self.enclosing(last_started.checked_sub(1), |s| s.contains(byte));
-        let innermost = around;
-        while let Some(i) = around {
-            let scope = &self.scopes[i];
+        let innermost = self.enclosing(last_started - 1, |s| s.contains(byte));
+        let mut around = innermost;
+        while let Some(parent) = self.scopes[around].parent {
+            let scope = &self.scopes[around];
             let visible = scope.kind != ScopeKind::Class || around == innermost;
             if let Some(&local) = scope.names.get(name).filter(|_| visible) {
                 return local;
             }
-            around = self.enclosing(scope.parent, |s| s.contains(byte));
+            around = self.enclosing(parent, |s| s.contains(byte));
         }
         false
     }
 
-    /// The first scope from `from` outwards that satisfies `accept`.
-    fn enclosing(&self, from: Option<usize>, accept: impl Fn(&Scope) -> bool) -> Option<usize> {
-        std::iter::successors(from, |&i| self.scopes[i].parent).find(|&i| accept(&self.scopes[i]))
+    /// The imported names that the module also binds in another way, anywhere in the file:
+    /// which of the two a use means is not known.
+    pub fn rebound_imports(&self) -> impl Iterator<Item = &'s str> {
+        let module = &self.scopes[MODULE].names;
+        let imported = self.imports.keys().copied();
+        imported.filter(|name| module.contains_key(name))
     }
 
-    fn open(&mut self, node: Node, kind: ScopeKind, parent: Option<usize>) -> usize {
+    /// The first scope from `from` outwards that satisfies `accept`, else the module.
+    fn enclosing(&self, from: usize, accept: impl Fn(&Scope) -> bool) -> usize {
+        std::iter::successors(Some(from), |&i| self.scopes[i].parent)
+            .find(|&i| accept(&self.scopes[i]))
+            .unwrap_or(MODULE)
+    }
+
+    fn open(&mut self, node: Node, kind: ScopeKind, parent: usize) -> usize {
         let iterable = (kind == ScopeKind::Comprehension)
             .then(|| first_iterable(node))
             .flatten();
@@ -94,7 +116,7 @@ impl<'s> PythonScopes<'s> {
             kind,
             bytes: node.byte_range(),
             iterable: iterable.map_or(0..0, |n| n.byte_range()),
-            parent,
+            parent: Some(parent),
             names: HashMap::new(),
         });
         let scope = self.scopes.len() - 1;
@@ -119,11 +141,10 @@ impl<'s> PythonScopes<'s> {
             }
             // `:=` in a comprehension binds in the function around it.
             "named_expression" => {
-                let function = self.enclosing(Some(scope), |s| s.kind != ScopeKind::Comprehension);
-                if let Some(function) = function {
-                    self.bind_pattern(node.child_by_field_name("name"), function);
-                }
+                let function = self.enclosing(scope, |s| s.kind != ScopeKind::Comprehension);
+                self.bind_pattern(node.child_by_field_name("name"), function)
             }
+            "import_statement" | "import_from_statement" => self.bind_imports(node, scope),
             // `with … as x`, `except … as x`; in a `case` the name is the last child.
             "as_pattern" => {
                 let target = node.child_by_field_name("alias");
@@ -137,10 +158,35 @@ impl<'s> PythonScopes<'s> {
                 let mut cursor = node.walk();
                 for name in node.named_children(&mut cursor) {
                     let name = self.text(name);
+                    self.scopes[MODULE].names.insert(name, true);
                     self.scopes[scope].names.insert(name, false);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Binds the names of an import in `scope`. Only those given with `as` are local there:
+    /// the others stand for what they are called in their module.
+    fn bind_imports(&mut self, import: Node, scope: usize) {
+        let module = import.child_by_field_name("module_name");
+        let module = module.map_or("", |m| self.text(m));
+        let mut cursor = import.walk();
+        for name in import.children_by_field_name("name", &mut cursor) {
+            let alias = name.child_by_field_name("alias");
+            self.bind_pattern(alias, scope);
+            if alias.is_some() && scope != MODULE {
+                continue;
+            }
+            // `import a.b` binds `a`.
+            let Some(name) = alias.or_else(|| name.named_child(0)) else {
+                continue;
+            };
+            let name = self.text(name);
+            if *self.imports.entry(name).or_insert(module) != module {
+                // Two sources: the second import binds the name again.
+                self.scopes[MODULE].names.insert(name, true);
+            }
         }
     }
 
@@ -307,6 +353,51 @@ mod tests {
         ] {
             let src = format!("def f():\n    {body}\n");
             assert_eq!(local_uses(&src), [false], "{body}");
+        }
+    }
+
+    #[test]
+    fn an_import_with_an_alias_is_local_to_its_function() {
+        for import in ["import m as S", "from m import a as S"] {
+            let src = format!("def f():\n    {import}\n    S.x\nS.x\n");
+            assert_eq!(local_uses(&src), [true, false], "{import}");
+        }
+    }
+
+    #[test]
+    fn imported_names_bound_again_by_the_module() {
+        for (src, rebound) in [
+            ("from m import S\nS = f(S)", true),
+            ("from m import S\nS |= {}", true),
+            ("if a:\n    from m import S\nelse:\n    S = 1", true),
+            (
+                "try:\n    from m import S\nexcept E:\n    class S: pass",
+                true,
+            ),
+            ("from m import S\ndef S(): pass", true),
+            ("from m import S\nfor S in b: pass", true),
+            ("from m import S\nif (S := 1): pass", true),
+            ("from m import S\nfrom n import S", true),
+            ("from m import S\nfrom n import a as S", true),
+            ("from m import S\nimport n as S", true),
+            ("from m import S\nimport S", true),
+            ("from n import a as S\nS = {}", true),
+            ("S = {}\ndef f():\n    from m import S", true),
+            ("from m import S\ndef f():\n    global S\n    S = 1", true),
+            // Only once, or elsewhere.
+            ("from m import S", false),
+            ("from m import S\nfrom m import S, T", false),
+            ("from m import S\nS.x = 1; S[\"x\"] = 1; f(S=1)", false),
+            ("from m import S\ndef f(S): S = 1", false),
+            ("from m import S\nclass C:\n    S = 1", false),
+            ("from m import S\na = [S for S in b]", false),
+            ("from m import S\ndef f():\n    from n import a as S", false),
+            ("import T.S\nS = 1", false),
+            ("S = 1\nS = 2", false),
+        ] {
+            let tree = parse("x.py", Lang::Python, src.as_bytes()).unwrap();
+            let scopes = PythonScopes::new(&tree, src.as_bytes());
+            assert_eq!(scopes.rebound_imports().any(|n| n == "S"), rebound, "{src}");
         }
     }
 

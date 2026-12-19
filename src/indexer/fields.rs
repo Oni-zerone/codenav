@@ -233,8 +233,8 @@ impl<'a> Builder<'a> {
             let access = Access {
                 name,
                 on_type,
-                // Not told by the path: taken as the right one.
-                subscript: !self.is_type(o),
+                // Not told by the path: in Python only the keys of a dict have others.
+                subscript: true,
             };
             self.declared(o, access).first().map(|&f| Owner::Node(f))
         })
@@ -318,16 +318,29 @@ impl<'a> Builder<'a> {
     }
 
     /// How near to file `fi`, which uses `name`, the definition of that name at `node` is:
-    /// its `tier_of`, but a file that `fi` imports is next to it only if the name comes
-    /// from there. Otherwise the name may be that of something else: an import from
-    /// another source, one with an alias, a variable of the file.
+    /// its `tier_of`, but in the same file or in one that `fi` imports it is only `Near` if
+    /// the name may be that of something else: an import from another source, one with an
+    /// alias, a variable of the file.
     fn distance(&self, fi: usize, name: &str, node: usize) -> Distance {
+        let file = self.node_file[node];
+        let is_sure = !self.facts[fi].unsure_names.contains(name) && self.is_its_name(name, node);
         match self.tier_of(self.file_nodes[fi], node) {
-            0 => Distance::SameFile,
-            1 if self.imports_name_from(fi, name, self.node_file[node]) => Distance::Imported,
+            0 if is_sure => Distance::SameFile,
+            1 if is_sure && self.imports_name_from(fi, name, file) => Distance::Imported,
             4 => Distance::Far,
             tier => Distance::Near(tier),
         }
+    }
+
+    /// Whether `name` at the top level of its file surely means the definition `node`. Not
+    /// if it is a Python one inside a class or function (code that can name it has it as a
+    /// local name) or the file also imports the name. In JS/TS `js_visible` already told.
+    fn is_its_name(&self, name: &str, node: usize) -> bool {
+        let parent = self.graph.nodes[node].parent;
+        let file = self.file_nodes.binary_search(&self.node_file[node]);
+        self.lang_of_node[node] != Lang::Python
+            || (parent.is_none_or(|p| self.graph.nodes[p].kind == SymKind::File)
+                && file.is_ok_and(|fi| !self.facts[fi].unsure_names.contains(name)))
     }
 
     /// The definitions called `name` that code in `scope` can name directly.
@@ -463,10 +476,12 @@ fn access_kind(kind: MemberUseKind, lang: Lang) -> Option<EdgeKind> {
 /// `Builder::distance`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Distance {
+    /// In the same file, for sure what the name means.
     SameFile,
     /// In the file the name is imported from.
     Imported,
-    /// In another imported file, the same directory or the same crate: its `tier_of`.
+    /// In the same file or an imported one, but perhaps not what the name means, in the
+    /// same directory or the same crate: its `tier_of`.
     Near(u8),
     Far,
 }
@@ -655,7 +670,7 @@ mod tests {
             [
                 "far/away.py::f reads conf.py::SHEETS::bench inferred",
                 "near.py::f reads conf.py::SHEETS::bench exact",
-                "through.ts::g reads lib/types.ts::SHEETS::bench exact",
+                "through.ts::g reads lib/types.ts::SHEETS::bench inferred",
                 "use.ts::f reads lib/types.ts::Color::Red exact",
                 "use.ts::f reads lib/types.ts::LIVE::on exact",
                 "use.ts::f reads lib/types.ts::SHEETS::bench exact",
@@ -764,7 +779,6 @@ mod tests {
                     "lib/b.ts",
                     "export enum Color { Red }\nexport const other = 1;\n",
                 ),
-                ("lib/all.ts", "export * from \"./b\";\n"),
                 (
                     "pkg.ts",
                     "import { Color } from \"some-ui-lib\";\nimport { help } from \"./lib/a\";\n\
@@ -778,7 +792,7 @@ mod tests {
                 // Two imported files have a `Color`: the import tells which one.
                 (
                     "both.ts",
-                    "import { help } from \"./lib/a\";\nimport { Color, other } from \"./lib/all\";\n\
+                    "import { help } from \"./lib/a\";\nimport { Color, other } from \"./lib/b\";\n\
                      export const both = () => Color.Red;\n\
                      export const typed = (c: Color) => c.Red;\n",
                 ),
@@ -819,6 +833,210 @@ mod tests {
                 "pkg.ts::pkg reads lib/a.ts::Color::Red inferred",
             ]
         );
+    }
+
+    #[test]
+    fn a_name_imported_through_a_barrel_is_never_exact() {
+        let legacy = "reads legacy.ts::CONF::a inferred";
+        for (barrel, read) in [
+            // `CONF` is that of `legacy.ts` only in the first two.
+            ("export { CONF } from \"./legacy\";\n", legacy),
+            ("export * from \"./legacy\";\n", legacy),
+            (
+                "export { CONF } from \"ext\";\nexport { help } from \"./legacy\";\n",
+                legacy,
+            ),
+            (
+                "export { MODERN as CONF } from \"./modern\";\nexport { help } from \"./legacy\";\n",
+                legacy,
+            ),
+            (
+                "export const CONF = { a: 2 };\nexport { help } from \"./legacy\";\n",
+                "reads barrel.ts::CONF::a exact",
+            ),
+        ] {
+            let g = graph(
+                "field-barrel",
+                &[
+                    (
+                        "legacy.ts",
+                        "export const CONF = { a: 1 };\nexport const help = 1;\n",
+                    ),
+                    ("modern.ts", "export const MODERN = { b: 1 };\n"),
+                    ("barrel.ts", barrel),
+                    (
+                        "use.ts",
+                        "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
+                    ),
+                ],
+            );
+            assert_eq!(accesses(&g), [format!("use.ts::f {read}")], "{barrel}");
+        }
+        // The keys of its own constant are not known: not those of the other one.
+        let g = graph(
+            "field-barrel-own",
+            &[
+                (
+                    "legacy.ts",
+                    "export const CONF = { a: 1 };\nexport const help = 1;\n",
+                ),
+                (
+                    "barrel.ts",
+                    "export const CONF = make();\nexport { help } from \"./legacy\";\n",
+                ),
+                (
+                    "use.ts",
+                    "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
+                ),
+            ],
+        );
+        assert_eq!(accesses(&g), [""; 0]);
+    }
+
+    #[test]
+    fn a_default_import_is_never_exact() {
+        let g = graph(
+            "field-default-import",
+            &[
+                (
+                    "def.ts",
+                    "export const CONF = { a: 1 };\nconst real = { a: 2 };\nexport default real;\n",
+                ),
+                (
+                    "default.ts",
+                    "import CONF from \"./def\";\nexport const f = () => CONF.a;\n",
+                ),
+                (
+                    "named.ts",
+                    "import real, { CONF } from \"./def\";\nexport const f = () => CONF.a;\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "default.ts::f reads def.ts::CONF::a inferred",
+                "named.ts::f reads def.ts::CONF::a exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_python_class_is_not_what_its_name_means_elsewhere() {
+        let g = graph(
+            "field-nested-class",
+            &[
+                (
+                    "a.py",
+                    "from ext import Config\n\nclass Model:\n    class Config:\n        debug = 1\n\n\
+                     def f():\n    return Config.debug\n",
+                ),
+                (
+                    "b.py",
+                    "def make():\n    class Opt:\n        z = 1\n    return Opt\n\n\
+                     def g():\n    return Opt.z\n",
+                ),
+                // In JS/TS it is told apart from what is visible where.
+                (
+                    "a.ts",
+                    "function f() {\n  class Opt { static z = 1; }\n  return Opt.z;\n}\n\
+                     const g = () => Opt.z;\n",
+                ),
+                // The one of the file wins over the nested one.
+                (
+                    "c.py",
+                    "class Tone:\n    red = 1\n\nclass Box:\n    class Tone:\n        red = 2\n\n\
+                     def h():\n    return Tone.red\n",
+                ),
+                // Imported: the `Config` of the module, not that of its class.
+                (
+                    "d.py",
+                    "from a import Config\n\ndef i():\n    return Config.debug\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "a.py::f reads a.py::Model::Config::debug inferred",
+                "a.ts::f reads a.ts::f::Opt::z exact",
+                "b.py::g reads b.py::make::Opt::z inferred",
+                "c.py::h reads c.py::Tone::red exact",
+                "d.py::i reads a.py::Model::Config::debug inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_imported_python_name_bound_again_is_never_exact() {
+        let g = graph(
+            "field-rebound",
+            &[
+                ("m.py", "CONF = {\"a\": 1}\nLEVELS = {\"a\": 1}\n"),
+                (
+                    "again.py",
+                    "from m import CONF, LEVELS\nCONF = load(CONF)\n\n\
+                     def f():\n    return CONF[\"a\"], LEVELS[\"a\"]\n",
+                ),
+                (
+                    "own.py",
+                    "try:\n    from ext import Tone\nexcept ImportError:\n    class Tone:\n        \
+                     red = 1\n\ndef g():\n    return Tone.red\n",
+                ),
+                (
+                    "from_own.py",
+                    "from own import Tone\n\ndef h():\n    return Tone.red\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "again.py::f reads m.py::CONF::a inferred",
+                "again.py::f reads m.py::LEVELS::a exact",
+                "from_own.py::h reads own.py::Tone::red inferred",
+                "own.py::g reads own.py::Tone::red inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_function_with_the_name_of_a_constant_is_local() {
+        for code in [
+            "{ function CONF() {} CONF.on; }",
+            "function f() { function CONF() {} return CONF.on; }",
+            "const g = () => { function* CONF() {} return CONF.on; };",
+            "run(function CONF() { return CONF.on; });",
+            "run(function* CONF() { return CONF.on; });",
+        ] {
+            for file in ["a.ts", "a.js"] {
+                let source = |code: &str| format!("const CONF = {{ on: 1 }};\n{code}\n");
+                let g = graph("field-function", &[(file, &source(code))]);
+                assert_eq!(accesses(&g), [""; 0], "{code}");
+                // After it, the constant again.
+                let g = graph(
+                    "field-function",
+                    &[(file, &source(&format!("{code} CONF.on;")))],
+                );
+                let read = format!("{file} reads {file}::CONF::on exact");
+                assert_eq!(accesses(&g), [read], "{code}");
+            }
+        }
+        // The parameters of a declaration are still bound inside it only.
+        let g = graph(
+            "field-function",
+            &[(
+                "a.ts",
+                "const CONF = { on: 1 };\nfunction f() { function g(CONF) { CONF.on; } CONF.on; }\n",
+            )],
+        );
+        let reads: Vec<u32> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Reads)
+            .map(|e| e.count)
+            .collect();
+        assert_eq!(reads, [1]);
     }
 
     #[test]
