@@ -34,8 +34,8 @@ edges are contains, imports, calls, inherits, references, and reads and writes o
 Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
 call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
 then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
-reads and writes are only there when the code names the field's owner: find_usages lists every place where a name \
-is used as a member, key or string, by enclosing symbol (search_symbols points to it when no node has the name). \
+For who uses a field, key or string call find_usages: with `of` (its owner) the uses linked to that field, which \
+are only those where the code names the owner; without, every use of the name. \
 An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
 saying where it is; otherwise the error lists the candidate ids. \
 Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
@@ -496,9 +496,9 @@ impl Server {
         if name == "list_projects" {
             return Ok(json!({ "projects": self.list_projects() }));
         }
-        // diff_impact and find_usages match lines of the current files to the graph's: it
-        // must reflect them. Other tools answer from the latest graph, refreshed in the
-        // background.
+        // diff_impact and find_usages (unless the graph alone answers) match lines of the
+        // current files to the graph's: it must reflect them. Other tools answer from the
+        // latest graph, refreshed in the background.
         if matches!(name, "diff_impact" | "find_usages") {
             self.cur.live.refresh()?;
         }
@@ -628,16 +628,20 @@ impl Server {
                 Ok(v)
             }
             "find_usages" => {
-                let name = string(a, "name")?;
-                anyhow::ensure!(!name.trim().is_empty(), "`name` must not be empty");
                 let of = match opt_str(a, "of")? {
                     Some(_) => Some(node_arg(g, a, "of", &mut self.notes)?),
                     None => None,
                 };
+                let name = match (opt_str(a, "name")?, of) {
+                    (Some(name), _) => name.trim(),
+                    (None, Some(field)) if g.is_field(field) => &g.nodes[field].name,
+                    _ => anyhow::bail!("pass `name`, or a field as `of`"),
+                };
+                anyhow::ensure!(!name.is_empty(), "`name` must not be empty");
                 Ok(usages::find_usages(
                     g,
                     self.cur.root(),
-                    name.trim(),
+                    name,
                     of,
                     uint(a, "limit", 100)?.max(1),
                 ))
@@ -1250,12 +1254,12 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_usages",
-            "description": "Where a name is used as a member or key, whatever declares it: field and property accesses (`x.name`, `x[\"name\"]`; read, write or call), keys of object, dict and struct literals, destructuring, keyword arguments and JSX attributes, and string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then declared_in lists the fields, properties and constant keys that declare it. Lexical, no type resolution: any `x.name` counts, whatever x is; `of` narrows to the files that reference a type or constant. JS/TS, Python and Rust files. Use it instead of grep for \"who reads/writes this field\", \"where is this key or string used\".",
+            "description": "Who reads or writes a field, or where a key or string is used, by enclosing symbol with kind and lines; then declared_in lists what declares it. Use it instead of grep. With `of` (the type or constant declaring the field): the uses the graph links to that field, read or write, with their confidence when not exact. Without: every use of the name in JS/TS, Python and Rust files, whatever declares it (accesses `x.name` and `x[\"name\"]`, object, dict and struct literal keys, destructuring, keyword arguments, JSX attributes, strings equal to it), with `of` when the graph knows the owner. For what breaks if a field changes, see impact_analysis.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`." },
-                "of": { "type": "string", "description": "Owner (id, unique name or path), e.g. the interface or constant declaring the field: only uses in its file and the files that reference it; declared_in only inside it." },
+                "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`. Not needed when `of` is a field." },
+                "of": { "type": "string", "description": "Owner (id or unique name), e.g. `Machine`, or the field itself, `src/types.ts::Machine::still`. If the name is not one of its fields, the uses in the files that reference it are listed, with a note." },
                 "limit": { "type": "integer", "description": "Usage groups, and declaring symbols, listed (default 100)." }
-            }, "required": ["name"] }
+            } }
         },
         {
             "name": "get_symbol",

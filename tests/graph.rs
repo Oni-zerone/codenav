@@ -4170,8 +4170,8 @@ fn find_usages_groups_member_uses_by_symbol() {
         text.trim_end(),
         "name: still\n\
          usages:\n  \
-           - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
-           - in: src/use.ts::build; kind: write (object literal); lines: 4\n  \
+           - in: src/use.ts::isFixed; kind: read; lines: 2; of: Machine; confidence: inferred\n  \
+           - in: src/use.ts::build; kind: write (object literal); lines: 4; of: Machine; confidence: inferred\n  \
            - in: src/water.ts::calm; kind: read (destructuring); lines: 2\n  \
            - in: src/water.ts::calm; kind: string; lines: 3\n\
          declared_in:\n  \
@@ -4181,32 +4181,49 @@ fn find_usages_groups_member_uses_by_symbol() {
     let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "pullup_bar" }));
     assert!(ok, "{text}");
     assert!(
-        text.contains("usages:\n  - in: src/use.ts::barSheet; kind: read; lines: 3\n")
+        text.contains("usages:\n  - in: src/use.ts::barSheet; kind: read; lines: 3; of: SHEETS\n")
             && text.ends_with("declared_in:\n  - in: src/types.ts::SHEETS; lines: 2\n"),
         "{text}"
     );
 }
 
 #[test]
-fn find_usages_of_an_owner_keeps_the_files_that_reference_it() {
+fn find_usages_of_an_owner_lists_the_uses_linked_to_its_field() {
     let repo = usages_repo("usages-of");
-    // `calm` does not reference Machine: its `still` is left out.
-    let (ok, text) = tool_text_in(
-        &repo.0,
-        "find_usages",
-        json!({ "name": "still", "of": "Machine" }),
-    );
-    assert!(ok, "{text}");
-    assert_eq!(
-        text.trim_end(),
-        "name: still\n\
-         of: src/types.ts::Machine\n\
-         usages:\n  \
-           - in: src/use.ts::isFixed; kind: read; lines: 2\n  \
-           - in: src/use.ts::build; kind: write (object literal); lines: 4\n\
-         declared_in:\n  \
-           - in: src/types.ts::Machine; lines: 1"
-    );
+    let expected = |of: &str| {
+        format!(
+            "name: still\n\
+             of: {of}\n\
+             note: other uses of \"still\" may exist, not linked to this field: call without `of` to list them\n\
+             usages:\n  \
+               - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred\n  \
+               - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred\n\
+             declared_in:\n  \
+               - in: src/types.ts::Machine; lines: 1\n"
+        )
+    };
+    let machine = "src/types.ts::Machine";
+    let still = "src/types.ts::Machine::still";
+    for (args, of) in [
+        (json!({ "name": "still", "of": "Machine" }), machine),
+        (json!({ "name": "still", "of": still }), still),
+        (json!({ "of": still }), still),
+    ] {
+        let (ok, text) = tool_text_in(&repo.0, "find_usages", args);
+        assert!(ok, "{text}");
+        assert_eq!(text, expected(of));
+    }
+    // Without a name, `of` must be a field.
+    for args in [json!({ "of": "Machine" }), json!({})] {
+        let (ok, text) = tool_text_in(&repo.0, "find_usages", args);
+        assert!(!ok, "{text}");
+        assert!(text.contains("pass `name`, or a field as `of`"), "{text}");
+    }
+}
+
+#[test]
+fn find_usages_of_a_name_the_owner_lacks_searches_the_files_that_reference_it() {
+    let repo = usages_repo("usages-of-other");
     // An owner named in the wrong file resolves, with the note first.
     let (ok, text) = tool_text_in(
         &repo.0,
@@ -4226,11 +4243,31 @@ fn find_usages_of_an_owner_keeps_the_files_that_reference_it() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         v["note"],
-        "\"name\" is not declared in src/types.ts::SHEETS: these are uses in the files that reference it"
+        "\"name\" is not a field of src/types.ts::SHEETS in the graph: these are uses of the name in the files that reference it"
     );
     assert_eq!(
         v["usages"],
-        json!([{ "in": "src/use.ts::build", "kind": "write (object literal)", "lines": "4" }])
+        json!([{
+            "in": "src/use.ts::build",
+            "kind": "write (object literal)",
+            "lines": "4",
+            "of": "Machine",
+            "confidence": "inferred"
+        }])
+    );
+    // The fields of inline types are not in the graph either.
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "find_usages",
+        json!({ "name": "still", "of": "calm" }),
+    );
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("note: \"still\" is not a field of src/water.ts::calm in the graph")
+            && text.contains("src/water.ts::calm; kind: read (destructuring); lines: 2")
+            && text.contains("declared_in:\n  - in: src/water.ts::calm; lines: 1")
+            && !text.contains("isFixed"),
+        "{text}"
     );
     let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "nowhere" }));
     assert!(ok, "{text}");
@@ -4264,11 +4301,12 @@ fn find_usages_in_python_and_rust() {
         text.trim_end(),
         "name: still\n\
          usages:\n  \
-           - in: lib.rs::Pose::new; kind: write (struct literal); lines: 4\n  \
-           - in: lib.rs::Pose::moving; kind: read; lines: 5\n  \
-           - in: m.py::Config::load; kind: write; lines: 5\n  \
-           - in: m.py::Config::load; kind: read; lines: 5, 6\n  \
+           - in: lib.rs::Pose::new; kind: write (struct literal); lines: 4; of: Pose; confidence: inferred\n  \
+           - in: lib.rs::Pose::moving; kind: read; lines: 5; of: Pose\n  \
+           - in: m.py::Config::load; kind: write; lines: 5; of: Config\n  \
+           - in: m.py::Config::load; kind: read; lines: 5\n  \
            - in: m.py::Config::load; kind: keyword argument; lines: 6\n  \
+           - in: m.py::Config::load; kind: read; lines: 6; of: Config\n  \
            - in: m.py::dump; kind: write (dict literal); lines: 9\n  \
            - in: m.py::dump; kind: read; lines: 9\n\
          declared_in:\n  \
@@ -4318,9 +4356,10 @@ fn find_usages_with_of_does_not_suggest_it() {
     );
     assert!(ok, "{text}");
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        v["note"],
-        "showing 2 of 5 usage groups: raise limit for more"
+    let note = v["note"].as_str().unwrap();
+    assert!(
+        note.ends_with("; showing 2 of 5 usage groups: raise limit for more"),
+        "{note}"
     );
 
     let repo = machine_users_repo("usages-cut-of", 200);
@@ -4395,21 +4434,166 @@ fn find_usages_counts_constructor_parameter_properties_as_fields() {
                 .into(),
         )],
     );
-    let (ok, text) = tool_text_in(
-        &repo.0,
-        "find_usages",
-        json!({ "name": "code", "of": "ApiError" }),
-    );
+    let usage = "- in: err.ts::show; kind: read; lines: 6";
+    for (args, declared) in [
+        (json!({ "name": "code" }), "err.ts::ApiError::constructor"),
+        (
+            json!({ "name": "code", "of": "ApiError" }),
+            "err.ts::ApiError",
+        ),
+    ] {
+        let (ok, text) = tool_text_in(&repo.0, "find_usages", args);
+        assert!(ok, "{text}");
+        assert!(text.contains(usage), "{text}");
+        assert!(
+            text.ends_with(&format!("declared_in:\n  - in: {declared}; lines: 2\n")),
+            "{text}"
+        );
+    }
+}
+
+/// `find_usages` as JSON: `in kind lines of confidence` of each usage (`-`: not given).
+fn usages_in(root: &Path, args: Value) -> (Vec<String>, Value) {
+    let mut args = args;
+    args["format"] = json!("json");
+    let (ok, text) = tool_text_in(root, "find_usages", args);
     assert!(ok, "{text}");
-    assert_eq!(
-        text.trim_end(),
-        "name: code\n\
-         of: err.ts::ApiError\n\
-         usages:\n  \
-           - in: err.ts::show; kind: read; lines: 6\n\
-         declared_in:\n  \
-           - in: err.ts::ApiError::constructor; lines: 2"
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let shown = |u: &Value| {
+        let part = |key: &str| u[key].as_str().unwrap_or("-").to_string();
+        ["in", "kind", "lines", "of", "confidence"]
+            .map(part)
+            .join(" | ")
+    };
+    let usages = v["usages"].as_array().unwrap().iter().map(shown).collect();
+    (usages, v)
+}
+
+#[test]
+fn find_usages_tells_the_owners_apart() {
+    let repo = TempRepo::new(
+        "usages-owners",
+        &[
+            (
+                "a.ts",
+                "export interface Cat { legs: number }\nexport interface Dog { legs: number }\n\
+                 export function both(c: Cat, d: Dog) { return c.legs; }\n\
+                 export function cat(c: Cat) { return c.legs; }\n\
+                 export class Bird {\n  legs = 2;\n  walk() {\n    this.legs = 1;\n    return this.legs +\n      this.legs;\n  }\n}\n"
+                    .into(),
+            ),
+            (
+                "b.ts",
+                "export interface Cat { legs: number }\n\
+                 export function other(c: Cat) { return c.legs; }\n"
+                    .into(),
+            ),
+        ],
     );
+    // Same-named owners are told by id, and an ambiguous use has all of them.
+    let (usages, _) = usages_in(&repo.0, json!({ "name": "legs" }));
+    assert_eq!(
+        usages,
+        [
+            "a.ts::both | read | 3 | a.ts::Cat, Dog | ambiguous",
+            "a.ts::cat | read | 4 | a.ts::Cat | inferred",
+            "a.ts::Bird::walk | write | 8 | Bird | -",
+            "a.ts::Bird::walk | read | 9, 10 | Bird | -",
+            "b.ts::other | read | 2 | b.ts::Cat | inferred",
+        ]
+    );
+    let (usages, _) = usages_in(&repo.0, json!({ "name": "legs", "of": "Dog" }));
+    assert_eq!(usages, ["a.ts::both | read | 3 | - | ambiguous"]);
+    // `of` a file: every field with that name declared in it.
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "legs", "of": "a.ts" }));
+    assert_eq!(
+        usages,
+        [
+            "a.ts::both | read | 3 | a.ts::Cat, Dog | ambiguous",
+            "a.ts::cat | read | 4 | a.ts::Cat | inferred",
+            "a.ts::Bird::walk | write | 8 | Bird | -",
+            "a.ts::Bird::walk | read | 9, 10 | Bird | -",
+        ]
+    );
+    assert_eq!(v["declared_in"].as_array().unwrap().len(), 3, "{v}");
+}
+
+#[test]
+fn the_owner_shown_by_find_usages_can_be_passed_as_of() {
+    let repo = TempRepo::new(
+        "usages-owner-ref",
+        &[
+            (
+                "conf.py",
+                "SHEETS = {\"bar\": {\"ink\": 1}}\n\n\ndef ink():\n    return SHEETS[\"bar\"][\"ink\"]\n"
+                    .into(),
+            ),
+            (
+                "theme.ts",
+                "export const COLORS = { dark: { ink: 1 } };\nexport const dark = () => COLORS.dark.ink;\n"
+                    .into(),
+            ),
+        ],
+    );
+    let (usages, _) = usages_in(&repo.0, json!({ "name": "ink" }));
+    assert_eq!(
+        usages,
+        [
+            "conf.py::ink | read | 5 | SHEETS::bar | -",
+            "theme.ts::dark | read | 2 | COLORS::dark | -",
+        ]
+    );
+    for (of, usage) in [
+        ("SHEETS::bar", "conf.py::ink | read | 5 | - | -"),
+        ("COLORS::dark", "theme.ts::dark | read | 2 | - | -"),
+        ("COLORS", "theme.ts::dark | read | 2 | - | -"),
+    ] {
+        let (usages, _) = usages_in(&repo.0, json!({ "name": "ink", "of": of }));
+        assert_eq!(usages, [usage], "{of}");
+    }
+    // SHEETS, a Python constant, is not a node: the field is.
+    let (usages, _) = usages_in(&repo.0, json!({ "name": "bar" }));
+    assert_eq!(
+        usages,
+        ["conf.py::ink | read | 5 | conf.py::SHEETS::bar | -"]
+    );
+    let (usages, _) = usages_in(&repo.0, json!({ "of": "conf.py::SHEETS::bar" }));
+    assert_eq!(usages, ["conf.py::ink | read | 5 | - | -"]);
+}
+
+#[test]
+fn find_usages_says_when_the_language_has_no_fields() {
+    let repo = TempRepo::new(
+        "usages-go",
+        &[(
+            "m.go",
+            "package m\n\ntype Machine struct{ Still bool }\n\nfunc Fixed(m Machine) bool { return m.Still }\n"
+                .into(),
+        )],
+    );
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "Still", "of": "Machine" }));
+    assert!(usages.is_empty(), "{v}");
+    assert_eq!(
+        v["note"],
+        "the fields of m.go::Machine are not in the graph, and only JS/TS, Python and Rust files are searched: use grep"
+    );
+}
+
+#[test]
+fn find_usages_of_a_field_opens_no_file() {
+    let repo = usages_repo("usages-no-files");
+    let (graph, _) = codenav::indexer::index_with(&repo.0, &Default::default()).unwrap();
+    std::fs::remove_dir_all(repo.0.join("src")).unwrap();
+    let usages = |name: &str, of: Option<&str>| {
+        let of = of.map(|id| graph.by_id[id]);
+        let v = codenav::usages::find_usages(&graph, &repo.0, name, of, 100);
+        v["usages"].as_array().unwrap().len()
+    };
+    assert_eq!(usages("still", Some("src/types.ts::Machine")), 2);
+    assert_eq!(usages("still", Some("src/types.ts::Machine::still")), 2);
+    assert_eq!(usages("pullup_bar", Some("src/types.ts::SHEETS")), 1);
+    // Every use of a name is read from the files.
+    assert_eq!(usages("still", None), 0);
 }
 
 #[test]

@@ -461,7 +461,7 @@ impl<'a> Fields<'a> {
 }
 
 /// The edge for a use of a field, if it can be one: Rust has no `x.field()`.
-fn access_kind(kind: MemberUseKind, lang: Lang) -> Option<EdgeKind> {
+pub(crate) fn access_kind(kind: MemberUseKind, lang: Lang) -> Option<EdgeKind> {
     match kind {
         MemberUseKind::Call if lang == Lang::Rust => None,
         MemberUseKind::Read | MemberUseKind::Pattern | MemberUseKind::Call => Some(EdgeKind::Reads),

@@ -12,9 +12,9 @@ compact and cut to a token budget.
 
 Prefer it for questions about **structure**. In TypeScript/JavaScript, Python and Rust the fields
 of types and the keys of constants are nodes too (`<file>::<Owner>::<field>`), and `find_usages`
-finds any field, object key or string literal by name and says which symbol each use is in. Keep
-using grep and plain reads for comments, partial strings,
-config files and languages it does not parse.
+says which symbols use a field, an object key or a string literal. Keep using grep and plain reads
+for comments, partial strings, config files, languages it does not parse, and the fields of Go and
+Swift types.
 
 ## Setup
 
@@ -74,7 +74,7 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 | Where is X defined? What is its node id? | `search_symbols` |
 | What is this symbol: signature, doc, relations, source? | `get_symbol` |
 | Who calls X? | `get_neighbors` with `id`, `direction: "in"`, `edge_kinds: ["calls"]` |
-| Who reads or writes this field? Where is this object key or string used? | `find_usages` with `name` (and `of`: the type or constant declaring it) |
+| Who reads or writes this field? Where is this object key or string used? | `find_usages` with `name` and `of` (the type or constant declaring it), or just `name` for every use |
 | What does X depend on? | `get_neighbors` with `direction: "out"`, `depth: 2` |
 | How are A and B connected? | `find_paths` |
 | What is in this file? | `file_outline` (`detail: "names"` for less, `"full"` for docs) |
@@ -120,14 +120,15 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `find_cycles` already default to `inferred`. Before stating an `ambiguous` link as fact, check
   it with `read_code`.
 - **Members instead of grep.** For a field, key or string, call `find_usages` rather than
-  grep followed by reading the files: each use comes with its enclosing symbol, its kind
-  (`read`, `write`, `write (object literal)`, `read (destructuring)`, `call`, `string`, ...) and
-  its lines, then the declaring symbols in `declared_in`. It matches by name only, so `x.name`
-  counts whatever `x` is; pass `of` with the type or constant that declares the name to keep
-  only the files that reference it. `search_symbols` and `explore` say so when a name they
-  cannot find is used as a member or key. The `reads` and `writes` edges to a field are fewer but
-  surer: a use gets one only when the code around it names the type or constant declaring the
-  field. `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;
+  grep followed by reading the files: each use comes with its enclosing symbol, `kind` and lines.
+  - With `of` (`Machine`, or the field `src/types.ts::Machine::still`): the uses linked to that
+    field. They are only those whose code names the owner, so before renaming or removing a field
+    repeat the call without `of`.
+  - Without `of`: every use of the name, whatever declares it, strings included; `of` in a use says
+    whose field it is, when known. For a common name (`id`, `status`) start with `of`.
+  - `impact_analysis` on the field's id instead tells what breaks: also who calls the code using it.
+
+  `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;
   `file_outline` with `detail: "full"` gives all of them with their signatures).
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. Before you delete code on the strength of an empty answer, confirm with grep.

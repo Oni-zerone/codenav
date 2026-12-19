@@ -68,7 +68,7 @@ when the code says whose field it is:
   named by the code around (its annotations, constructors, and the fields of its class) that
   declare `still`: `inferred` if there is one, `ambiguous` if they are two or three.
 
-With no such type there is no edge, and only `find_usages` finds the use.
+With no such type there is no edge, and only `find_usages` without `of` finds the use.
 
 Fields are details of their owner, so the other tools keep them in second place: a field is in its
 owner's community, does not count in `module_graph`, in the rankings or in `insights`, comes
@@ -160,8 +160,8 @@ sources changed or HEAD moved, reads only the modified files again (the facts ex
 others stay in memory), recomputes the links and swaps the graph in. Queries always answer from
 the latest graph without waiting for scans or re-indexing; `graph_overview` reports `reindexing`
 while one is running. The graph is identical to the one a full `codenav index` builds, which
-remains the way to start from scratch, like the `reindex` tool. `diff_impact` updates the graph
-before answering, because it must match the current files.
+remains the way to start from scratch, like the `reindex` tool. `diff_impact` and `find_usages`
+update the graph before answering, because it must match the current files.
 
 ## VS Code extension
 
@@ -183,7 +183,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
 | `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string). Fields take at most half of the results when other things match too, unless `kinds` asks for them |
-| `find_usages` | Where a name is used as a member or key, whatever declares it: field accesses (`x.name`, `x["name"]`: `read`, `write`, `call`), object/dict/struct literal keys, destructuring, keyword arguments and JSX attributes, string literals equal to the name. Grouped by the innermost symbol around each use, with kind and lines; then `declared_in` lists the fields, properties and constant keys declaring it. `of` (a type or constant) keeps only its file and the files that reference it. See [Member usages](#member-usages-find_usages) |
+| `find_usages` | Who reads or writes a field, where a key or string is used: the uses by enclosing symbol, with kind and lines, then what declares the name (`declared_in`). With `of` (the owner, or the field itself) the uses linked to that field in the graph; without, every use of the name in the files. See [Member usages](#member-usages-find_usages) |
 | `get_symbol` | Details of a node: signature, doc, names of its `fields`, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
@@ -205,34 +205,55 @@ instead, with no budget.
 
 ### Member usages (`find_usages`)
 
-The graph links a field only to the code that names its owner. `find_usages` answers "who reads
-this field" or "where is this key used" for every use of the name, with the enclosing symbol
-instead of raw lines:
+`find_usages` answers "who reads this field" or "where is this key used" with the enclosing
+symbols instead of raw lines. With `of`, the type or constant declaring the field, it lists the uses
+the graph links to that field (`{"of":"src/types.ts::Machine::still"}`, the field itself, does the
+same without `name`):
 
 ```
 codenav tool find_usages '{"name":"still","of":"Machine"}'
 
 name: still
 of: src/types.ts::Machine
+note: other uses of "still" may exist, not linked to this field: call without `of` to list them
 usages:
-  - in: src/use.ts::isFixed; kind: read; lines: 2
-  - in: src/use.ts::build; kind: write (object literal); lines: 4
+  - in: src/use.ts::isFixed; kind: read; lines: 2; confidence: inferred
+  - in: src/use.ts::build; kind: write; lines: 4; confidence: inferred
 declared_in:
   - in: src/types.ts::Machine; lines: 1
 ```
 
-It is lexical: the files containing the name are parsed when the tool is called, with no type
-resolution, so `x.still` counts whatever `x` is. `of` only narrows the search to the owner's file
-and the files that reference it (and `declared_in` to the owner). `limit` caps both lists;
-`declared_in` comes last, so a name many types declare (`id`) still shows its usages when the
-answer is cut. Each use is attached to the innermost symbol whose lines contain it. It covers
-TypeScript/JavaScript (member accesses, object keys, destructuring, class fields, constructor
-parameter properties, interface and type-literal properties, enum members, JSX attributes,
-strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class attributes,
-strings) and Rust (fields, `.field` also inside macro arguments, struct literals and patterns,
-strings); Go and Swift files are not searched. A string literal counts only when it is exactly
-the name. When `search_symbols` or `explore` find no node for a name used as a member or key,
-they point to `find_usages`.
+These are the `reads` and `writes` edges, with the confidence of the relation when it is not
+`exact`: no source file is opened to answer. The uses whose code does not name the owner have no
+edge, hence the note. `impact_analysis` from the same field also follows who calls that code.
+
+Without `of`, every use of the name counts, whatever `x` is in `x.still`: the files containing the
+name are parsed when the tool is called. `kind` is then more precise (`call`,
+`read (destructuring)`, `write (object literal)`, `string`…), and a use with an edge says whose
+field it is in `of` (several owners when it is `ambiguous`), in a form to pass as `of`.
+
+```
+codenav tool find_usages '{"name":"still"}'
+
+name: still
+usages:
+  - in: src/use.ts::isFixed; kind: read; lines: 2; of: Machine; confidence: inferred
+  - in: src/use.ts::build; kind: write (object literal); lines: 4; of: Machine; confidence: inferred
+  - in: src/water.ts::calm; kind: read (destructuring); lines: 2
+…
+```
+
+When the name is not a field of `of` in the graph, a note says so and the uses are searched the
+same way, only in the file of `of` and those that reference it.
+
+The search covers TypeScript/JavaScript (member accesses, object keys, destructuring, class fields,
+constructor parameter properties, interface and type-literal properties, enum members, JSX
+attributes, strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class
+attributes, strings) and Rust (fields, `.field` also inside macro arguments, struct literals and
+patterns, strings); Go and Swift files are not searched. A string literal counts only when it is
+exactly the name. `limit` caps both lists; `declared_in` comes last, so a name many types declare
+(`id`) still shows its usages when the answer is cut. When `search_symbols` or `explore` find no
+node for a name used as a member or key, they point to `find_usages`.
 
 ### Synonyms in `explore` (optional)
 
@@ -348,7 +369,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
-| `src/usages.rs` | `find_usages`: member and key uses of a name (parsed on demand), grouped by enclosing symbol |
+| `src/usages.rs` | `find_usages`: the uses of a field from its edges, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
@@ -369,8 +390,14 @@ import resolution in `indexer.rs`.
   the background); resolving only what a change affects would make it faster on large
   repositories.
 - Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
-  Go or Swift; not for Python attributes only set in methods (`self.x = …`), Rust enum variants
-  and inline parameter types.
+  Go or Swift; not for Python attributes only set in methods (`self.x = …` in `__init__`), Rust enum
+  variants and inline parameter types.
+- Some uses of a field get no edge, and only `find_usages` without `of` lists them: constants
+  imported with an alias (`import { SHEETS as S }`) or reached through a module
+  (`module.SHEETS.x`), `cls.x` in Python, JSX attributes (`<Card title="…">` does not write
+  `Props.title`), and values whose type the code around does not name.
+- A function or class declared inside another function or block, with the name of a constant, is
+  not seen as hiding it: `CONF.on` there may be linked to the constant's key as `exact`.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.

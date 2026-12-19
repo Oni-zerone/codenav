@@ -28,6 +28,8 @@ use crate::vcs;
 
 mod fields;
 
+pub(crate) use fields::access_kind;
+
 /// Project-specific exclusions, same syntax as `.gitignore`.
 pub const IGNORE_FILE: &str = ".codenavignore";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
