@@ -38,12 +38,17 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - `x.foo()`: can only target methods; very common names (`get`, `len`, `push`…) are not resolved
   globally;
 - `self.foo()` / `this.foo()`: members of the current type come first;
+- `foo()` never goes to a method, even inside a method called `foo`, except in Swift, where
+  `self` is implicit;
+- `foo!(…)` (Rust) only goes to a `macro_rules! foo`;
 - `store.New()` (Go), `utils.helper()` (Python): the qualifier may be a package/module;
 - JS/TS respect module scope: a symbol from another file is a candidate only if it is top-level
   and exported (`export`, `export { … }`, `export default`) and, for a bare name (`f()`,
-  `new C()`, `x: T`), if it is imported: from its file, from a barrel file re-exporting it
-  (`export … from`), or with `import { f } from '…'` from a source the resolver cannot map to a
-  file (a workspace package, a tsconfig alias; the edge stays `inferred`). Members of classes and
+  `new C()`, `x: T`), if it is imported: from its file, through barrel files passing that name on
+  (`export { f } from`, `export * from`, an import exported again) and under the name given by an
+  alias (`import { f as g }`, `export { f as g }`) or a default import, or with
+  `import { f } from '…'` from a source the resolver cannot map to a file (an external package, a
+  tsconfig alias; the edge stays `inferred`, also when a barrel is what imports from there). Members of classes and
   namespaces are reachable through an instance or a qualifier, even when the class is not
   exported. A nested function is visible only inside the function that contains it. Files with no
   `import`, `export` or `module.exports` are scripts: their top-level definitions are global; a
@@ -372,9 +377,11 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/lang.rs` | Supported languages, tree-sitter grammars and queries (the capture convention is documented at the top) |
 | `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
+| `src/js_modules.rs` | The names a JS/TS file imports and exports |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
+| `src/indexer/origins.rs` | The file declaring each name a JS/TS file imports, followed through barrels |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
@@ -400,11 +407,11 @@ import resolution in `indexer.rs`.
 - Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
   Go or Swift; not for Python attributes only set in methods (`self.x = …` in `__init__`), Rust enum
   variants and inline parameter types.
-- Some uses of a field get no edge: constants imported with an alias (`import { SHEETS as S }`) or
-  reached through a module (`module.SHEETS.x`), `cls.x` in Python, JSX attributes
-  (`<Card title="…">` does not write `Props.title`), and values whose type the code around does
-  not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only those in
-  files that reference the owner, which these often do not.
+- Some uses of a field get no edge: constants reached through a module (`module.SHEETS.x`) or, in
+  Python and Rust, imported with an alias (`import SHEETS as S`), `cls.x` in Python, JSX
+  attributes (`<Card title="…">` does not write `Props.title`), and values whose type the code
+  around does not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only
+  those in files that reference the owner, which these often do not.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.

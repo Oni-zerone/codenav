@@ -309,24 +309,43 @@ impl<'a> Builder<'a> {
         let is_owner = |k: SymKind| k.is_type() || k == SymKind::Constant;
         let nodes = self
             .visible_defs(fi, scope, name, is_owner)
-            .map(|n| (Owner::Node(n), self.distance(fi, name, n)));
-        let constants = self.fields.constants.get(name).into_iter().flatten();
-        let constants = constants
-            .filter(|&&f| self.sees_constant(fi, f, name))
-            .map(|&f| (Owner::Constant(f, name), self.distance(fi, name, f)));
+            .into_iter()
+            .map(|n| (Owner::Node(n), self.def_distance(fi, name, n)));
+        let mut called = vec![name];
+        if let Some(origins) = self.renamed(fi, name) {
+            called.extend(origins.names(name).filter(|&n| n != name));
+        }
+        // By the name each has in its file.
+        let constants = called.into_iter().flat_map(|called| {
+            let known = self.fields.constants.get_key_value(called);
+            known.into_iter().flat_map(|(&own, files)| {
+                let seen = files
+                    .iter()
+                    .filter(|&&f| self.sees_constant(fi, f, name, own));
+                seen.map(move |&f| (Owner::Constant(f, own), self.distance(fi, name, f, own)))
+            })
+        });
         nearest(nodes.chain(constants).collect())
     }
 
-    /// How near to file `fi`, which uses `name`, the definition of that name at `node` is:
-    /// its `tier_of`, but in the same file or in one that `fi` imports it is only `Near` if
-    /// the name may be that of something else: an import from another source, one with an
-    /// alias, a variable of the file.
-    fn distance(&self, fi: usize, name: &str, node: usize) -> Distance {
+    /// `distance` of the definition at `node`.
+    fn def_distance(&self, fi: usize, name: &str, node: usize) -> Distance {
+        self.distance(fi, name, node, &self.graph.nodes[node].name)
+    }
+
+    /// How near to file `fi`, which uses `name`, what it means at `node` (or in that file)
+    /// is, called `own` there: its `tier_of`, but in the same file or in one that `fi`
+    /// imports it is only `Near` if the name may be that of something else: an import from
+    /// another source, a variable of the file.
+    fn distance(&self, fi: usize, name: &str, node: usize, own: &str) -> Distance {
         let file = self.node_file[node];
         let is_sure = !self.facts[fi].unsure_names.contains(name) && self.is_its_name(name, node);
+        let is_imported = || {
+            self.imports_name_from(fi, name, file) || self.imports_alias_from(fi, name, file, own)
+        };
         match self.tier_of(self.file_nodes[fi], node) {
             0 if is_sure => Distance::SameFile,
-            1 if is_sure && self.imports_name_from(fi, name, file) => Distance::Imported,
+            1 if is_sure && is_imported() => Distance::Imported,
             4 => Distance::Far,
             tier => Distance::Near(tier),
         }
@@ -343,36 +362,39 @@ impl<'a> Builder<'a> {
                 && file.is_ok_and(|fi| !self.facts[fi].unsure_names.contains(name)))
     }
 
-    /// The definitions called `name` that code in `scope` can name directly.
+    /// The definitions that code in `scope` can name directly as `name`.
     fn visible_defs(
         &self,
         fi: usize,
         scope: usize,
-        name: &'a str,
+        name: &str,
         accept: impl Fn(SymKind) -> bool,
-    ) -> impl Iterator<Item = usize> {
+    ) -> Vec<usize> {
         let lang = self.facts[fi].lang;
         let is_js = lang.family_id() == Lang::JavaScript.family_id();
-        let named = self.names.get(name).into_iter().flatten().copied();
-        named.filter(move |&n| {
+        let named = self.defs_named(fi, name);
+        let visible = named.iter().copied().filter(|&n| {
             accept(self.graph.nodes[n].kind)
                 && self.lang_of_node[n].family_id() == lang.family_id()
                 && (!is_js || self.js_visible(fi, scope, n, name, true))
-        })
+        });
+        visible.collect()
     }
 
-    /// Whether file `fi` can name the constant `name` (one without a node) of the file
-    /// `file`. Its facts do not tell if it is exported: in JS/TS the import does.
-    fn sees_constant(&self, fi: usize, file: usize, name: &str) -> bool {
+    /// Whether file `fi` means by `name` the constant (one without a node) that the file
+    /// `file` calls `own`. Its facts do not tell if it is exported: in JS/TS the import does.
+    fn sees_constant(&self, fi: usize, file: usize, name: &str, own: &str) -> bool {
         let f = self.facts[fi];
         if self.lang_of_node[file].family_id() != f.lang.family_id() {
             return false;
         }
-        f.lang.family_id() != Lang::JavaScript.family_id()
+        let in_reach = f.lang.family_id() != Lang::JavaScript.family_id()
             || file == self.file_nodes[fi]
-            || self.script_files.contains(&file)
-            || (f.import_bindings.iter().any(|(bound, _)| bound == name)
-                && (self.imports_file[file] || self.unresolved_imports[fi].contains(name)))
+            || self.script_files.contains(&file);
+        (in_reach && own == name)
+            || self.origins[fi]
+                .get(name)
+                .is_some_and(|o| o.may_be(file, own, name))
     }
 
     /// The fields called like the one used, of the types named by the code of `scope`: a
@@ -428,7 +450,8 @@ impl<'a> Builder<'a> {
             }
             let named = self
                 .visible_defs(fi, scope, name, SymKind::is_type)
-                .map(|n| (n, self.distance(fi, name, n)));
+                .into_iter()
+                .map(|n| (n, self.def_distance(fi, name, n)));
             types.extend(nearest(named.collect()).0);
         }
         types.sort_unstable();
@@ -822,7 +845,6 @@ mod tests {
         assert_eq!(
             accesses(&g),
             [
-                "alias.ts::alias reads lib/a.ts::Color::Red inferred",
                 "both.ts::both reads lib/b.ts::Color::Red exact",
                 "both.ts::typed reads lib/b.ts::Color::Red inferred",
                 "ext.py::ext reads conf.py::SHEETS::bench inferred",
@@ -839,15 +861,10 @@ mod tests {
     fn a_name_imported_through_a_barrel_is_never_exact() {
         let legacy = "reads legacy.ts::CONF::a inferred";
         for (barrel, read) in [
-            // `CONF` is that of `legacy.ts` only in the first two.
             ("export { CONF } from \"./legacy\";\n", legacy),
             ("export * from \"./legacy\";\n", legacy),
             (
                 "export { CONF } from \"ext\";\nexport { help } from \"./legacy\";\n",
-                legacy,
-            ),
-            (
-                "export { MODERN as CONF } from \"./modern\";\nexport { help } from \"./legacy\";\n",
                 legacy,
             ),
             (
@@ -872,29 +889,36 @@ mod tests {
             );
             assert_eq!(accesses(&g), [format!("use.ts::f {read}")], "{barrel}");
         }
-        // The keys of its own constant are not known: not those of the other one.
-        let g = graph(
-            "field-barrel-own",
-            &[
-                (
-                    "legacy.ts",
-                    "export const CONF = { a: 1 };\nexport const help = 1;\n",
-                ),
-                (
-                    "barrel.ts",
-                    "export const CONF = make();\nexport { help } from \"./legacy\";\n",
-                ),
-                (
-                    "use.ts",
-                    "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
-                ),
-            ],
-        );
-        assert_eq!(accesses(&g), [""; 0]);
+        // The constant is the barrel's own, with keys we do not know, or another one with an
+        // alias: not that of `legacy.ts`.
+        for own in [
+            "export const CONF = make();\n",
+            "export { MODERN as CONF } from \"./modern\";\n",
+        ] {
+            let g = graph(
+                "field-barrel-own",
+                &[
+                    (
+                        "legacy.ts",
+                        "export const CONF = { a: 1 };\nexport const help = 1;\n",
+                    ),
+                    ("modern.ts", "export const MODERN = { b: 1 };\n"),
+                    (
+                        "barrel.ts",
+                        &format!("{own}export {{ help }} from \"./legacy\";\n"),
+                    ),
+                    (
+                        "use.ts",
+                        "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
+                    ),
+                ],
+            );
+            assert_eq!(accesses(&g), [""; 0], "{own}");
+        }
     }
 
     #[test]
-    fn a_default_import_is_never_exact() {
+    fn a_default_import_is_what_the_module_exports_by_default() {
         let g = graph(
             "field-default-import",
             &[
@@ -906,6 +930,15 @@ mod tests {
                     "default.ts",
                     "import CONF from \"./def\";\nexport const f = () => CONF.a;\n",
                 ),
+                // The default export does not tell its name.
+                (
+                    "made.ts",
+                    "export const CONF = { a: 1 };\nexport default freeze(CONF);\n",
+                ),
+                (
+                    "expression.ts",
+                    "import CONF from \"./made\";\nexport const f = () => CONF.a;\n",
+                ),
                 (
                     "named.ts",
                     "import real, { CONF } from \"./def\";\nexport const f = () => CONF.a;\n",
@@ -915,8 +948,56 @@ mod tests {
         assert_eq!(
             accesses(&g),
             [
-                "default.ts::f reads def.ts::CONF::a inferred",
+                "default.ts::f reads def.ts::real::a inferred",
+                "expression.ts::f reads made.ts::CONF::a inferred",
                 "named.ts::f reads def.ts::CONF::a exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_imported_alias_is_followed_to_the_fields() {
+        let g = graph(
+            "field-import-alias",
+            &[
+                (
+                    "api.ts",
+                    "export type Label = { uses: number };\nexport const CONF = { a: 1 };\n\
+                     export let MODES = { a: 1 };\n",
+                ),
+                ("ui.ts", "export function Label() { return 1; }\n"),
+                (
+                    "other.ts",
+                    "export const CONF = { a: 2 };\nexport type LabelT = { uses: string };\n",
+                ),
+                ("index.ts", "export { CONF as SETUP } from \"./api\";\n"),
+                // The other `Label` is not the type.
+                (
+                    "type.ts",
+                    "import { type Label as LabelT } from \"./api\";\nimport { Label } from \"./ui\";\n\
+                     export function page(l: LabelT) { Label(); return l.uses; }\n\
+                     export function none(l: any) { Label(); return l.uses; }\n",
+                ),
+                (
+                    "constant.ts",
+                    "import { CONF as C, MODES as M } from \"./api\";\nimport { CONF } from \"./other\";\n\
+                     export const f = () => C.a;\nexport const g = () => M.a;\n\
+                     export const h = () => CONF.a;\nexport const local = (C: any) => C.a;\n",
+                ),
+                (
+                    "barrel.ts",
+                    "import { SETUP as S } from \"./index\";\nexport const f = () => S.a;\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            accesses(&g),
+            [
+                "barrel.ts::f reads api.ts::CONF::a inferred",
+                "constant.ts::f reads api.ts::CONF::a exact",
+                "constant.ts::g reads api.ts::MODES::a exact",
+                "constant.ts::h reads other.ts::CONF::a exact",
+                "type.ts::page reads api.ts::Label::uses inferred",
             ]
         );
     }
@@ -1131,7 +1212,7 @@ mod tests {
                 ("z.ts", "export class HasId { id = 1; }\n"),
                 (
                     "a.ts",
-                    "import { Base } from \"./x\";\nimport \"./y\";\nimport { HasId } from \"./z\";\n\
+                    "import \"./x\";\nimport \"./y\";\nimport { HasId } from \"./z\";\n\
                      class A extends Base { f() { return this.far; } }\n\
                      class B extends Base implements HasId { f() { return this.id; } }\n\
                      class C extends HasId implements Base { f() { return this.id; } }\n",

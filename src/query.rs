@@ -862,8 +862,11 @@ fn short_signature(sig: &str, kind: SymKind, lang: Option<Lang>) -> String {
 /// A function signature cut where its body starts: after the parameter list, at the
 /// first `{` that does not open a type, `=>`, ` = ` (or Python's `:`) outside brackets
 /// and generics. Without a parameter list (`x => x + 1`) only at `=>`. String literals
-/// are skipped.
+/// are skipped. In JS/TS the signature already ends there, and only its `=>` goes.
 fn without_body(sig: &str, lang: Option<Lang>) -> &str {
+    if lang.is_some_and(|l| l.family() == Lang::JavaScript.family()) {
+        return sig.trim_end_matches("=>").trim_end();
+    }
     let lifetimes = lang == Some(Lang::Rust);
     let params_end = params_start(sig, lifetimes).and_then(|p| closing_paren(sig, p, lifetimes));
     let (from, markers): (usize, &[&str]) = match params_end {
@@ -2232,12 +2235,16 @@ mod tests {
         let typescript =
             |sig: &str| short_signature(sig, SymKind::Function, Some(Lang::TypeScript));
         assert_eq!(
-            typescript("function setMode(mode: 'read-only' | 'edit') { return mode; }"),
-            "function setMode(mode: 'read-only' | 'edit')"
+            typescript("function pick(x: unknown): x is { a: string }"),
+            "function pick(x: unknown): x is { a: string }"
         );
         assert_eq!(
-            typescript("function contentType(type = 'text/plain'): string { return type; }"),
-            "function contentType(type = 'text/plain'): string"
+            typescript("sum = ({ a, b = {} }: { a: string }): ((n: number) => void) =>"),
+            "sum = ({ a, b = {} }: { a: string }): ((n: number) => void)"
+        );
+        assert_eq!(
+            typescript("contentType(type = 'text/plain'): string;"),
+            "contentType(type = 'text/plain'): string"
         );
         let python = |sig: &str| short_signature(sig, SymKind::Method, Some(Lang::Python));
         assert_eq!(

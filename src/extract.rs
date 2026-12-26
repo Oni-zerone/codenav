@@ -3,12 +3,14 @@
 //! resolution happens here.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, Range};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
+use crate::js_modules::{JsModule, js_module};
 use crate::lang::Lang;
 use crate::members::{Members, members_of};
 use crate::python_scopes::PythonScopes;
@@ -98,6 +100,32 @@ pub struct FileFacts {
     /// Fields and constant keys declared, and where names are used as members. Empty for
     /// languages without a member query.
     pub members: Members,
+}
+
+/// The facts of a file with those only the indexer uses, kept apart because every field
+/// of `FileFacts` is public.
+pub(crate) struct IndexFacts {
+    file: FileFacts,
+    /// JS/TS: what the file imports and exports, by name.
+    pub js_module: JsModule,
+    /// Rust: where the macro calls (`name!(…)`) among `refs` start.
+    macro_calls: HashSet<usize>,
+}
+
+impl IndexFacts {
+    /// Whether `r`, one of `refs`, calls a macro. In `name!(…).f()` the call of `f` starts
+    /// at the same byte, but has a qualifier.
+    pub fn is_macro_call(&self, r: &Ref) -> bool {
+        r.kind == RefKind::Call && r.qualifier.is_none() && self.macro_calls.contains(&r.byte)
+    }
+}
+
+impl Deref for IndexFacts {
+    type Target = FileFacts;
+
+    fn deref(&self) -> &FileFacts {
+        &self.file
+    }
 }
 
 /// How a name is used as a member or key (see the member queries in `lang.rs`). The
@@ -394,6 +422,11 @@ fn declares_constant_key(key: Node) -> bool {
 }
 
 pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+    index_facts(path, lang, source).map(|facts| facts.file)
+}
+
+/// `extract`, with what only the indexer uses.
+pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<IndexFacts> {
     let tree = parse(path, lang, source)?;
     let query = query_for(lang)?;
     let names = query.capture_names();
@@ -412,6 +445,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         unsure_names: HashSet::new(),
         members: Members::default(),
     };
+    let mut macro_calls: HashSet<usize> = HashSet::new();
     let mut export_names: HashSet<String> = HashSet::new();
     // Calls and values take a name as bound in the whole function around its binding;
     // members in its own scope, also outside functions.
@@ -452,7 +486,7 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
                 end_byte: node.end_byte(),
                 start_line: node.start_position().row as u32 + 1,
                 end_line: node.end_position().row as u32 + 1,
-                signature: signature_of(node, source),
+                signature: signature_of(node, lang, node.start_byte(), source),
                 doc: doc_of(node, source),
                 owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
                 exported: lang.family() == Lang::JavaScript.family() && has_export_ancestor(node),
@@ -520,6 +554,9 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
             let Some(name_node) = caps.get("name") else {
                 continue;
             };
+            if node.kind() == "macro_invocation" {
+                macro_calls.insert(node.start_byte());
+            }
             facts.refs.push(Ref {
                 kind: RefKind::Call,
                 name: text(*name_node),
@@ -597,7 +634,16 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         None => member_locals.bound_at(name, byte),
     };
     facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
-    Ok(facts)
+    let js_module = if lang.family() == Lang::JavaScript.family() {
+        js_module(&tree, source)
+    } else {
+        JsModule::default()
+    };
+    Ok(IndexFacts {
+        file: facts,
+        js_module,
+        macro_calls,
+    })
 }
 
 pub(crate) const FUNCTION_KINDS: &[&str] = &[
@@ -702,7 +748,7 @@ fn enclosing_function(node: Node) -> Option<Node> {
 }
 
 /// Names bound by a parameter list or destructuring pattern (not default values or types).
-fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
+pub(crate) fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node)),
@@ -786,12 +832,83 @@ fn dedupe_defs(defs: &mut Vec<Def>) {
     defs.sort_by_key(|d| (d.start_byte, std::cmp::Reverse(d.end_byte)));
 }
 
-fn signature_of(node: Node, source: &[u8]) -> String {
-    signature_text(&source[node.start_byte()..node.end_byte()])
+/// The signature of the declaration `node`, from its byte `start` on: a JS/TS function up
+/// to its body, anything else its first line.
+pub(crate) fn signature_of(node: Node, lang: Lang, start: usize, source: &[u8]) -> String {
+    let is_js = lang.family() == Lang::JavaScript.family();
+    match is_js.then(|| js_header_end(node)).flatten() {
+        Some(end) => truncate(one_line(&without_comments(node, start..end, source)), 200),
+        None => signature_text(&source[start..node.end_byte()]),
+    }
+}
+
+/// Where the body of a JS/TS function starts (also of one that is the value of a variable
+/// or field), or its declaration ends when it has none. `None`: not a function.
+fn js_header_end(node: Node) -> Option<usize> {
+    if matches!(
+        node.kind(),
+        "function_signature" | "method_signature" | "abstract_method_signature"
+    ) {
+        return Some(node.end_byte());
+    }
+    let is_function = |n: &Node| FUNCTION_KINDS.contains(&n.kind());
+    let function = Some(node)
+        .filter(is_function)
+        .or_else(|| node.child_by_field_name("value").filter(is_function))?;
+    let body = function.child_by_field_name("body")?;
+    Some(body.start_byte())
+}
+
+/// The text of `range`, which is in `node`, without its comments.
+fn without_comments(node: Node, range: Range<usize>, source: &[u8]) -> String {
+    let mut comments = Vec::new();
+    comments_before(node, range.end, &mut comments);
+    let mut text = String::new();
+    let mut from = range.start;
+    for comment in comments.into_iter().filter(|c| c.start >= range.start) {
+        text.push_str(&String::from_utf8_lossy(&source[from..comment.start]));
+        text.truncate(text.trim_end_matches(' ').len());
+        from = comment.end;
+        if text.ends_with(['(', '[', '<']) {
+            from += source[from..].iter().take_while(|&&b| b == b' ').count();
+        }
+    }
+    text.push_str(&String::from_utf8_lossy(&source[from..range.end]));
+    text
+}
+
+/// The comments in `node` that start before `end`, in source order.
+fn comments_before(node: Node, end: usize, out: &mut Vec<Range<usize>>) {
+    let mut cursor = node.walk();
+    let children = node.children(&mut cursor);
+    for child in children.take_while(|c| c.start_byte() < end) {
+        if child.kind() == "comment" {
+            out.push(child.byte_range());
+        } else {
+            comments_before(child, end, out);
+        }
+    }
+}
+
+/// `text` with its lines joined, as a list written on one line: no space inside brackets,
+/// no comma after the last item.
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with([')', ']', '}', '>']) && out.ends_with(',') {
+            out.pop();
+        }
+        let is_tight = out.ends_with(['(', '[', '<']) || line.starts_with([')', ']', '>', ',']);
+        if !out.is_empty() && !is_tight {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// The first line of a declaration, without the brace opening its body.
-pub(crate) fn signature_text(body: &[u8]) -> String {
+fn signature_text(body: &[u8]) -> String {
     let first = String::from_utf8_lossy(body.split(|&b| b == b'\n').next().unwrap_or(b""))
         .trim()
         .trim_end_matches('{')
@@ -1120,6 +1237,70 @@ mod tests {
         let values = facts.refs.iter().filter(|r| r.kind == RefKind::Value);
         let values: Vec<_> = values.map(|r| r.name.as_str()).collect();
         assert_eq!(values, ["l", "m", "n", "p", "q"]);
+    }
+
+    /// The signatures of the definitions in `source`, in order.
+    fn signatures(source: &str) -> Vec<String> {
+        let facts = extract("x.ts", Lang::TypeScript, source.as_bytes()).unwrap();
+        facts.defs.into_iter().map(|d| d.signature).collect()
+    }
+
+    #[test]
+    fn a_js_signature_ends_where_the_body_starts() {
+        for (source, signature) in [
+            (
+                "export function draw(opts: {\n  width: number;\n  height: number;\n}, label: string): string { return label; }",
+                "function draw(opts: { width: number; height: number; }, label: string): string",
+            ),
+            // Destructured parameters with defaults and comments, a trailing comma.
+            (
+                "export async function* walk(\n  { a, b = {} }: { a: string },\n  // which one\n  \
+                 n = 1, /* the last */ last = '{',\n): AsyncGenerator<{ id: string }> {\n  yield 1;\n}",
+                "async function* walk({ a, b = {} }: { a: string }, n = 1, last = '{'): AsyncGenerator<{ id: string }>",
+            ),
+            (
+                "const Card = ({\n  title,\n  onPick = () => {},\n}: {\n  title: string;\n}) => <T,>(x) => { f(); };",
+                "Card = ({ title, onPick = () => {} }: { title: string; }) =>",
+            ),
+            ("const twice = x => x * 2;", "twice = x =>"),
+            (
+                "const tag = (/** @type {string} */ t, /* n */ n) => t;",
+                "tag = (t, n) =>",
+            ),
+            (
+                "const old = function (a = { b: 1 }) { return a; };",
+                "old = function (a = { b: 1 })",
+            ),
+            (
+                "function is(x: unknown): x is { a: string } {\n  return true;\n}",
+                "function is(x: unknown): x is { a: string }",
+            ),
+            (
+                "function over(a: {\n  b: string;\n}): void;",
+                "function over(a: { b: string; }): void;",
+            ),
+        ] {
+            assert_eq!(signatures(source), [signature], "{source}");
+        }
+        let class = "abstract class Box<T extends { a: string }> {\n  constructor(\n    \
+                     private readonly at: { x: number },\n    public label = '',\n  ) {\n    super();\n  }\n\
+                     \x20 static async open({ x }: { x: number }): Promise<Box> { return f(x); }\n\
+                     \x20 abstract area(o: {\n    unit: string;\n  }): number;\n}\n\
+                     interface I {\n  pick(o: {\n    a: 1;\n  }): void;\n}\n";
+        assert_eq!(
+            signatures(class),
+            [
+                "abstract class Box<T extends { a: string }>",
+                "constructor(private readonly at: { x: number }, public label = '')",
+                "static async open({ x }: { x: number }): Promise<Box>",
+                "abstract area(o: { unit: string; }): number",
+                "interface I",
+                "pick(o: { a: 1; }): void",
+            ]
+        );
+        let long = format!("function f({}) {{}}", "abc: string, ".repeat(30));
+        let long = &signatures(&long)[0];
+        assert!(long.len() < 210 && long.ends_with('…'), "{long}");
     }
 
     #[test]

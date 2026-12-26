@@ -118,7 +118,7 @@ pub(crate) fn members_of(
                     byte: m.name.start_byte(),
                     line: line_of(m.name),
                     end_line: node.end_position().row as u32 + 1,
-                    signature: signature_at(node, m.name, source),
+                    signature: signature_at(node, m.name, lang, source),
                 });
             }
             kind => members.uses.push(MemberRef {
@@ -168,13 +168,13 @@ fn is_enum_member(name: Node) -> bool {
 }
 
 /// The line of `decl` with its `name` on it (a decorator may come before).
-fn signature_at(decl: Node, name: Node, source: &[u8]) -> String {
+fn signature_at(decl: Node, name: Node, lang: Lang, source: &[u8]) -> String {
     let before = &source[decl.start_byte()..name.start_byte()];
     let line_start = before
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |i| i + 1);
-    extract::signature_text(&source[decl.start_byte() + line_start..decl.end_byte()])
+    extract::signature_of(decl, lang, decl.start_byte() + line_start, source)
 }
 
 /// Finds who owns the declared members, from the nodes around them.

@@ -22,6 +22,8 @@ pub mod indexer;
 #[cfg(feature = "indexer")]
 pub mod insights;
 #[cfg(feature = "indexer")]
+mod js_modules;
+#[cfg(feature = "indexer")]
 pub mod live;
 #[cfg(feature = "indexer")]
 pub mod mcp;
