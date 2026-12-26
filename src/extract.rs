@@ -12,6 +12,7 @@ use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tr
 use crate::go_names::GoNames;
 use crate::graph::SymKind;
 use crate::js_modules::{JsModule, js_module};
+use crate::js_scopes::LocalNames;
 use crate::lang::Lang;
 use crate::members::{Members, members_of};
 use crate::python_scopes::{ImportedName, PythonImport, PythonScopes};
@@ -146,6 +147,9 @@ pub(crate) struct IndexFacts {
     pub go_names: GoNames,
     /// Rust: where the macro calls (`name!(…)`) among `refs` start.
     macro_calls: HashSet<usize>,
+    /// JS/TS: where the `refs` start whose first name is a local one taken from a module
+    /// loaded there (`const { a } = await import('./a')`).
+    loaded_names: HashSet<usize>,
 }
 
 /// The imports of a Python file, and which of them its references start with.
@@ -179,6 +183,18 @@ impl PythonNames {
 }
 
 impl IndexFacts {
+    /// Whether the name `r`, one of `refs`, starts with is that of a parameter, a variable or
+    /// a function around it. A type is never one.
+    pub fn is_shadowed(&self, r: &Ref) -> bool {
+        r.local_root && r.kind != RefKind::TypeRef
+    }
+
+    /// Whether the name `r`, one of `refs`, starts with is that of something of its own
+    /// scope, which cannot be what the file imports as such.
+    pub fn is_local(&self, r: &Ref) -> bool {
+        self.is_shadowed(r) && !self.loaded_names.contains(&r.byte)
+    }
+
     /// Whether `r`, one of `refs`, calls a macro. In `name!(…).f()` the call of `f` starts
     /// at the same byte, but has a qualifier.
     pub fn is_macro_call(&self, r: &Ref) -> bool {
@@ -574,11 +590,9 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         members: Members::default(),
     };
     let mut macro_calls: HashSet<usize> = HashSet::new();
+    let mut loaded_names: HashSet<usize> = HashSet::new();
     let mut export_names: HashSet<String> = HashSet::new();
-    // Calls and values take a name as bound in the whole function around its binding;
-    // members in its own scope, also outside functions.
-    let mut locals = LocalNames::default();
-    let mut member_locals = LocalNames::default();
+    let mut local_patterns: Vec<(Node, Node)> = Vec::new();
     let mut value_refs: Vec<Ref> = Vec::new();
 
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
@@ -663,12 +677,9 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
             }
             facts.import_bindings.push((text(*n), text(*from)));
         } else if let Some(node) = caps.get("binding.pattern") {
-            locals.bind(*node, enclosing_function(*node), source);
-            member_locals.bind(*node, binding_scope(*node), source);
-        } else if let Some(node) = caps.get("binding.of_members") {
-            member_locals.bind(*node, binding_scope(*node), source);
+            local_patterns.push((tree.root_node(), *node));
         } else if let Some(node) = caps.get("valueref") {
-            if in_import_or_export(*node) {
+            if is_only_a_name(*node) {
                 continue;
             }
             value_refs.push(Ref {
@@ -722,18 +733,26 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         }
     }
 
-    let mut names = RustNames::default();
-    if lang == Lang::Rust {
-        (names, locals) = rust_names(&tree, source);
-    }
+    let (names, locals) = match lang {
+        Lang::Rust => rust_names(&tree, source),
+        _ => (
+            RustNames::default(),
+            LocalNames::new(&local_patterns, source),
+        ),
+    };
     let mut go_names = GoNames::default();
     if lang == Lang::Go {
         go_names = GoNames::new(&tree, source);
     }
     for r in &mut facts.refs {
-        r.local_root = locals.bound_at(r.root(&['.', '?', ':']), r.byte);
+        let root = r.root(&['.', '?', ':']);
+        let is_loaded = locals.is_loaded_at(root, r.byte);
+        r.local_root = locals.bound_at(root, r.byte);
+        if is_loaded {
+            loaded_names.insert(r.byte);
+        }
     }
-    // A value ref shadowed by a local binding of an enclosing function is not the constant.
+    // A value ref shadowed by a local binding is not the constant.
     facts.refs.extend(
         value_refs
             .into_iter()
@@ -766,7 +785,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     }
     let is_local = |name: &str, byte: usize| match &python_scopes {
         Some(scopes) => scopes.is_local(name, byte),
-        None => member_locals.bound_at(name, byte),
+        None => locals.bound_at(name, byte),
     };
     facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
     let js_module = if lang.family() == Lang::JavaScript.family() {
@@ -785,6 +804,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         python_names,
         go_names,
         macro_calls,
+        loaded_names,
     })
 }
 
@@ -798,144 +818,22 @@ pub(crate) const FUNCTION_KINDS: &[&str] = &[
     "generator_function",
 ];
 
-/// The names bound below the top level of a file -> the byte ranges where they hide the
-/// file's own.
-#[derive(Default)]
-pub(crate) struct LocalNames(HashMap<String, Vec<(usize, usize)>>);
-
-impl LocalNames {
-    /// Binds the names of `pattern` in `scope` (none at the top level).
-    fn bind(&mut self, pattern: Node, scope: Option<Node>, source: &[u8]) {
-        let Some(scope) = scope else { return };
-        let mut names = Vec::new();
-        pattern_names(pattern, source, &mut names);
-        for name in names {
-            self.insert(name, scope.byte_range());
+/// Identifiers in import/export clauses name bindings, not uses of a value; those in
+/// `[limit: number, ...rest: T[]]` and `{ [key: string]: T }` are only for the reader.
+fn is_only_a_name(node: Node) -> bool {
+    node.parent().is_some_and(|p| match p.kind() {
+        "import_specifier"
+        | "import_clause"
+        | "import_require_clause"
+        | "namespace_import"
+        | "export_specifier"
+        // `export default name`
+        | "export_statement" => true,
+        "index_signature" | "required_parameter" | "optional_parameter" => {
+            p.child_by_field_name("name") == Some(node)
         }
-    }
-
-    pub fn insert(&mut self, name: String, scope: Range<usize>) {
-        let ranges = self.0.entry(name).or_default();
-        ranges.push((scope.start, scope.end));
-    }
-
-    pub fn bound_at(&self, name: &str, byte: usize) -> bool {
-        let ranges = self.0.get(name);
-        ranges.is_some_and(|r| r.iter().any(|&(s, e)| s <= byte && byte < e))
-    }
-}
-
-/// Where a `let` or `const` (of a loop too) or the parameter of a `catch` ends.
-const BLOCK_KINDS: &[&str] = &[
-    "statement_block",
-    "switch_body",
-    "for_statement",
-    "for_in_statement",
-    "catch_clause",
-];
-
-/// What else than a function bounds a `var`.
-const VAR_SCOPE_KINDS: &[&str] = &["class_static_block", "internal_module", "module"];
-
-/// Whether `name` is that of a function declaration: bound around it, not only inside.
-fn is_declared_function(name: Node) -> bool {
-    let is_declaration = |n: Node| {
-        matches!(
-            n.kind(),
-            "function_declaration" | "generator_function_declaration"
-        )
-    };
-    name.kind() == "identifier" && name.parent().is_some_and(is_declaration)
-}
-
-/// The scope of the names bound by `pattern`: the block around for the block-scoped ones,
-/// the function for `var`, parameters and the name of a function expression; `None` at the
-/// top level.
-fn binding_scope(pattern: Node) -> Option<Node> {
-    let block_scoped = is_block_scoped(pattern);
-    let binder = pattern.parent();
-    let around = match binder {
-        Some(function) if is_declared_function(pattern) => function.parent(),
-        _ => binder,
-    };
-    std::iter::successors(around, |n| n.parent()).find(|n| {
-        FUNCTION_KINDS.contains(&n.kind())
-            || VAR_SCOPE_KINDS.contains(&n.kind())
-            || (block_scoped && BLOCK_KINDS.contains(&n.kind()))
-    })
-}
-
-fn is_block_scoped(pattern: Node) -> bool {
-    let Some(binder) = pattern.parent() else {
-        return false;
-    };
-    match binder.kind() {
-        "catch_clause" => true,
-        "for_in_statement" => binder
-            .child_by_field_name("kind")
-            .is_some_and(|kind| kind.kind() != "var"),
-        "variable_declarator" => binder
-            .parent()
-            .is_some_and(|declaration| declaration.kind() != "variable_declaration"),
-        _ => is_declared_function(pattern),
-    }
-}
-
-/// The innermost function (of any form) containing `node`; `None` at module level.
-fn enclosing_function(node: Node) -> Option<Node> {
-    let mut cur = node.parent();
-    while let Some(n) = cur {
-        if FUNCTION_KINDS.contains(&n.kind()) {
-            return Some(n);
-        }
-        cur = n.parent();
-    }
-    None
-}
-
-/// Names bound by a parameter list or destructuring pattern (not default values or types).
-pub(crate) fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
-    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node)),
-        "pair_pattern" => {
-            if let Some(v) = node.child_by_field_name("value") {
-                pattern_names(v, source, out);
-            }
-        }
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(l) = node.child_by_field_name("left") {
-                pattern_names(l, source, out);
-            }
-        }
-        "required_parameter" | "optional_parameter" => {
-            if let Some(p) = node.child_by_field_name("pattern") {
-                pattern_names(p, source, out);
-            }
-        }
-        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                pattern_names(child, source, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Identifiers in import/export clauses name bindings, not uses of a value.
-fn in_import_or_export(node: Node) -> bool {
-    node.parent().is_some_and(|p| {
-        matches!(
-            p.kind(),
-            "import_specifier"
-                | "import_clause"
-                | "import_require_clause"
-                | "namespace_import"
-                | "export_specifier"
-                // `export default name`
-                | "export_statement"
-        )
+        "rest_pattern" => is_only_a_name(p),
+        _ => false,
     })
 }
 

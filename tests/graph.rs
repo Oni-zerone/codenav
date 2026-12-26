@@ -823,18 +823,23 @@ fn js_resolution_respects_module_scope() {
 
 /// The calls of `id` as `target [lines] confidence`, sorted.
 fn calls_of(repo: &TempRepo, id: &str) -> Vec<String> {
+    edges_of(repo, "calls", id)
+}
+
+/// The edges of this kind from `id`: `<target id> <lines> <confidence>`.
+fn edges_of(repo: &TempRepo, kind: &str, id: &str) -> Vec<String> {
     let g = exported(&repo.0);
     let ids = |k: &str, e: &Value| g["nodes"][e[k].as_u64().unwrap() as usize]["id"].clone();
     let edges = g["edges"].as_array().unwrap().iter();
-    let mut calls: Vec<String> = edges
-        .filter(|e| e["kind"] == "calls" && ids("from", e) == id)
+    let mut found: Vec<String> = edges
+        .filter(|e| e["kind"] == kind && ids("from", e) == id)
         .map(|e| {
             let conf = e["confidence"].as_str().unwrap_or("exact");
             format!("{} {} {conf}", ids("to", e).as_str().unwrap(), e["lines"])
         })
         .collect();
-    calls.sort();
-    calls
+    found.sort();
+    found
 }
 
 /// A temporary repository, indexed.
@@ -1315,6 +1320,193 @@ fn a_name_imported_under_an_alias_is_followed() {
         let files: Vec<_> = base.iter().copied().chain([("user.ts", user)]).collect();
         let repo = indexed("aliascalls", &files);
         assert_eq!(calls_of(&repo, "user.ts::f"), calls, "{what}");
+    }
+}
+
+#[test]
+fn a_local_name_is_not_the_import_called_so() {
+    let base = [("a.ts", "export function far(): any {}\n")];
+    for user in [
+        "export function user(far: () => number) { return far(); }",
+        "export function user({ far }) { far(); }",
+        "export function user({ near: far = 1 }) { far(); }",
+        "export const user = far => far();",
+        "export function user() { const far = make(); far(); }",
+        "export function user() { if (x) { var far = make(); } far(); }",
+        "export function user() { for (const { far } of xs) far(); }",
+        "export function user() { try {} catch (far) { far(); } }",
+        "export function user(far) { return new far(); }",
+        "export function user(far) { if (x) { return () => far(); } }",
+        "export function user() { load().then(({ far }) => far()); }",
+        "export function user() { import('./a').then(ok, (far) => far()); }",
+        "export function user() { const far = far.next; far(); }",
+    ] {
+        let source = format!("import {{ far }} from './a';\n{user}\n");
+        let repo = indexed("localname", &[base[0], ("user.ts", &source)]);
+        assert_eq!(calls_of(&repo, "user.ts::user"), [""; 0], "{user}");
+    }
+    let import = "a.ts::far [2] exact";
+    for (user, calls) in [
+        // Only in its block.
+        (
+            "export function user() { if (x) { const far = make(); far(); } far(); }",
+            import,
+        ),
+        (
+            "export function user() { for (const far of xs) {} far(); }",
+            import,
+        ),
+        (
+            "export function user() { xs.map((far) => far()); far(); }",
+            import,
+        ),
+        // The names in a type bind nothing.
+        (
+            "export function user(on: (far: number) => void) { far(); }",
+            import,
+        ),
+        (
+            "export function user() { interface T { on(far: number): void } far(); }",
+            import,
+        ),
+        // The import again, loaded there.
+        (
+            "export async function user() { const { far } = await import('./a'); far(); }",
+            import,
+        ),
+        (
+            "export function user() { const far = require('./a').far; far(); }",
+            import,
+        ),
+        (
+            "export function user() { return import('./a').then(({ far }) => far()); }",
+            import,
+        ),
+        (
+            "export function user() { import('./a').then(function (m) { const { far } = m; far(); }); }",
+            import,
+        ),
+        (
+            "export async function user() { const m = await import('./a'); const far = m.far; far(); }",
+            import,
+        ),
+        (
+            "export function user() { function far() {} far(); }",
+            "user.ts::user::far [2] exact",
+        ),
+    ] {
+        let source = format!("import {{ far }} from './a';\n{user}\n");
+        let repo = indexed("localname", &[base[0], ("user.ts", &source)]);
+        assert_eq!(calls_of(&repo, "user.ts::user"), [calls], "{user}");
+    }
+}
+
+#[test]
+fn a_parameter_in_a_type_is_not_the_constant_called_so() {
+    let base = ("a.ts", "export const limit = 10;\n");
+    for (user, id) in [
+        ("function user(on: (limit: number) => void) {}", "user"),
+        ("function user(on: new (limit?: number) => T) {}", "user"),
+        ("function user(on: [limit: number]) {}", "user"),
+        ("function user(on: [...limit: T[]]) {}", "user"),
+        ("function user(on: { [limit: string]: T }) {}", "user"),
+        (
+            "function user() { let on!: (limit: number) => void; }",
+            "user",
+        ),
+        (
+            "function user() { interface T { m(limit: number): T } }",
+            "user",
+        ),
+        (
+            "function user({ on }: { on: (limit: T) => void }) {}",
+            "user",
+        ),
+        ("type User = (limit: number) => void;", "User"),
+        ("interface User { (limit: number): void }", "User"),
+        ("interface User { m(limit: number): void }", "User::m"),
+        (
+            "class User { m(on: (limit: number) => void) {} }",
+            "User::m",
+        ),
+        ("abstract class User { abstract m(limit: T): T }", "User::m"),
+    ] {
+        for constant in ["import { limit } from './a';", "const limit = 3;"] {
+            let source = format!("{constant}\nexport {user}\n");
+            let repo = indexed("typeparameter", &[base, ("user.ts", &source)]);
+            let id = format!("user.ts::{id}");
+            assert_eq!(edges_of(&repo, "references", &id), [""; 0], "{source}");
+        }
+    }
+    // It is where the parameter is out of scope.
+    for user in [
+        "function user(on: (limit: number) => void) { return limit; }",
+        "function user(on: (x: typeof limit) => void) {}",
+    ] {
+        let source = format!("import {{ limit }} from './a';\nexport {user}\n");
+        let repo = indexed("typeparameter", &[base, ("user.ts", &source)]);
+        let references = edges_of(&repo, "references", "user.ts::user");
+        assert_eq!(references, ["a.ts::limit [2] exact"], "{user}");
+    }
+}
+
+#[test]
+fn the_member_of_a_local_name_is_not_that_of_the_import() {
+    let a = (
+        "a.ts",
+        "export function far() {}\nexport class K { static make() {} run() {} }\n",
+    );
+    for (user, calls) in [
+        ("function user(a: any) { a.far(); }", ""),
+        ("function user() { xs.map((a) => a.far()); }", ""),
+        ("function user(K: any) { K.make(); }", ""),
+        ("function user() { a.far(); }", "a.ts::far [3] exact"),
+        ("function user() { K.make(); }", "a.ts::K::make [3] exact"),
+        // The name of the file, but the type of the parameter tells.
+        (
+            "function user(a: K) { a.run(); }",
+            "a.ts::K::run [3] inferred",
+        ),
+        (
+            "function user() { const a = require('./a'); a.far(); }",
+            "a.ts::far [3] exact",
+        ),
+        (
+            "function user() { return import('./a').then((a) => a.far()); }",
+            "a.ts::far [3] exact",
+        ),
+    ] {
+        let source =
+            format!("import * as a from './a';\nimport {{ K }} from './a';\nexport {user}\n");
+        let repo = indexed("localmember", &[a, ("user.ts", &source)]);
+        assert_eq!(calls_of(&repo, "user.ts::user").join(", "), calls, "{user}");
+    }
+    // The value of what is imported as a type can only be a local one.
+    for (import, user, calls) in [
+        (
+            "import type { K }",
+            "function user() { const { K } = lazy.value; K.make(); new K(); }",
+            vec!["a.ts::K [2] exact", "a.ts::K::make [2] exact"],
+        ),
+        (
+            "import { type K }",
+            "function user() { const K = m.K; new K(); }",
+            vec!["a.ts::K [2] exact"],
+        ),
+        (
+            "import type * as a",
+            "function user(a: typeof a) { a.far(); }",
+            vec!["a.ts::far [2] exact"],
+        ),
+        (
+            "import { K }",
+            "function user() { const K = m.K; new K(); }",
+            vec![],
+        ),
+    ] {
+        let source = format!("{import} from './a';\nexport {user}\n");
+        let repo = indexed("localmember", &[a, ("user.ts", &source)]);
+        assert_eq!(calls_of(&repo, "user.ts::user"), calls, "{source}");
     }
 }
 

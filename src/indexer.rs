@@ -1942,6 +1942,7 @@ impl<'a> Builder<'a> {
                     Some(origins) => self.members_of_import(q, origins, &cands, matching),
                     // Not those of a namesake of what the alias stands for.
                     None if alias.is_some() && path == q => Vec::new(),
+                    None if path == q && self.hides_import(fi, r, q) => Vec::new(),
                     None => matching(q),
                 };
                 if !matched.is_empty() {

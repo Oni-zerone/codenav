@@ -6,7 +6,8 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::{LocalNames, Ref, ValueUse};
+use crate::extract::{Ref, ValueUse};
+use crate::js_scopes::LocalNames;
 use crate::rust_macros::{MacroUses, read_arguments};
 
 #[derive(Debug, Clone, Default)]
@@ -54,7 +55,7 @@ pub(crate) fn rust_names(tree: &Tree, source: &[u8]) -> (RustNames, LocalNames) 
         around: Vec::new(),
         names: RustNames::default(),
         values: Vec::new(),
-        locals: LocalNames::default(),
+        locals: Vec::new(),
         bound: HashSet::new(),
     };
     let mut cursor = tree.walk();
@@ -104,17 +105,19 @@ struct Reader<'t, 's> {
     names: RustNames,
     /// The names and paths used as values outside macros, also those of variables.
     values: Vec<Node<'t>>,
-    locals: LocalNames,
+    /// The names bound below the top level, and where.
+    locals: Vec<(String, Range<usize>)>,
     /// Where the names bound by a pattern are.
     bound: HashSet<usize>,
 }
 
 impl<'t> Reader<'t, '_> {
     fn finish(mut self) -> (RustNames, LocalNames) {
+        let locals = LocalNames::of_scopes(self.locals);
         for call in &mut self.names.macro_calls {
-            call.local_root = self.locals.bound_at(call.root(&['.', '?', ':']), call.byte);
+            call.local_root = locals.bound_at(call.root(&['.', '?', ':']), call.byte);
         }
-        let (bound, locals) = (&self.bound, &self.locals);
+        let bound = &self.bound;
         let is_bound =
             |name: &str, byte: usize| bound.contains(&byte) || locals.bound_at(name, byte);
         // Most are variables: only the others get a path.
@@ -132,7 +135,7 @@ impl<'t> Reader<'t, '_> {
             !(may_be_local && is_bound(&v.path[0], v.byte)) && !bound.contains(&v.byte)
         });
         self.names.values.sort_by_key(|v| v.byte);
-        (self.names, self.locals)
+        (self.names, locals)
     }
 
     /// Reads `node`; whether to read what is inside it.
@@ -245,7 +248,7 @@ impl<'t> Reader<'t, '_> {
         for generic in generics.named_children(&mut cursor) {
             if let Some(name) = generic.child_by_field_name("name") {
                 self.locals
-                    .insert(text(name, self.source), item.byte_range());
+                    .push((text(name, self.source), item.byte_range()));
             }
         }
     }
@@ -281,7 +284,7 @@ impl<'t> Reader<'t, '_> {
                 let name = text(pattern, self.source);
                 if !(is_refutable && name.starts_with(char::is_uppercase)) {
                     self.bound.insert(pattern.start_byte());
-                    self.locals.insert(name, scope.clone());
+                    self.locals.push((name, scope.clone()));
                 }
             }
             "scoped_identifier" | "range_pattern" | "const_block" | "macro_invocation" => {}

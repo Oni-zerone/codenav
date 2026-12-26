@@ -1,0 +1,263 @@
+//! The names bound below the top level of a JS/TS file (parameters, variables, inner
+//! functions) and where: inside, they hide what the file itself or an import calls so. Rust
+//! keeps its own in the same way, read by `rust_names`.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use tree_sitter::Node;
+
+use crate::extract::FUNCTION_KINDS;
+
+/// The local names of a file -> where each is bound.
+#[derive(Default)]
+pub(crate) struct LocalNames(HashMap<String, Vec<Binding>>);
+
+struct Binding {
+    /// The bytes where the name has this meaning, but for the scopes inside binding it again.
+    scope: Range<usize>,
+    /// The binding of the same name around this one: its index.
+    around: Option<usize>,
+    loaded: Loaded,
+}
+
+/// Whether a value is taken from a module loaded there: `const { a } = await import('./a')`.
+#[derive(Clone)]
+enum Loaded {
+    No,
+    Yes,
+    /// It is if this variable, used at this byte, is.
+    With(Rc<str>, usize),
+}
+
+impl LocalNames {
+    /// The names of `patterns` (or parameter lists), each with the root of its tree and bound
+    /// in its scope if it is local.
+    pub fn new(patterns: &[(Node, Node)], source: &[u8]) -> Self {
+        let mut locals = Self::default();
+        for &(root, pattern) in patterns {
+            locals.bind(pattern, &ancestors(root, pattern), source);
+        }
+        locals.nested()
+    }
+
+    /// Those of a file of another language: each name with the code where it is bound.
+    pub fn of_scopes(scopes: impl IntoIterator<Item = (String, Range<usize>)>) -> Self {
+        let mut locals = Self::default();
+        for (name, scope) in scopes {
+            locals.insert(name, scope, Loaded::No);
+        }
+        locals.nested()
+    }
+
+    fn insert(&mut self, name: String, scope: Range<usize>, loaded: Loaded) {
+        self.0.entry(name).or_default().push(Binding {
+            scope,
+            around: None,
+            loaded,
+        });
+    }
+
+    fn nested(mut self) -> Self {
+        self.0.values_mut().for_each(nest);
+        self
+    }
+
+    fn bind(&mut self, pattern: Node, around: &[Node], source: &[u8]) {
+        let Some(scope) = binding_scope(pattern, around) else {
+            return;
+        };
+        let loaded = loaded(pattern, around, source);
+        let mut names = Vec::new();
+        pattern_names(pattern, source, &mut names);
+        for name in names {
+            self.insert(name, scope.byte_range(), loaded.clone());
+        }
+    }
+
+    /// Whether `name` is a local one at `byte`.
+    pub fn bound_at(&self, name: &str, byte: usize) -> bool {
+        self.innermost(name, byte).is_some()
+    }
+
+    /// Whether `name` is a local one at `byte` that a module loaded there gives.
+    pub fn is_loaded_at(&self, name: &str, byte: usize) -> bool {
+        let binding = self.innermost(name, byte);
+        binding.is_some_and(|b| match &b.loaded {
+            Loaded::No => false,
+            Loaded::Yes => true,
+            Loaded::With(variable, at) => self
+                .innermost(variable, *at)
+                .is_some_and(|b| matches!(b.loaded, Loaded::Yes)),
+        })
+    }
+
+    /// A name can have thousands of bindings in a minified file: they are not all read.
+    fn innermost(&self, name: &str, byte: usize) -> Option<&Binding> {
+        let bindings = self.0.get(name)?;
+        let last = bindings.partition_point(|b| b.scope.start <= byte);
+        let mut binding = bindings.get(last.checked_sub(1)?)?;
+        while binding.scope.end <= byte {
+            binding = &bindings[binding.around?];
+        }
+        Some(binding)
+    }
+}
+
+/// Sorts the bindings of a name by where they start, each after those around it, and links
+/// it to them. Their scopes are nodes, or end with one: one is inside another or apart from it.
+fn nest(bindings: &mut Vec<Binding>) {
+    bindings.sort_by_key(|b| (b.scope.start, Reverse(b.scope.end)));
+    // The first one of a scope tells what the name is.
+    bindings.dedup_by(|b, first| b.scope == first.scope);
+    let mut open: Vec<usize> = Vec::new();
+    for i in 0..bindings.len() {
+        let start = bindings[i].scope.start;
+        while open
+            .pop_if(|&mut o| bindings[o].scope.end <= start)
+            .is_some()
+        {}
+        bindings[i].around = open.last().copied();
+        open.push(i);
+    }
+}
+
+/// Where a `let` or `const` (of a loop too) or the parameter of a `catch` ends.
+const BLOCK_KINDS: &[&str] = &[
+    "statement_block",
+    "switch_body",
+    "for_statement",
+    "for_in_statement",
+    "catch_clause",
+];
+
+/// What else than a function bounds a `var`.
+const VAR_SCOPE_KINDS: &[&str] = &["class_static_block", "internal_module", "module"];
+
+/// The nodes around `node`, from its parent to `root`. `Node::parent` also goes down from the
+/// root, for each of them.
+fn ancestors<'t>(root: Node<'t>, node: Node<'t>) -> Vec<Node<'t>> {
+    let towards = |n: &Node<'t>| n.child_with_descendant(node).filter(|c| *c != node);
+    let mut around: Vec<Node> = std::iter::successors(Some(root), towards).collect();
+    around.reverse();
+    around
+}
+
+/// Whether `name` is that of the function declaration `binder`: bound around it, not only
+/// inside.
+fn is_declared_function(name: Node, binder: Node) -> bool {
+    name.kind() == "identifier"
+        && matches!(
+            binder.kind(),
+            "function_declaration" | "generator_function_declaration"
+        )
+}
+
+/// The scope of the names bound by `pattern`: the block around for the block-scoped ones,
+/// the function for `var`, parameters and the name of a function expression; `None` at the
+/// top level. The parameters of a type or signature (`(limit: number) => void`) are bound
+/// in it alone.
+fn binding_scope<'t>(pattern: Node<'t>, around: &[Node<'t>]) -> Option<Node<'t>> {
+    let binder = *around.first()?;
+    if pattern.kind() == "formal_parameters" {
+        return (!binder.is_error()).then_some(binder);
+    }
+    let block_scoped = is_block_scoped(pattern, around);
+    let own = usize::from(is_declared_function(pattern, binder));
+    let mut around = around[own..].iter().copied();
+    around.find(|n| {
+        FUNCTION_KINDS.contains(&n.kind())
+            || VAR_SCOPE_KINDS.contains(&n.kind())
+            || (block_scoped && BLOCK_KINDS.contains(&n.kind()))
+    })
+}
+
+fn is_block_scoped(pattern: Node, around: &[Node]) -> bool {
+    let binder = around[0];
+    match binder.kind() {
+        "catch_clause" => true,
+        "for_in_statement" => binder
+            .child_by_field_name("kind")
+            .is_some_and(|kind| kind.kind() != "var"),
+        "variable_declarator" => around
+            .get(1)
+            .is_some_and(|declaration| declaration.kind() != "variable_declaration"),
+        _ => is_declared_function(pattern, binder),
+    }
+}
+
+/// Whether the names of `pattern` come from a `require(…)` or an `import(…)`, awaited or not,
+/// or from a variable that does.
+fn loaded(pattern: Node, around: &[Node], source: &[u8]) -> Loaded {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    let mut value = match around.first() {
+        Some(p) if p.kind() == "variable_declarator" => p.child_by_field_name("value"),
+        _ => awaited_by(pattern, around, source),
+    };
+    while let Some(v) = value {
+        value = match v.kind() {
+            "await_expression" | "parenthesized_expression" => v.named_child(0),
+            // `require('./a').f`
+            "member_expression" => v.child_by_field_name("object"),
+            "identifier" => return Loaded::With(text(v).into(), v.start_byte()),
+            "call_expression" => {
+                let called = v.child_by_field_name("function");
+                let loads = |f: Node| f.kind() == "import" || text(f) == "require";
+                return if called.is_some_and(loads) {
+                    Loaded::Yes
+                } else {
+                    Loaded::No
+                };
+            }
+            _ => None,
+        };
+    }
+    Loaded::No
+}
+
+/// The promise whose value the parameters `pattern` take: `p` in `p.then((a) => …)`.
+fn awaited_by<'t>(pattern: Node<'t>, around: &[Node<'t>], source: &[u8]) -> Option<Node<'t>> {
+    let [callback, arguments, call, ..] = around else {
+        return None;
+    };
+    if arguments.kind() != "arguments" || callback.child_by_field_name("name") == Some(pattern) {
+        return None;
+    }
+    let called = call.child_by_field_name("function")?;
+    let method = called.child_by_field_name("property")?;
+    let is_then =
+        arguments.named_child(0) == Some(*callback) && method.utf8_text(source) == Ok("then");
+    called.child_by_field_name("object").filter(|_| is_then)
+}
+
+/// Names bound by a parameter list or destructuring pattern (not default values or types).
+pub(crate) fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node)),
+        "pair_pattern" => {
+            if let Some(v) = node.child_by_field_name("value") {
+                pattern_names(v, source, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(l) = node.child_by_field_name("left") {
+                pattern_names(l, source, out);
+            }
+        }
+        "required_parameter" | "optional_parameter" => {
+            if let Some(p) = node.child_by_field_name("pattern") {
+                pattern_names(p, source, out);
+            }
+        }
+        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                pattern_names(child, source, out);
+            }
+        }
+        _ => {}
+    }
+}

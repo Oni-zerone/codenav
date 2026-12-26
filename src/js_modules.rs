@@ -25,6 +25,8 @@ pub(crate) struct ImportedName {
     pub local: String,
     pub name: String,
     pub path: String,
+    /// `import type`: a value called so is another thing, often the module loaded later.
+    pub is_type: bool,
 }
 
 /// What others can import as `name`.
@@ -65,11 +67,13 @@ impl JsModule {
         ) else {
             return;
         };
+        let is_type = |n: Node| child(n, "type").is_some();
         let mut bind = |local: Node, name: String| {
             self.imports.push(ImportedName {
                 local: text(local, source),
                 name,
                 path: path.clone(),
+                is_type: is_type(statement) || local.parent().is_some_and(is_type),
             });
         };
         if let Some(local) = child(clause, "identifier") {
@@ -153,7 +157,7 @@ fn declared_names(declaration: Node, source: &[u8], out: &mut Vec<String>) {
         "lexical_declaration" | "variable_declaration" => {
             for declarator in children(declaration, "variable_declarator") {
                 if let Some(pattern) = declarator.child_by_field_name("name") {
-                    crate::extract::pattern_names(pattern, source, out);
+                    crate::js_scopes::pattern_names(pattern, source, out);
                 }
             }
         }
