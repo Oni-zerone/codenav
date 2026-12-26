@@ -323,7 +323,9 @@ not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths`
 `impact_analysis`, `tests_for` and `get_community`:
 
 - answer for the only symbol with that name, starting with
-  `note: resolved to src/use.ts::isFixed (not in src/types.ts)`;
+  `note: resolved to src/use.ts::isFixed (not in src/types.ts)`; the case given wins over another
+  one (but a symbol of the named file in another case wins over those elsewhere that the file does
+  not use), and the note says when the name found differs in case;
 - with several symbols of that name, fail with `did you mean:` and their ids, nearest file first;
 - when the file exists and the name is defined nowhere, fail with the closest names in that file.
 

@@ -4702,6 +4702,91 @@ fn an_owner_that_is_not_a_file_is_suggested_not_resolved() {
     assert_eq!(v["id"], "src/server.ts::Server::run", "{v}");
 }
 
+/// `Which` is a type of `src/a.ts`; `src/c.ts` uses it for a field called `which`.
+#[test]
+fn an_id_in_the_case_given_is_not_a_field_in_another_case() {
+    let repo = TempRepo::new(
+        "relocated-case",
+        &[
+            (
+                "src/a.ts",
+                "export type Which = \"missing\" | \"fix\" | \"all\";\n".into(),
+            ),
+            (
+                "src/c.ts",
+                "import { type Which } from \"./a\";\n\n\
+                 export type Options = { which: Which; note?: string };\n"
+                    .into(),
+            ),
+        ],
+    );
+    for (id, node, note) in [
+        (
+            "src/c.ts::Which",
+            "src/a.ts::Which",
+            "resolved to src/a.ts::Which (not in src/c.ts)",
+        ),
+        (
+            "src/c.ts::which",
+            "src/c.ts::Options::which",
+            "resolved to src/c.ts::Options::which",
+        ),
+        (
+            "src/c.ts::WHICH",
+            "src/a.ts::Which",
+            "resolved to src/a.ts::Which (not in src/c.ts; its name differs in case)",
+        ),
+    ] {
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!((&v["id"], &v["note"]), (&json!(node), &json!(note)), "{v}");
+    }
+}
+
+#[test]
+fn fields_of_other_files_do_not_hide_a_symbol_in_another_case() {
+    let field = |ty: &str, name: &str| format!("export type {ty} = {{ {name}: number }};\n");
+    let config = "export class Config { x = 1; }\n".to_string();
+    let user = "import { Config } from \"./a\";\n\
+                export function run(c: Config) { return c; }\n"
+        .to_string();
+    let own = (
+        "hidden-own",
+        vec![
+            ("src/c.ts", "export function Load() { return 1; }\n".into()),
+            ("src/d.ts", field("Opts", "load")),
+        ],
+        "src/c.ts::load",
+        "resolved to src/c.ts::Load (its name differs in case)",
+    );
+    let elsewhere = "resolved to src/a.ts::Config (not in src/d.ts; its name differs in case)";
+    let one_field = (
+        "hidden-by-one",
+        vec![
+            ("src/a.ts", config.clone()),
+            ("src/b.ts", field("B", "config")),
+            ("src/d.ts", user.clone()),
+        ],
+        "src/d.ts::config",
+        elsewhere,
+    );
+    let two_fields = (
+        "hidden-by-two",
+        vec![
+            ("src/a.ts", config),
+            ("src/b.ts", field("B", "config")),
+            ("src/c.ts", field("C", "config")),
+            ("src/d.ts", user),
+        ],
+        "src/d.ts::config",
+        elsewhere,
+    );
+    for (name, files, id, note) in [own, one_field, two_fields] {
+        let repo = TempRepo::new(name, &files);
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!(v["note"], note, "{name}: {v}");
+    }
+}
+
 #[test]
 fn notes_do_not_deny_the_file_the_symbol_is_in() {
     let repo = relocation_repo("relocated-tail");

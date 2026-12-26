@@ -4,7 +4,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::graph::{Graph, SymKind};
+use crate::graph::{EdgeKind, Graph, SymKind};
 
 /// Candidate ids listed by an error.
 const MAX_CANDIDATES: usize = 15;
@@ -59,19 +59,29 @@ pub fn strict(g: &Graph, query: &str) -> Result<usize> {
     Ok(found.node)
 }
 
-/// Nodes called `name`, whatever the case: a field only when no symbol is.
+/// Nodes called `name`: a field only when no symbol is, another case only when none has
+/// the case given.
 pub fn by_name(g: &Graph, name: &str) -> Vec<usize> {
-    let mut nodes = g
+    let nodes = g
         .by_name
         .get(&name.to_lowercase())
         .cloned()
         .unwrap_or_default();
+    likeliest(g, name, nodes)
+}
+
+/// Those of `nodes`, all called `name` ignoring the case, a caller most likely means: the
+/// symbols rather than the fields (however many types have a field called the same), then
+/// the case given rather than another one.
+fn likeliest(g: &Graph, name: &str, mut nodes: Vec<usize>) -> Vec<usize> {
     symbols_over_fields(g, &mut nodes);
+    if nodes.iter().any(|&i| g.nodes[i].name == name) {
+        nodes.retain(|&i| g.nodes[i].name == name);
+    }
     nodes
 }
 
-/// Drops the fields from `nodes` when there is something else: a bare name means the
-/// symbol, however many types have a field called the same.
+/// Drops the fields from `nodes` when there is something else.
 fn symbols_over_fields(g: &Graph, nodes: &mut Vec<usize>) {
     if nodes.iter().any(|&i| !g.is_field(i)) {
         nodes.retain(|&i| !g.is_field(i));
@@ -103,33 +113,113 @@ fn relocated(g: &Graph, query: &str) -> Result<Resolved> {
     if query.ends_with("::") {
         bail!("malformed id `{query}`: no name after `::`; pass `<file>::<name>` or a file path");
     }
-    let mut cands = symbols_named(g, name);
-    // The file given by the end of its path, or a member given without its owner
-    // (`<file>::run` for `<file>::Server::run`).
-    let in_place = cands.iter().any(|&i| is_file(place, &g.nodes[i].file));
-    if in_place {
-        cands.retain(|&i| is_file(place, &g.nodes[i].file));
-    }
-    symbols_over_fields(g, &mut cands);
+    let mut cands = candidates(g, place, name);
     match cands[..] {
         [] => bail!("{}", missing(g, query, place, name)),
-        [node] if place.is_empty() || is_path(g, place) => {
-            let id = &g.nodes[node].id;
-            let note = if in_place || place.is_empty() {
-                format!("resolved to {id}")
-            } else {
-                format!("resolved to {id} (not in {place})")
-            };
-            Ok(Resolved {
-                node,
-                note: Some(note),
-            })
-        }
+        [node] if place.is_empty() || is_path(g, place) => Ok(Resolved {
+            node,
+            note: Some(relocation_note(g, node, place, name)),
+        }),
         _ => {
             cands.sort_by_key(|&i| (path_distance(place, &g.nodes[i].file), &g.nodes[i].id));
             bail!("{}", did_you_mean(g, query, &cands))
         }
     }
+}
+
+/// The symbols `<place>::<name>` may mean: one when it is clear which. `place` defines
+/// some (`inside`) when it is the end of the file's path, or the member is given without its
+/// owner: `<file>::run` for `<file>::Server::run`. From the likeliest:
+///
+/// 1. what `place` defines, when some of it has that very name (`likeliest`);
+/// 2. the one node with that very name that `place` uses, when it defines another case of it;
+/// 3. the symbols of `place` in another case;
+/// 4. the symbols elsewhere (`likeliest`).
+///
+/// A field of `place` in another case may have the name by chance: it comes after a symbol
+/// that `place` uses and after that very name anywhere.
+fn candidates(g: &Graph, place: &str, name: &str) -> Vec<usize> {
+    let last = last_segment(name);
+    let same_case = |i: usize| g.nodes[i].name == last;
+    let (inside, outside): (Vec<usize>, Vec<usize>) = symbols_named(g, name)
+        .into_iter()
+        .partition(|&i| is_file(place, &g.nodes[i].file));
+    let own_name = inside.iter().any(|&i| same_case(i));
+    let inside = likeliest(g, last, inside);
+    if own_name {
+        return inside;
+    }
+    let used = used_by(g, place, outside.iter().copied().filter(|&i| same_case(i)));
+    if !inside.is_empty() && used.len() == 1 {
+        return used;
+    }
+    if inside.iter().any(|&i| !g.is_field(i)) {
+        return inside;
+    }
+    let outside = likeliest(g, last, outside);
+    let used = used_by(g, place, outside.iter().copied());
+    if let [node] = used[..]
+        && !inside.is_empty()
+        && !g.is_field(node)
+    {
+        return used;
+    }
+    if inside.is_empty() || outside.iter().any(|&i| same_case(i)) {
+        return outside;
+    }
+    inside
+}
+
+/// Those of `nodes` that the file `place`, or a symbol in it, calls, references, imports,
+/// inherits, reads or writes; the symbols alone when there are fields too. An `ambiguous`
+/// edge is no evidence: it is itself a guess among the nodes with that name.
+fn used_by(g: &Graph, place: &str, nodes: impl Iterator<Item = usize>) -> Vec<usize> {
+    let Some(file) = file_named(g, place) else {
+        return Vec::new();
+    };
+    let mut used: Vec<usize> = nodes
+        .filter(|&i| {
+            g.in_edges[i].iter().map(|&e| &g.edges[e]).any(|e| {
+                e.kind != EdgeKind::Contains && !e.is_ambiguous() && g.nodes[e.from].file == file
+            })
+        })
+        .collect();
+    symbols_over_fields(g, &mut used);
+    used
+}
+
+/// The indexed file `place` names: by its path, or by an end of it no other file has.
+fn file_named<'a>(g: &'a Graph, place: &str) -> Option<&'a str> {
+    if let Some(&i) = g.by_file.get(place) {
+        return Some(&g.nodes[i].file);
+    }
+    let mut files = g.by_file.keys().filter(|file| is_file(place, file));
+    files
+        .next()
+        .filter(|_| files.next().is_none())
+        .map(|file| file.as_str())
+}
+
+/// What to tell a caller answered with `node` for `<place>::<name>`: where it is, and
+/// whether its name is not the one given to the letter.
+fn relocation_note(g: &Graph, node: usize, place: &str, name: &str) -> String {
+    let n = &g.nodes[node];
+    let mut remarks = Vec::new();
+    if !place.is_empty() && !is_file(place, &n.file) {
+        remarks.push(format!("not in {place}"));
+    }
+    if n.name != last_segment(name) {
+        remarks.push("its name differs in case".to_string());
+    }
+    if remarks.is_empty() {
+        return format!("resolved to {}", n.id);
+    }
+    format!("resolved to {} ({})", n.id, remarks.join("; "))
+}
+
+/// The name of a symbol without its owners: `run` of `Server::run`.
+fn last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 /// Whether `place` names `file`: its path, or the end of it from a directory boundary.
@@ -157,7 +247,7 @@ fn did_you_mean(g: &Graph, query: &str, cands: &[usize]) -> String {
 
 /// Symbols (not files) called `name`, which may be qualified (`Server::run`).
 fn symbols_named(g: &Graph, name: &str) -> Vec<usize> {
-    let last = name.rsplit("::").next().unwrap_or(name);
+    let last = last_segment(name);
     let suffix = format!("::{name}");
     g.by_name
         .get(&last.to_lowercase())
@@ -189,7 +279,7 @@ fn missing(g: &Graph, query: &str, place: &str, name: &str) -> String {
 
 /// Symbols of `file` whose name is close to `name`, closest first, without the file prefix.
 fn close_names(g: &Graph, file: &str, name: &str) -> Vec<String> {
-    let wanted = name.rsplit("::").next().unwrap_or(name).to_lowercase();
+    let wanted = last_segment(name).to_lowercase();
     let mut close: Vec<(usize, u32, &str)> = g
         .nodes
         .iter()
@@ -256,7 +346,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::graph::Node;
+    use crate::graph::{Confidence, Edge, Node};
 
     /// A graph of files and of the symbols they define, from ids (`a.ts`, `a.ts::f`).
     fn graph(ids: &[&str]) -> Graph {
@@ -283,6 +373,24 @@ mod tests {
         }
         g.build_indexes();
         g
+    }
+
+    /// Adds an edge between two nodes given by id.
+    fn link(g: &mut Graph, from: &str, kind: EdgeKind, to: &str, confidence: Confidence) {
+        g.edges.push(Edge {
+            from: g.by_id[from],
+            to: g.by_id[to],
+            kind,
+            count: 1,
+            confidence,
+            line: 1,
+            lines: Vec::new(),
+        });
+        g.build_indexes();
+    }
+
+    fn note(g: &Graph, query: &str) -> String {
+        resolve(g, query).unwrap().note.unwrap()
     }
 
     fn error(g: &Graph, query: &str) -> String {
@@ -482,6 +590,150 @@ mod tests {
         let mut g = graph(&["a.ts", "b.ts::One::total"]);
         g.nodes[1].kind = SymKind::Field;
         assert_eq!(resolve(&g, "a.ts::total").unwrap().node, 1);
+    }
+
+    #[test]
+    fn the_case_given_wins_over_another_one() {
+        let mut g = graph(&[
+            "a.ts::Which",
+            "b.ts",
+            "c.ts",
+            "c.ts::Options",
+            "c.ts::Options::which",
+        ]);
+        g.nodes[4].kind = SymKind::Field;
+        for file in ["b.ts", "c.ts"] {
+            assert_eq!(
+                note(&g, &format!("{file}::Which")),
+                format!("resolved to a.ts::Which (not in {file})")
+            );
+        }
+        // The member of the file given, under its very name.
+        assert_eq!(note(&g, "c.ts::which"), "resolved to c.ts::Options::which");
+        // A bare name too.
+        let g = graph(&["a.ts::PoseLayout", "b.ts::poseLayout"]);
+        assert_eq!(resolve(&g, "poseLayout").unwrap().node, 1);
+        assert_eq!(resolve(&g, "PoseLayout").unwrap().node, 0);
+        assert!(error(&g, "poselayout").contains("is ambiguous (2 matches)"));
+        assert_eq!(resolve(&g, "c.ts::poseLayout").unwrap().node, 1);
+    }
+
+    #[test]
+    fn a_bare_name_is_a_symbol_in_another_case_before_a_field() {
+        let mut g = graph(&["a.ts::Which", "b.ts::One::which", "c.ts::Two::which"]);
+        g.nodes[1].kind = SymKind::Field;
+        g.nodes[2].kind = SymKind::Field;
+        assert_eq!(resolve(&g, "which").unwrap().node, 0);
+    }
+
+    #[test]
+    fn a_name_the_file_defines_is_not_looked_for_elsewhere() {
+        let mut g = graph(&[
+            "b.ts::B::which",
+            "c.ts",
+            "c.ts::Which",
+            "c.ts::Options::which",
+        ]);
+        g.nodes[0].kind = SymKind::Field;
+        g.nodes[3].kind = SymKind::Field;
+        let id = "b.ts::B::which";
+        link(&mut g, "c.ts", EdgeKind::Reads, id, Confidence::Exact);
+        assert_eq!(
+            note(&g, "c.ts::which"),
+            "resolved to c.ts::Which (its name differs in case)"
+        );
+    }
+
+    #[test]
+    fn a_symbol_the_file_uses_wins_over_its_field_in_another_case() {
+        let mut g = graph(&[
+            "a.ts::Which",
+            "c.ts",
+            "c.ts::Options",
+            "c.ts::Options::which",
+        ]);
+        g.nodes[3].kind = SymKind::Field;
+        let field = "resolved to c.ts::Options::which (its name differs in case)";
+        assert_eq!(note(&g, "c.ts::WHICH"), field);
+        link(
+            &mut g,
+            "c.ts::Options",
+            EdgeKind::References,
+            "a.ts::Which",
+            Confidence::Ambiguous,
+        );
+        assert_eq!(note(&g, "c.ts::WHICH"), field, "a guess proves nothing");
+        g.edges[0].confidence = Confidence::Inferred;
+        assert_eq!(
+            note(&g, "c.ts::WHICH"),
+            "resolved to a.ts::Which (not in c.ts; its name differs in case)"
+        );
+        // A symbol of the file itself stays first.
+        g.nodes[3].kind = SymKind::Method;
+        assert_eq!(note(&g, "c.ts::WHICH"), field);
+    }
+
+    #[test]
+    fn the_files_own_symbol_in_another_case_wins_over_what_it_does_not_use() {
+        let own = "resolved to c.ts::Load (its name differs in case)";
+        let one = &["c.ts", "c.ts::Load", "a.ts::load"][..];
+        let two = &["c.ts", "c.ts::Load", "a.ts::load", "b.ts::load"][..];
+        for ids in [one, two] {
+            let mut g = graph(ids);
+            assert_eq!(note(&g, "c.ts::load"), own);
+            // Fields elsewhere under that very name change nothing.
+            for i in 2..ids.len() {
+                g.nodes[i].kind = SymKind::Field;
+            }
+            assert_eq!(note(&g, "c.ts::load"), own);
+            // The one it uses is meant.
+            link(
+                &mut g,
+                "c.ts",
+                EdgeKind::Reads,
+                "a.ts::load",
+                Confidence::Exact,
+            );
+            let used = "resolved to a.ts::load (not in c.ts)";
+            assert_eq!(note(&g, "c.ts::load"), used);
+            g.nodes[2].kind = SymKind::Function;
+            assert_eq!(note(&g, "c.ts::load"), used);
+        }
+        // Two of them used: which one is not known.
+        let mut g = graph(two);
+        for id in ["a.ts::load", "b.ts::load"] {
+            link(&mut g, "c.ts", EdgeKind::Calls, id, Confidence::Exact);
+        }
+        assert_eq!(note(&g, "c.ts::load"), own);
+        // A field in another case has the name by chance.
+        let mut g = graph(two);
+        g.nodes[1].kind = SymKind::Field;
+        assert_eq!(
+            error(&g, "c.ts::load"),
+            "no node matches `c.ts::load`; did you mean:\na.ts::load\nb.ts::load"
+        );
+    }
+
+    #[test]
+    fn fields_elsewhere_do_not_hide_a_symbol_in_another_case() {
+        // `Load` is defined in a.ts alone, one or two other files have a field `load`.
+        let ids = ["c.ts", "a.ts::Load", "d.ts::Box::load", "e.ts::Bag::load"];
+        for count in [3, 4] {
+            let mut g = graph(&ids[..count]);
+            for i in 2..count {
+                g.nodes[i].kind = SymKind::Field;
+            }
+            let found = "resolved to a.ts::Load (not in c.ts; its name differs in case)";
+            assert_eq!(note(&g, "c.ts::load"), found);
+            link(
+                &mut g,
+                "c.ts",
+                EdgeKind::Calls,
+                "a.ts::Load",
+                Confidence::Exact,
+            );
+            assert_eq!(note(&g, "c.ts::load"), found);
+        }
     }
 
     #[test]
