@@ -7,13 +7,14 @@ use std::path::Path;
 
 use tree_sitter::Tree;
 
-use crate::extract::{self, Named};
-use crate::graph::{Confidence, Graph, Node, SymKind};
-use crate::import_uses::{ImportingFiles, imports_of};
+use crate::extract::{self, NamePlace, Named};
+use crate::graph::{Confidence, EdgeKind, Graph, Node, SymKind};
+use crate::import_uses::{ImportingFiles, imports_of, is_top_level};
 use crate::lang::Lang;
+use crate::query;
 use crate::resolve;
 use crate::tests_for;
-use crate::{query, usages};
+use crate::usages::{self, Group};
 
 /// Uses listed for each name when no limit is given.
 pub const DEFAULT_LIMIT: usize = 50;
@@ -177,10 +178,7 @@ fn find<'g>(
             found.unplaced.insert(group.node);
         }
         let lines = if group.is_call() {
-            let starts = group.lines.iter();
-            starts
-                .flat_map(|&start| sources.calls(g, node, user, start))
-                .collect()
+            sources.calls(g, node, &group)
         } else {
             group.lines.clone()
         };
@@ -199,6 +197,42 @@ fn find<'g>(
     }
     found.in_tests = in_tests.len();
     found
+}
+
+/// The calls that may be of a node in the expressions starting at a line.
+struct CallsFrom {
+    start: u32,
+    /// How many are by its name alone, or an alias: those have it on that line.
+    bare: usize,
+    /// The lines of those of a member with its name.
+    members: Vec<u32>,
+}
+
+impl CallsFrom {
+    /// At least one: the graph has a call there. `are_bare` when all of the graph's are.
+    fn lines(&self, are_bare: bool) -> Vec<u32> {
+        let bare = (self.bare > 0).then_some(self.start);
+        let members = self.members.iter().copied();
+        let mut lines: Vec<u32> = members.filter(|_| !(are_bare && bare.is_some())).collect();
+        lines.extend(bare);
+        if lines.is_empty() {
+            lines.push(self.start);
+        }
+        lines
+    }
+}
+
+/// Whether `node` is called by its name alone, or as a member of its module only.
+fn is_free(g: &Graph, node: usize) -> bool {
+    g.nodes[node].kind != SymKind::Method && is_top_level(g, node)
+}
+
+/// Whether `user` also calls another node with the name of `node`.
+fn calls_namesake(g: &Graph, user: usize, node: usize) -> bool {
+    let mut calls = g.out_edges[user].iter().map(|&e| &g.edges[e]);
+    calls.any(|e| {
+        e.kind == EdgeKind::Calls && e.to != node && g.nodes[e.to].name == g.nodes[node].name
+    })
 }
 
 /// The files of the repository read so far, by line; empty when unreadable.
@@ -240,27 +274,59 @@ impl<'a> Sources<'a> {
 
     /// The line of the name in the definition of `node`.
     fn definition(&mut self, node: &Node) -> u32 {
-        let lines = self.names(node, &node.name, node.line, Named::Definition);
-        lines[0]
+        if !self.is_below(node, &node.name, node.line) {
+            return node.line;
+        }
+        let places = self.places(&node.file, &node.name, node.line, Named::Definition);
+        places.first().map_or(node.line, |place| place.line)
     }
 
-    /// The lines where `node` is called in the expressions of `user` starting at `start`,
-    /// the only line the graph has: a chain of calls may have several, some lines below,
-    /// not always of the same owner.
-    fn calls(&mut self, g: &Graph, node: usize, user: &Node, start: u32) -> Vec<u32> {
-        let mut lines = self.names(user, &g.nodes[node].name, start, Named::Call);
-        if lines.contains(&start) {
-            return lines;
+    /// The lines of the `calls` of `node`. The graph has those their expressions start at: a
+    /// chain may have several calls, some lines below, not always of the same owner.
+    fn calls(&mut self, g: &Graph, node: usize, calls: &Group) -> Vec<u32> {
+        let user = &g.nodes[calls.node];
+        let starts = calls.lines.iter();
+        let found: Vec<CallsFrom> = starts
+            .map(|&start| self.calls_from(g, node, user, start))
+            .collect();
+        // `run()⏎.then()⏎.run()`: with one call in the graph, the other is of something else.
+        let bare: usize = found.iter().map(|calls| calls.bare).sum();
+        let are_bare = is_free(g, node)
+            && !calls_namesake(g, calls.node, node)
+            && bare >= calls.count as usize;
+        found
+            .iter()
+            .flat_map(|calls| calls.lines(are_bare))
+            .collect()
+    }
+
+    /// The calls that may be of `node` in the expressions of `user` starting at `start`.
+    fn calls_from(&mut self, g: &Graph, node: usize, user: &Node, start: u32) -> CallsFrom {
+        let name = &g.nodes[node].name;
+        let mut calls = CallsFrom {
+            start,
+            bare: 0,
+            members: Vec::new(),
+        };
+        if !self.is_below(user, name, start) {
+            // The one the graph has.
+            calls.bare = 1;
+            return calls;
         }
-        // `farA()⏎.far()`: the call of an alias has its name where it starts.
-        let is_alias_call = self.aliases(g, node, &user.file).iter().any(|alias| {
-            let calls = self.named_lines(&user.file, alias, start, Named::Call);
-            calls.contains(&start)
-        });
-        if is_alias_call {
-            lines.insert(0, start);
+        let is_free = is_free(g, node);
+        for place in self.places(&user.file, name, start, Named::Call) {
+            match place.qualifier {
+                None => calls.bare += 1,
+                // A function is a member of its module, not of a value: `far().far()`.
+                Some(on) if is_free && on.contains(['(', '[']) => {}
+                Some(_) => calls.members.push(place.line),
+            }
         }
-        lines
+        for alias in self.aliases(g, node, &user.file) {
+            let places = self.places(&user.file, &alias, start, Named::Call);
+            calls.bare += places.iter().filter(|p| p.qualifier.is_none()).count();
+        }
+        calls
     }
 
     /// The other names `file` imports `node` with: its own aliases, those of the re-exports
@@ -280,23 +346,18 @@ impl<'a> Sources<'a> {
         aliases.get(file).cloned().unwrap_or_default()
     }
 
-    /// The lines of `name` in what starts at the line `start` of the node `inside`: at
-    /// least one, `start` itself when the name is not there.
-    fn names(&mut self, inside: &Node, name: &str, start: u32, what: Named) -> Vec<u32> {
-        // Files are only parsed when the name may be on another line.
+    /// Whether `name` is in the lines of the node `inside` after `start`: files are only
+    /// parsed when what starts there may have it on another line.
+    fn is_below(&mut self, inside: &Node, name: &str, start: u32) -> bool {
         let below = start as usize..inside.end_line as usize;
         let lines = self.lines(&inside.file).get(below);
-        if !lines.is_some_and(|l| l.iter().any(|l| l.contains(name))) {
-            return vec![start];
-        }
-        let found = self.named_lines(&inside.file, name, start, what);
-        if found.is_empty() { vec![start] } else { found }
+        lines.is_some_and(|l| l.iter().any(|l| l.contains(name)))
     }
 
-    /// `extract::name_lines` in `file`; none when it cannot be parsed.
-    fn named_lines(&mut self, file: &str, name: &str, start: u32, what: Named) -> Vec<u32> {
+    /// `extract::name_places` in `file`; none when it cannot be parsed.
+    fn places(&mut self, file: &str, name: &str, start: u32, what: Named) -> Vec<NamePlace> {
         let found = self.parsed(file).and_then(|p| {
-            extract::name_lines(&p.tree, p.lang, p.source.as_bytes(), name, start, what).ok()
+            extract::name_places(&p.tree, p.lang, p.source.as_bytes(), name, start, what).ok()
         });
         found.unwrap_or_default()
     }

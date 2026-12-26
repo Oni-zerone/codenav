@@ -14,7 +14,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::extract;
 use crate::graph::{Confidence, Edge, EdgeKind, Graph, SymKind};
-use crate::js_modules::{DEFAULT, ExportSource, js_module};
+use crate::js_modules::{DEFAULT, ExportSource, JsModule, js_module};
 use crate::lang::Lang;
 use crate::query;
 
@@ -109,6 +109,12 @@ pub(crate) fn imports_of(g: &Graph, files: &ImportingFiles, symbol: usize) -> Ve
         for (edge, mention) in mentions_of(g, files, source, &name) {
             let confidence = match mention.role {
                 Role::Imported => Confidence::Exact,
+                Role::Default
+                    if name != DEFAULT
+                        && !may_export_as_default(g, files, source, &name, &mut Vec::new()) =>
+                {
+                    continue;
+                }
                 Role::Default => Confidence::Inferred,
                 Role::AllPassedOn if declares(g, edge.from, &name) => continue,
                 Role::PassedOn | Role::AllPassedOn => {
@@ -143,20 +149,88 @@ fn other_exported_names(
     home: usize,
     name: &str,
 ) -> Option<Vec<String>> {
-    let node = &g.nodes[home];
-    let is_js = |l: &Lang| l.family() == Lang::JavaScript.family();
-    let lang = node.lang.filter(is_js)?;
-    let read = files.get(&node.file);
-    let source = read.source(files.root, &node.file)?;
+    let file = &g.nodes[home].file;
+    let read = files.get(file);
+    let source = read.source(files.root, file)?;
     // Most files have none: skip them before parsing.
     if !source.contains(&format!("{name} as ")) && !may_be_default(source, name) {
         return None;
     }
-    let module = js_module(read.tree(&node.file, lang, source)?, source.as_bytes());
+    let module = module_of(g, files, home)?;
     let others = module.exports.into_iter().filter(
         |e| matches!(&e.source, ExportSource::Own(Some(own)) if own == name && e.name != name),
     );
     Some(others.map(|e| e.name).collect())
+}
+
+/// Whether what the file node `file` calls `name` may be its default export: not when that
+/// is known to be another. `seen` has the files that passed it on.
+fn may_export_as_default(
+    g: &Graph,
+    files: &ImportingFiles,
+    file: usize,
+    name: &str,
+    seen: &mut Vec<usize>,
+) -> bool {
+    if seen.contains(&file) {
+        return false;
+    }
+    seen.push(file);
+    let Some(module) = module_of(g, files, file) else {
+        return true;
+    };
+    let exports = module.exports.iter().filter(|e| e.name == DEFAULT);
+    let defaults: Vec<&ExportSource> = exports.map(|e| &e.source).collect();
+    let is_default_import = |local: &str| {
+        let mut imports = module.imports.iter();
+        imports.any(|i| i.local == local && i.name == DEFAULT)
+    };
+    // CommonJS, or a default import that is an error.
+    defaults.is_empty()
+        || defaults.into_iter().any(|export| match export {
+            ExportSource::Own(None) => true,
+            ExportSource::Own(Some(own)) if own == name => true,
+            ExportSource::Own(Some(own)) if !is_default_import(own) => false,
+            ExportSource::From { name, .. } if name != DEFAULT => false,
+            // The default export of another file.
+            _ => {
+                let origins = origins_of_default(g, files, file);
+                origins.is_empty()
+                    || origins
+                        .into_iter()
+                        .any(|origin| may_export_as_default(g, files, origin, name, seen))
+            }
+        })
+}
+
+/// The file nodes whose default export `file` passes on as its own.
+fn origins_of_default(g: &Graph, files: &ImportingFiles, file: usize) -> Vec<usize> {
+    let node = &g.nodes[file];
+    let passes_on = |edge: &&Edge| {
+        let mentions = node
+            .lang
+            .and_then(|lang| mentions_in(files, &node.file, lang, &edge.lines, DEFAULT));
+        let mut mentions = mentions.into_iter().flatten();
+        mentions.any(|m| m.role == Role::PassedOn && m.given.as_deref() == Some(DEFAULT))
+    };
+    g.out_edges[file]
+        .iter()
+        .map(|&e| &g.edges[e])
+        .filter(|e| e.kind == EdgeKind::Imports)
+        .filter(passes_on)
+        .map(|e| e.to)
+        .collect()
+}
+
+/// What the file node `file` imports and exports, if it is a JS/TS one.
+fn module_of(g: &Graph, files: &ImportingFiles, file: usize) -> Option<JsModule> {
+    let node = &g.nodes[file];
+    let is_js = |l: &Lang| l.family() == Lang::JavaScript.family();
+    let lang = node.lang.filter(is_js)?;
+    let read = files.get(&node.file);
+    let source = read.source(files.root, &node.file)?;
+    let tree = read.tree(&node.file, lang, source)?;
+    Some(js_module(tree, source.as_bytes()))
 }
 
 /// Whether the text has `name` soon after a `default`: `default far`, `default async function
@@ -168,7 +242,7 @@ fn may_be_default(source: &str, name: &str) -> bool {
     })
 }
 
-fn is_top_level(g: &Graph, i: usize) -> bool {
+pub(crate) fn is_top_level(g: &Graph, i: usize) -> bool {
     let n = &g.nodes[i];
     !matches!(n.kind, SymKind::File | SymKind::External | SymKind::Field)
         && n.parent.is_none_or(|p| g.nodes[p].kind == SymKind::File)

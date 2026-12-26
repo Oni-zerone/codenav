@@ -6709,7 +6709,8 @@ fn uses_shows_the_calls_of_an_alias() {
         ],
     );
     let (_, text) = uses_in(&repo.0, &["a.ts::run"]);
-    assert!(text.starts_with("a.ts::run: 5 uses in 2 files\n"), "{text}");
+    // `.run()` is of what `runA()` returns.
+    assert!(text.starts_with("a.ts::run: 4 uses in 2 files\n"), "{text}");
     assert!(text.contains("\np.ts:3: runA()\n"), "{text}");
     assert!(
         text.contains("\nq.ts:2: …") && text.contains("x') => runA(s);\n"),
@@ -6743,6 +6744,184 @@ fn uses_shows_the_calls_by_the_name_of_a_reexport_or_a_default_import() {
     let (_, text) = uses_in(&repo.0, &["a.ts::run", "b.ts::start"]);
     assert!(text.contains("\nq.ts:3: go()"), "{text}");
     assert!(text.contains("\nd.ts:3: begin()"), "{text}");
+}
+
+/// The lines `codenav uses` lists for `name`: `file:line`, without the definition.
+fn use_lines(repo: &TempRepo, name: &str) -> Vec<String> {
+    let (code, text) = uses_in(&repo.0, &[name]);
+    assert_eq!(code, Some(0), "{text}");
+    let uses = text.lines().skip(1).filter(|l| !l.contains("[definition]"));
+    uses.map(|l| l.split(": ").next().unwrap().to_string())
+        .filter(|l| l != "note")
+        .collect()
+}
+
+#[test]
+fn uses_tells_the_calls_of_a_function_from_the_members_with_its_name() {
+    let run = "export function run(x?: any): any {}\nexport const q: any = 1;\n";
+    let cases = [
+        // The issue: by the name of a re-export, then by its own.
+        (
+            "import { go } from './index';",
+            "go()\n    .then()\n    .run()",
+            vec![3],
+        ),
+        (
+            "import { run } from './b';",
+            "run()\n    .then()\n    .run()",
+            vec![3],
+        ),
+        // A member of a value, in the same expression.
+        (
+            "import { go, q } from './index';",
+            "go(q\n    .run())",
+            vec![3],
+        ),
+        (
+            "import { go } from './index';",
+            "go(go())\n    .run()",
+            vec![3],
+        ),
+        // Through the module it is a use, alone or not.
+        ("import * as b from './b';", "b\n    .run()", vec![4]),
+        (
+            "import * as b from './b';\nimport { go } from './index';",
+            "go(b\n    .run())",
+            vec![4, 5],
+        ),
+        (
+            "import * as b from './b';\nimport { go } from './index';",
+            "go(b\n    .run())\n    .run()",
+            vec![4, 5],
+        ),
+    ];
+    for (imports, chain, expected) in cases {
+        let user = format!("{imports}\nexport function chain() {{\n  {chain};\n}}\n");
+        let repo = indexed(
+            "uses-members",
+            &[
+                ("b.ts", run),
+                ("index.ts", "export { run as go, q } from './b';\n"),
+                ("q.ts", &user),
+            ],
+        );
+        let calls = use_lines(&repo, "b.ts::run").into_iter();
+        let calls: Vec<String> = calls.filter(|l| l != "q.ts:1" && l != "q.ts:2").collect();
+        let expected: Vec<String> = expected.iter().map(|l| format!("q.ts:{l}")).collect();
+        assert_eq!(calls, expected, "{user}");
+    }
+}
+
+#[test]
+fn uses_keeps_a_member_when_the_call_by_name_is_of_another() {
+    let repo = indexed(
+        "uses-namesake",
+        &[
+            ("b.ts", "export function run(x?: any): any {}\n"),
+            (
+                "q.ts",
+                "import * as b from './b';\nfunction run(x: any) {}\n\
+                 export function chain() {\n  run(b\n    .run());\n}\n",
+            ),
+        ],
+    );
+    let lines = use_lines(&repo, "b.ts::run");
+    assert!(lines.contains(&"q.ts:5".to_string()), "{lines:?}");
+}
+
+#[test]
+fn uses_lists_a_default_import_under_what_the_module_exports() {
+    let far = "export function far() { return 1; }\n";
+    let import = "import far from './index';\nexport function user() { return far(); }\n";
+    let import_file = &import.replace("index", "a");
+    let own = |default: &str| format!("{far}{default}\n");
+    // The files, and whether `far` of `a.ts` may be the default import of `u.ts`.
+    let cases: [(String, &str, &str, bool); 13] = [
+        (
+            own("export default function other() {}"),
+            "",
+            import_file,
+            false,
+        ),
+        (
+            own("const other = 1;\nexport { other as default };"),
+            "",
+            import_file,
+            false,
+        ),
+        (
+            own("export { x as default } from './x';"),
+            "",
+            import_file,
+            false,
+        ),
+        (own("export default far;"), "", import_file, true),
+        (own("export { far as default };"), "", import_file, true),
+        // Not known.
+        (own("export default memo(far);"), "", import_file, true),
+        (
+            own("export default pkg;\nimport pkg from 'pkg';"),
+            "",
+            import_file,
+            true,
+        ),
+        (own(""), "", import_file, true),
+        // Through a barrel.
+        (
+            own("export default function other() {}"),
+            "export { default } from './a';\nexport * from './a';\n",
+            import,
+            false,
+        ),
+        (
+            own("export default function other() {}"),
+            "import it from './a';\nexport * from './a';\nexport default it;\n",
+            import,
+            false,
+        ),
+        (
+            own("export default memo(far);"),
+            "export { default } from './a';\nexport * from './a';\n",
+            import,
+            true,
+        ),
+        (
+            own("export default function other() {}"),
+            "export { far as default } from './a';\nexport * from './a';\n",
+            import,
+            true,
+        ),
+        // Two files passing each other's default on.
+        (
+            own("export { default } from './index';"),
+            "export { default } from './a';\nexport * from './a';\n",
+            import,
+            false,
+        ),
+    ];
+    for (a, index, user, expected) in cases {
+        let repo = indexed(
+            "uses-default",
+            &[
+                ("a.ts", &a),
+                ("index.ts", index),
+                ("x.ts", "export const x = 1;\n"),
+                ("u.ts", user),
+            ],
+        );
+        let lines = use_lines(&repo, "a.ts::far");
+        let listed = lines.contains(&"u.ts:1".to_string());
+        assert_eq!(listed, expected, "{a}\n{index}\n{lines:?}");
+    }
+    // It is listed under the other.
+    let repo = indexed(
+        "uses-default",
+        &[
+            ("a.ts", &own("export default function other() {}")),
+            ("u.ts", import_file),
+        ],
+    );
+    assert_eq!(use_lines(&repo, "a.ts::other"), ["u.ts:1", "u.ts:2"]);
 }
 
 #[test]

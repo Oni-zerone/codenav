@@ -163,13 +163,17 @@ no node matches `nowhere`; use search_symbols to find valid ids
   a field, from the graph: comments, re-exports and symbols of other files with the same name are not
   among them. Those that are not certain end with `[inferred]` or `[ambiguous]`. A name in an import
   is listed also through the files that re-export it; an import in a Python `__init__.py` counts as a
-  re-export. For a field, a note counts the uses of its name whose owner is not known.
+  re-export. A default import is listed under what the module exports as default; when that cannot be
+  told, it is `[inferred]`: with `export default memo(far)` it is listed under `far`, but with
+  `const Far = memo(far)` and `export default Far` only under `Far`. For a field, a note counts the
+  uses of its name whose owner is not known.
 - What the graph does not link is missing, as in every other answer (see
   [Known limits](#known-limits-and-roadmap)): before deleting code, check with grep too. With no
   uses at all, a note says so.
 - In a chain of calls over several lines, each call with the name has its line. The graph only knows
   where the chain starts: when methods of different types with the same name are in one chain, the
-  lines of all of them are listed for each.
+  lines of all of them are listed for each. For a function, a method with its name called on a result
+  (`run().then().run()`) is not listed.
 - `--no-tests` leaves out the uses in tests, and counts them. At most 50 uses per name are listed, and
   the last line says how many more there are and in how many files: `--limit N` raises it.
 - Several uses on one line are one line, and long lines are shortened around the name. The index is

@@ -224,24 +224,32 @@ pub fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<Tree> {
         .with_context(|| format!("failed to parse {path}"))
 }
 
-/// What has a name in `name_lines`.
+/// What has a name in `name_places`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Named {
     Definition,
     Call,
 }
 
-/// The lines of `name` in the definitions or calls (`what`) of it starting at the line
-/// `start` of a file (`tree`, parsed from `source`). The facts only keep that line, which
-/// in a chain of calls or after an attribute is not the one of the name.
-pub(crate) fn name_lines(
+/// Where a name is in its definition or in a call of it.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) struct NamePlace {
+    pub line: u32,
+    /// What it is called on: `x` of `x.name()`, `m` of `m::name()`.
+    pub qualifier: Option<String>,
+}
+
+/// The places of `name` in the definitions or calls (`what`) of it starting at the line
+/// `start` of a file (`tree`, parsed from `source`), by line. The facts only keep that
+/// line, which in a chain of calls or after an attribute is not the one of the name.
+pub(crate) fn name_places(
     tree: &Tree,
     lang: Lang,
     source: &[u8],
     name: &str,
     start: u32,
     what: Named,
-) -> Result<Vec<u32>> {
+) -> Result<Vec<NamePlace>> {
     let query = query_for(lang)?;
     let captures = query.capture_names();
     let line = |n: Node| n.start_position().row as u32 + 1;
@@ -252,10 +260,11 @@ pub(crate) fn name_lines(
     cursor.set_point_range(Point::new(row, 0)..Point::new(row + 1, 0));
     let mut matches = cursor.matches(query, tree.root_node(), source);
     while let Some(m) = matches.next() {
-        let (mut whole, mut named) = (None, None);
+        let (mut whole, mut named, mut qualifier) = (None, None, None);
         for c in m.captures() {
             match captures[c.index as usize] {
                 "name" => named = Some(c.node),
+                "qualifier" | "scope" => qualifier = c.node.utf8_text(source).ok(),
                 "call" => whole = Some((c.node, Named::Call)),
                 capture if capture.starts_with("def.") => {
                     whole = Some((c.node, Named::Definition));
@@ -267,11 +276,13 @@ pub(crate) fn name_lines(
             && (kind, line(node)) == (what, start)
             && named.utf8_text(source) == Ok(name)
         {
-            found.push(line(named));
+            found.push(NamePlace {
+                line: line(named),
+                qualifier: qualifier.map(str::to_string),
+            });
         }
     }
-    found.sort();
-    found.dedup();
+    found.sort_by_key(|place| place.line);
     Ok(found)
 }
 
@@ -1392,8 +1403,20 @@ mod tests {
             let lang = Lang::from_path(std::path::Path::new(file)).unwrap();
             let tree = parse(file, lang, src.as_bytes()).unwrap();
             let lines = |start: u32, what: Named| {
-                name_lines(&tree, lang, src.as_bytes(), "add", start, what).unwrap()
+                let places = name_places(&tree, lang, src.as_bytes(), "add", start, what);
+                let places = places.unwrap().into_iter();
+                places.map(|p| p.line).collect::<Vec<_>>()
             };
+            let of_call = |line: u32| {
+                name_places(&tree, lang, src.as_bytes(), "add", line, Named::Call).unwrap()
+            };
+            let on = of_call(calls.0).into_iter().map(|p| p.qualifier.unwrap());
+            let on: Vec<bool> = on.map(|q| q.contains('(')).collect();
+            assert_eq!(
+                on,
+                [false, true],
+                "{file}: the second is called on the first"
+            );
             assert_eq!(lines(def.0, Named::Definition), [def.1], "{file}");
             assert_eq!(lines(calls.0, Named::Call), calls.1, "{file}");
             // Only what starts at that line.
