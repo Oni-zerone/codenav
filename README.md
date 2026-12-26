@@ -78,6 +78,7 @@ priority: same file → imported files → same directory → same crate (Rust) 
   `{ onPick }: Props`, `{ onPick: pick }: Props` or `const { onPick } = props` where `props: Props`)
   goes to the one of the annotated type, `inferred` like `props.onPick()`; without an annotation
   there is no edge;
+- JS/TS: `e instanceof Oops` is a `references` edge to the class, also through an alias or a barrel;
 - JSX: only tags starting with an uppercase letter (`<Card>`, `<ui.Card>`) are components; `<p>`,
   `<summary>` are HTML elements and do not become calls;
 - JS/TS: top-level `const`s that are not functions (objects, `Set`s, Zod schemas…) are `constant`
@@ -566,6 +567,8 @@ import resolution in `indexer.rs`.
 - A JS/TS name that a file both imports and takes from a module loaded in a function gets no edge
   there when it is assigned later (`let far; ({ far } = await import('./a'))`) or comes from a
   `Promise.all`.
+- In JS/TS the methods called on a parameter with the name of its own type, `f(Store: Store)`, get
+  no edge when `Store` is imported as a value, without `type`.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.

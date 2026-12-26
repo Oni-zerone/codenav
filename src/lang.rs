@@ -12,6 +12,7 @@
 //! - `@import.mod` + `@path`: Rust `mod foo;` declaration.
 //! - `@base`: a supertype in an inheritance/conformance clause.
 //! - `@typeref`: a reference to a type name.
+//! - `@instanceof`: the operator before an expression that names a class.
 //!
 //! The member queries (`member_query_source`) find where a name is used as a member or
 //! key, for `find_usages` and the members in the facts; their captures are the name itself:
@@ -230,6 +231,10 @@ const JS_COMMON_QUERY: &str = r#"
 ; Values that may name a top-level constant.
 (identifier) @valueref
 (shorthand_property_identifier) @valueref
+
+; Not the expression around: matching the right side of each is quadratic on a long chain of
+; them (`1+1+…` in a minified file).
+"instanceof" @instanceof
 
 (import_statement source: (string (string_fragment) @path)) @import
 (export_statement source: (string (string_fragment) @path)) @import.reexport

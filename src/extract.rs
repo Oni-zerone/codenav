@@ -147,6 +147,8 @@ pub(crate) struct IndexFacts {
     pub go_names: GoNames,
     /// Rust: where the macro calls (`name!(…)`) among `refs` start.
     macro_calls: HashSet<usize>,
+    /// JS/TS: where the classes after an `instanceof` among `refs` start.
+    tested_classes: HashSet<usize>,
     /// JS/TS: where the `refs` start whose first name is a local one taken from a module
     /// loaded there (`const { a } = await import('./a')`).
     loaded_names: HashSet<usize>,
@@ -211,6 +213,16 @@ impl IndexFacts {
     /// at the same byte, but has a qualifier.
     pub fn is_macro_call(&self, r: &Ref) -> bool {
         r.kind == RefKind::Call && r.qualifier.is_none() && self.macro_calls.contains(&r.byte)
+    }
+
+    /// Whether `r`, one of `refs`, is the class of an `instanceof`.
+    pub fn is_tested_class(&self, r: &Ref) -> bool {
+        r.kind == RefKind::TypeRef && self.tested_classes.contains(&r.byte)
+    }
+
+    /// Whether some of the `refs` is the class of an `instanceof`.
+    pub fn tests_classes(&self) -> bool {
+        !self.tested_classes.is_empty()
     }
 }
 
@@ -581,6 +593,34 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
     index_facts(path, lang, source).map(|facts| facts.file)
 }
 
+/// The first name of `r`: `a` in `a.b.f()` and `a::f()`.
+fn root_of(r: &Ref) -> &str {
+    r.root(&['.', '?', ':'])
+}
+
+/// The reference to a class by the expression `class`: `Oops` or `errors.Oops`.
+fn class_ref(class: Node, source: &[u8]) -> Option<Ref> {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    let (name, qualifier) = match class.kind() {
+        "identifier" => (class, None),
+        "member_expression" => (
+            class.child_by_field_name("property")?,
+            class.child_by_field_name("object").map(text),
+        ),
+        _ => return None,
+    };
+    Some(Ref {
+        kind: RefKind::TypeRef,
+        name: text(name),
+        qualifier: qualifier.as_deref().map(last_segment),
+        is_static: false,
+        qualifier_path: qualifier,
+        byte: class.start_byte(),
+        line: class.start_position().row as u32 + 1,
+        local_root: false,
+    })
+}
+
 /// `extract`, with what only the indexer uses.
 pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<IndexFacts> {
     let tree = parse(path, lang, source)?;
@@ -602,6 +642,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         members: Members::default(),
     };
     let mut macro_calls: HashSet<usize> = HashSet::new();
+    let mut tested_classes: HashSet<usize> = HashSet::new();
     let mut loaded_names: HashSet<usize> = HashSet::new();
     let mut member_calls: Vec<MemberCall> = Vec::new();
     let mut export_names: HashSet<String> = HashSet::new();
@@ -705,6 +746,12 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
                 line: node.start_position().row as u32 + 1,
                 local_root: false,
             });
+        } else if let Some(operator) = caps.get("instanceof") {
+            let class = operator.next_named_sibling();
+            if let Some(class) = class.and_then(|class| class_ref(class, source)) {
+                tested_classes.insert(class.byte);
+                value_refs.push(class);
+            }
         } else if let Some(node) = caps.get("call") {
             let Some(name_node) = caps.get("name") else {
                 continue;
@@ -758,8 +805,8 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         go_names = GoNames::new(&tree, source);
     }
     for r in &mut facts.refs {
-        let root = r.root(&['.', '?', ':']);
-        let is_local = locals.bound_at(root, r.byte);
+        let root = root_of(r);
+        let local_root = locals.bound_at(root, r.byte);
         if locals.is_loaded_at(root, r.byte) {
             loaded_names.insert(r.byte);
         }
@@ -774,13 +821,13 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
                 line: r.line,
             });
         }
-        r.local_root = is_local;
+        r.local_root = local_root;
     }
-    // A value ref shadowed by a local binding is not the constant.
+    // A value ref shadowed by a local binding is not the constant or the class.
     facts.refs.extend(
         value_refs
             .into_iter()
-            .filter(|r| !locals.bound_at(&r.name, r.byte)),
+            .filter(|r| !locals.bound_at(root_of(r), r.byte)),
     );
 
     dedupe_defs(&mut facts.defs);
@@ -828,6 +875,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         python_names,
         go_names,
         macro_calls,
+        tested_classes,
         loaded_names,
         member_calls,
     })

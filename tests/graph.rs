@@ -1606,6 +1606,119 @@ fn a_destructured_method_is_that_of_the_type() {
 }
 
 #[test]
+fn instanceof_references_the_class() {
+    let base = [
+        (
+            "errors.ts",
+            "export class Oops extends Error {}\nexport default class Main {}\n",
+        ),
+        ("other.ts", "export class Oops {}\n"),
+        ("index.ts", "export { Oops as Bad } from './errors';\n"),
+    ];
+    let oops = vec!["errors.ts::Oops [2] exact"];
+    for (import, user, references) in [
+        (
+            "{ Oops }",
+            "(e) { return e instanceof Oops; }",
+            oops.clone(),
+        ),
+        (
+            "{ Oops as Bad }",
+            "(e) { return !(e instanceof Bad); }",
+            oops.clone(),
+        ),
+        (
+            "Main",
+            "(e) { return e instanceof Main; }",
+            vec!["errors.ts::Main [2] exact"],
+        ),
+        (
+            "* as errors",
+            "(e) { return e instanceof errors.Oops; }",
+            oops.clone(),
+        ),
+        (
+            "{ x }",
+            "(e) { return e instanceof Own; }\nclass Own {}",
+            vec!["user.ts::Own [2] exact"],
+        ),
+        // A local name, another class, a value of the runtime.
+        (
+            "{ Oops }",
+            "(e, Oops) { return e instanceof Oops; }",
+            vec![],
+        ),
+        (
+            "* as errors",
+            "(e, errors) { return e instanceof errors.Oops; }",
+            vec![],
+        ),
+        ("{ Oops }", "(e) { return e instanceof Date; }", vec![]),
+        ("{ Oops }", "(e) { return e in Oops; }", vec![]),
+    ] {
+        for file in ["user.ts", "user.js"] {
+            let source = format!("import {import} from './errors';\nexport function user{user}\n");
+            let files: Vec<_> = base.into_iter().chain([(file, &*source)]).collect();
+            let repo = indexed("instanceof", &files);
+            let expected: Vec<_> = references
+                .iter()
+                .map(|r| r.replace("user.ts", file))
+                .collect();
+            let found = edges_of(&repo, "references", &format!("{file}::user"));
+            assert_eq!(found, expected, "{file}: {import} {user}");
+        }
+    }
+    let barrel = "import { Bad } from './index';\n\
+                  export function user(e: unknown) { return e instanceof Bad; }\n";
+    let files: Vec<_> = base.into_iter().chain([("user.ts", barrel)]).collect();
+    let repo = indexed("instanceof", &files);
+    assert_eq!(edges_of(&repo, "references", "user.ts::user"), oops);
+}
+
+#[test]
+fn the_classes_of_instanceof_do_not_hide_the_fields_of_the_types_named() {
+    let classes = ["Text", "Html", "Data", "Tool"]
+        .map(|name| format!("export class {name} {{ value: string; }}\n"))
+        .concat();
+    let named = "return x ? new types.Html() : new types.Text();";
+    for (body, reads) in [
+        // Two types without an `instanceof`, four with those.
+        (
+            format!(
+                "if (part instanceof types.Data || part instanceof types.Tool) return 1; \
+                 if (part instanceof types.Text) return part.value; {named}"
+            ),
+            vec![
+                "p.ts::Html::value [2] ambiguous",
+                "p.ts::Text::value [2] ambiguous",
+            ],
+        ),
+        // The class of an `instanceof` is a candidate while they are few.
+        (
+            "if (part instanceof types.Data) return part.value;".to_string(),
+            vec!["p.ts::Data::value [2] inferred"],
+        ),
+        (
+            format!("if (part instanceof types.Data) return part.value; {named}"),
+            vec![
+                "p.ts::Data::value [2] ambiguous",
+                "p.ts::Html::value [2] ambiguous",
+                "p.ts::Text::value [2] ambiguous",
+            ],
+        ),
+    ] {
+        let source = format!(
+            "import * as types from './p';\nexport function user(part: any, x: any): any {{ {body} }}\n"
+        );
+        let repo = indexed(
+            "instancefields",
+            &[("p.ts", &classes), ("user.ts", &source)],
+        );
+        assert_eq!(edges_of(&repo, "reads", "user.ts::user"), reads, "{body}");
+    }
+}
+
+#[test]
 fn a_namespace_exported_under_another_name_is_followed() {
     let util = ("util.ts", "export function conf() {}\n");
     // Not the module of the namespace, but with a function called so.

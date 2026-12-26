@@ -78,7 +78,7 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    calls, constants and variants in the arguments of Rust macros are linked, as `inferred`;
 ///    the result type of a Go function tells whose method is called on it;
 ///    a local name of a JS/TS file is not the import called so; a method destructured from
-///    a value with a type is that of the type.
+///    a value with a type is that of the type; `instanceof` references the class.
 pub const ANALYSIS_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]

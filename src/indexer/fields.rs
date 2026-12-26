@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::{Builder, FastMap, FastSet, MAX_AMBIGUOUS};
+use super::{Builder, FastMap, FastSet, MAX_AMBIGUOUS, Naming};
 use crate::extract::{FileFacts, MemberCall, MemberUseKind, RefKind};
 use crate::graph::{Confidence, EdgeKind, Node, SymKind};
 use crate::lang::Lang;
@@ -56,11 +56,11 @@ pub(super) struct Fields<'a> {
     constants: FastMap<&'a str, Vec<usize>>,
     /// type -> its supertypes
     supertypes: FastMap<usize, Vec<(usize, Confidence)>>,
-    /// (file, scope) -> the types its code names, sorted
+    /// (file, scope, which) -> the types its code names, sorted
     types_in_scope: RefCell<TypesInScope>,
 }
 
-type TypesInScope = FastMap<(usize, usize), Rc<Vec<usize>>>;
+type TypesInScope = FastMap<(usize, usize, Naming), Rc<Vec<usize>>>;
 
 /// Fields a use may refer to (none: no edge), and how sure that is.
 type Targets = (Vec<usize>, Confidence);
@@ -436,9 +436,23 @@ impl<'a> Builder<'a> {
     }
 
     /// The fields called like the one used, of the types named by the code of `scope`: a
-    /// guess, as any of its values may be the receiver.
+    /// guess, as any of its values may be the receiver. When they are too many, those of the
+    /// types only an `instanceof` names are left out.
     fn fields_of_named_types(&self, fi: usize, scope: usize, u: &'a MemberRef) -> Targets {
-        let types = self.types_in_scope(fi, scope);
+        let fields = |naming| self.fields_of(&self.types_in_scope(fi, scope, naming), u);
+        let all = fields(Naming::Any);
+        if all.is_empty() {
+            return NO_TARGET;
+        }
+        let targets = self.guessed(all);
+        if targets.0.is_empty() && self.facts[fi].tests_classes() {
+            return self.guessed(fields(Naming::NotTested));
+        }
+        targets
+    }
+
+    /// The fields called like the one used, of the `types` (sorted).
+    fn fields_of(&self, types: &[usize], u: &'a MemberRef) -> Vec<usize> {
         let mut by_type: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for f in &self.fields.by_name[u.name.as_str()] {
             if let Some(t) = f.in_type.filter(|t| types.binary_search(t).is_ok()) {
@@ -449,7 +463,7 @@ impl<'a> Builder<'a> {
         let fields = by_type
             .into_iter()
             .flat_map(|(t, fields)| self.likeliest(t, fields, path));
-        self.guessed(fields.collect())
+        fields.collect()
     }
 
     /// `members`, one of which is meant: none if they have too many owners.
@@ -490,12 +504,13 @@ impl<'a> Builder<'a> {
     }
 
     /// The types the code of `scope` names (see `scope_names`), sorted.
-    fn types_in_scope(&self, fi: usize, scope: usize) -> Rc<Vec<usize>> {
-        if let Some(types) = self.fields.types_in_scope.borrow().get(&(fi, scope)) {
+    fn types_in_scope(&self, fi: usize, scope: usize, naming: Naming) -> Rc<Vec<usize>> {
+        let key = (fi, scope, naming);
+        if let Some(types) = self.fields.types_in_scope.borrow().get(&key) {
             return Rc::clone(types);
         }
         let mut types = Vec::new();
-        for name in self.scope_names(fi, scope) {
+        for name in self.scope_names(fi, scope, naming) {
             if name == "Self" {
                 types.extend(self.type_around(scope).map(|(t, _)| t));
                 continue;
@@ -508,7 +523,7 @@ impl<'a> Builder<'a> {
         self.fields
             .types_in_scope
             .borrow_mut()
-            .insert((fi, scope), Rc::clone(&types));
+            .insert(key, Rc::clone(&types));
         types
     }
 }
