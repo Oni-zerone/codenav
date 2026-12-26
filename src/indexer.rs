@@ -27,8 +27,11 @@ use crate::lang::Lang;
 use crate::packages::{self, PackageKind};
 use crate::vcs;
 
+mod aliases;
 mod fields;
 mod origins;
+mod python_names;
+mod rust_paths;
 
 pub(crate) use fields::access_kind;
 
@@ -429,8 +432,9 @@ type FastMap<K, V> = rustc_hash::FxHashMap<K, V>;
 type FastSet<K> = rustc_hash::FxHashSet<K>;
 /// A reference's name, language family and kind (see `Builder::candidates`).
 type CandidateKey<'a> = (&'a str, u8, u8);
-/// The types whose names a scope uses, sorted (see `Builder::named_types`).
-type NamedTypes = Rc<Vec<usize>>;
+/// The types whose names a scope uses, sorted: by their own name, and by an alias of Rust or
+/// Python (see `Builder::named_types`).
+type NamedTypes = Rc<[Vec<usize>; 2]>;
 
 /// JS/TS runtime objects whose uses become `references` edges to a node of their own,
 /// so "who uses localStorage" has an answer. Not `history`, `location` (often names of
@@ -697,9 +701,12 @@ struct Builder<'a> {
     script_files: HashSet<usize>,
     /// JS/TS file -> files it re-exports (`export … from`).
     reexports: HashMap<usize, HashSet<usize>>,
-    /// JS/TS file index -> name it imports -> where that is declared
+    /// file index -> name it imports (JS/TS), or gives to a type (Rust, Python) -> where
+    /// that is declared
     origins: Vec<FastMap<&'a str, Rc<origins::Origins<'a>>>>,
     fields: fields::Fields<'a>,
+    rust: rust_paths::RustModules<'a>,
+    python: python_names::PythonModules<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -749,6 +756,8 @@ impl<'a> Builder<'a> {
             reexports: HashMap::new(),
             origins: Vec::new(),
             fields: fields::Fields::default(),
+            rust: rust_paths::RustModules::default(),
+            python: python_names::PythonModules::default(),
         }
     }
 
@@ -758,6 +767,9 @@ impl<'a> Builder<'a> {
         self.map_packages();
         self.collect_imported_files();
         self.find_origins();
+        self.find_rust_modules();
+        self.find_python_modules();
+        self.add_alias_origins();
         self.resolve_owners();
         self.assign_ids();
         self.add_contains_edges();
@@ -896,11 +908,11 @@ impl<'a> Builder<'a> {
         self.find_associated_types();
         for (fi, f) in self.facts.iter().enumerate() {
             for (ii, imp) in f.impls.iter().enumerate() {
-                self.impl_owner[fi][ii] = self.find_type(&imp.type_name, fi);
+                self.impl_owner[fi][ii] = self.find_type_at(&imp.type_name, fi, imp.start_byte);
             }
             for (di, d) in f.defs.iter().enumerate() {
                 let node = self.def_nodes[fi][di];
-                let owner_name = d.owner.clone().or_else(|| {
+                let owner_name = d.owner.as_ref().or_else(|| {
                     // innermost impl containing this def, unless a def nested deeper does
                     let parent = self.graph.nodes[node].parent?;
                     let parent_start = if self.graph.nodes[parent].kind == SymKind::File {
@@ -913,7 +925,7 @@ impl<'a> Builder<'a> {
                         .filter(|i| i.start_byte <= d.start_byte && d.end_byte <= i.end_byte)
                         .filter(|i| i.start_byte >= parent_start)
                         .max_by_key(|i| i.start_byte)
-                        .map(|i| i.type_name.clone())
+                        .map(|i| &i.type_name)
                 });
                 let Some(owner_name) = owner_name else {
                     continue;
@@ -921,7 +933,7 @@ impl<'a> Builder<'a> {
                 if self.graph.nodes[node].kind == SymKind::Function {
                     self.graph.nodes[node].kind = SymKind::Method;
                 }
-                match self.find_type(&owner_name, fi) {
+                match self.find_type_at(owner_name, fi, d.start_byte) {
                     // Never the child of what it contains: whoever climbs the parents
                     // would not stop.
                     Some((owner, conf)) if owner != node && !self.is_within(owner, node) => {
@@ -966,6 +978,13 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// The type that `name` means at `byte` of file `fi`: what it stands for when it is an
+    /// alias, else `find_type`.
+    fn find_type_at(&self, name: &'a str, fi: usize, byte: usize) -> Option<(usize, Confidence)> {
+        self.type_of_alias(fi, byte, name)
+            .or_else(|| self.find_type(name, fi))
     }
 
     /// The type named `name` as seen from file `fi`: same file, else an imported file, else
@@ -1529,7 +1548,7 @@ impl<'a> Builder<'a> {
                 else {
                     continue;
                 };
-                if let Some((t, conf)) = self.find_type(tr, fi) {
+                if let Some((t, conf)) = self.find_type_at(tr, fi, imp.start_byte) {
                     // `impl std::error::Error for X` has nothing to do with a `struct Error`.
                     if f.lang == Lang::Rust && self.graph.nodes[t].kind != SymKind::Interface {
                         continue;
@@ -1674,7 +1693,8 @@ impl<'a> Builder<'a> {
                     self.add_edge(scope, target, kind, r.line, Confidence::Exact, Some(fi));
                 }
                 // Most identifiers name nothing in the repo: skip them before the scope scan.
-                let named = self.defs_meant(fi, r);
+                let alias = self.alias_of(fi, r);
+                let named = self.defs_meant(fi, r, alias.as_ref());
                 if named.is_empty() {
                     continue;
                 }
@@ -1697,7 +1717,7 @@ impl<'a> Builder<'a> {
                     RefKind::TypeRef => (EdgeKind::References, SymKind::is_type),
                     RefKind::Value => (EdgeKind::References, |k| k == SymKind::Constant),
                 };
-                let (targets, conf) = self.pick_targets(fi, scope, r, named, accept);
+                let (targets, conf) = self.pick_targets(fi, scope, r, alias, named, accept);
                 for t in targets {
                     if t == scope && kind != EdgeKind::Calls {
                         continue;
@@ -1780,7 +1800,9 @@ impl<'a> Builder<'a> {
         let all = match named {
             Cow::Borrowed(all) => all,
             Cow::Owned(mut meant) => {
-                meant.retain(|&n| is_kind(n) && self.js_visible(fi, scope, n, &r.name, true));
+                meant.retain(|&n| {
+                    is_kind(n) && (!is_js || self.js_visible(fi, scope, n, &r.name, true))
+                });
                 return meant;
             }
         };
@@ -1832,6 +1854,7 @@ impl<'a> Builder<'a> {
         fi: usize,
         scope: usize,
         r: &'a extract::Ref,
+        alias: Option<aliases::Alias>,
         named: Cow<[usize]>,
         accept: fn(SymKind) -> bool,
     ) -> (Vec<usize>, Confidence) {
@@ -1839,6 +1862,16 @@ impl<'a> Builder<'a> {
         let is_js = self.facts[fi].lang.family() == Lang::JavaScript.family();
         let file_node = self.file_nodes[fi];
         let mut cands = self.candidates_for(fi, scope, r, named, accept);
+        if let Some(alias) = &alias {
+            if r.qualifier.is_none() {
+                return self.sure_as(alias, cands);
+            }
+            let mut members = self.members_of_alias(fi, r, alias);
+            members.retain(|&n| accept(self.graph.nodes[n].kind));
+            if !members.is_empty() {
+                return self.sure_as(alias, members);
+            }
+        }
         if r.kind == RefKind::Call && r.qualifier.is_none() {
             cands.retain(|&n| self.bare_call_reaches(scope, n));
         }
@@ -1885,9 +1918,11 @@ impl<'a> Builder<'a> {
                     let matches = |&n: &usize| self.qualifier_matches(n, module_like, q_ids);
                     cands.iter().copied().filter(matches).collect()
                 };
-                let is_import = path == q && !r.local_root;
+                let is_import = is_js && path == q && !r.local_root;
                 let matched = match self.renamed(fi, q).filter(|_| is_import) {
                     Some(origins) => self.members_of_import(q, origins, &cands, matching),
+                    // Not those of a namesake of what the alias stands for.
+                    None if alias.is_some() && path == q => Vec::new(),
                     None => matching(q),
                 };
                 if !matched.is_empty() {
@@ -1912,28 +1947,35 @@ impl<'a> Builder<'a> {
         // methods: link a same-named repo method only when the calling code names its
         // type (an annotation, `WGraph::new()`, a reference).
         // The evidence: the types (by node) whose names the scope uses.
-        let evidence: Option<Rc<Vec<usize>>> = (unknown_receiver && common).then(|| {
+        let evidence: Option<NamedTypes> = (unknown_receiver && common).then(|| {
             // The same for every reference in the scope: computed once.
             let mut cache = self.named_types.borrow_mut();
             let types = cache.entry((fi, scope)).or_insert_with(|| {
-                let mut types: Vec<usize> = self
-                    .scope_names(fi, scope)
-                    .into_iter()
-                    .flat_map(|name| self.defs_named(fi, name).into_owned())
-                    .filter(|&t| self.graph.nodes[t].kind.is_type())
-                    .collect();
-                types.sort_unstable();
+                let mut types = [Vec::new(), Vec::new()];
+                for name in self.scope_names(fi, scope) {
+                    let by_alias = !is_js && self.renamed(fi, name).is_some();
+                    let named = self.defs_named(fi, name);
+                    let named = named.iter().copied();
+                    types[usize::from(by_alias)]
+                        .extend(named.filter(|&t| self.graph.nodes[t].kind.is_type()));
+                }
+                types.iter_mut().for_each(|t| t.sort_unstable());
                 Rc::new(types)
             });
             Rc::clone(types)
         });
         let evidenced = evidence.is_some();
         if let Some(types) = &evidence {
-            cands.retain(|&n| {
-                self.graph.nodes[n]
-                    .parent
-                    .is_some_and(|p| types.binary_search(&p).is_ok())
-            });
+            let of_types = |types: &Vec<usize>| -> Vec<usize> {
+                let is_of_one = |&n: &usize| {
+                    let parent = self.graph.nodes[n].parent;
+                    parent.is_some_and(|p| types.binary_search(&p).is_ok())
+                };
+                cands.iter().copied().filter(is_of_one).collect()
+            };
+            // Those named by an alias only when no other has the method.
+            let mut evidenced = types.iter().map(of_types);
+            cands = evidenced.find(|c| !c.is_empty()).unwrap_or_default();
             if cands.is_empty() {
                 return none;
             }
@@ -2371,6 +2413,48 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `from calls to confidence` of each edge of these kinds, sorted.
+    pub(crate) fn shown_edges(g: &Graph, kinds: &[EdgeKind]) -> Vec<String> {
+        let edges = g.edges.iter().filter(|e| kinds.contains(&e.kind));
+        let mut shown: Vec<String> = edges
+            .map(|e| {
+                let (from, to) = (&g.nodes[e.from].id, &g.nodes[e.to].id);
+                let (kind, confidence) = (e.kind.as_str(), e.confidence.as_str());
+                format!("{from} {kind} {to} {confidence}")
+            })
+            .collect();
+        shown.sort();
+        shown
+    }
+
+    /// `shown_edges` of a repository with these files.
+    pub(crate) fn links(name: &str, files: &[(&str, &str)], kinds: &[EdgeKind]) -> Vec<String> {
+        shown_edges(&index(&TempRepo::new(name, files).0).unwrap().0, kinds)
+    }
+
+    /// The edges of `kind` after each of `updates` to one of `files`, checked to be those of
+    /// a full index.
+    pub(crate) fn incremental_edges(
+        name: &str,
+        files: &[(&str, &str)],
+        updates: &[(&str, &str)],
+        kind: EdgeKind,
+    ) -> Vec<Vec<String>> {
+        let repo = TempRepo::new(name, files);
+        let opts = IndexOptions::default();
+        let mut cache = FactsCache::default();
+        index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+        let after = updates.iter().map(|(path, text)| {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(repo.0.join(path), text).unwrap();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{path}");
+            shown_edges(&full, &[kind])
+        });
+        after.collect()
     }
 
     /// The graph as JSON, without what depends on when it was built.

@@ -7906,3 +7906,35 @@ fn a_rust_method_called_with_a_turbofish_is_linked() {
     let (_, text) = uses_in(&repo.0, &["S::pick"]);
     assert!(text.contains("\nsrc/lib.rs:9: .pick::<u8>()  "), "{text}");
 }
+
+#[test]
+fn calls_through_an_alias_are_linked_in_python_and_rust() {
+    let repo = indexed(
+        "python-rust-alias",
+        &[
+            ("m.py", "def far():\n    return 1\n"),
+            (
+                "q.py",
+                "from m import far as f\n\ndef user():\n    return f()\n",
+            ),
+            ("src/m.rs", "pub fn far() -> u8 { 1 }\n"),
+            (
+                "src/lib.rs",
+                "mod m;\nuse m::far as f;\npub fn user() -> u8 { f() }\n",
+            ),
+        ],
+    );
+    for id in ["m.py::far", "src/m.rs::far"] {
+        assert_eq!(
+            affected_by(&repo, id),
+            ["user (function) via called_by [depth 1]"],
+            "{id}"
+        );
+    }
+    let (_, text) = uses_in(&repo.0, &["m.py::far", "src/m.rs::far"]);
+    assert!(text.contains("\nq.py:4: return f()\n"), "{text}");
+    assert!(
+        text.contains("\nsrc/lib.rs:3: pub fn user() -> u8 { f() }\n"),
+        "{text}"
+    );
+}

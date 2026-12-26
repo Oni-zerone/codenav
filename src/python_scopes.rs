@@ -1,7 +1,7 @@
 //! The names bound in the scopes of a Python file, to tell a local `settings` from the
 //! module's constant of the same name, and an imported name from one bound again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
@@ -14,6 +14,53 @@ pub(crate) struct PythonScopes<'s> {
     /// Name imported for the module or a function -> the module it comes from (empty for
     /// `import name`).
     imports: HashMap<&'s str, &'s str>,
+    /// Every import, in source order, with the scope it is in.
+    declared: Vec<(usize, PythonImport)>,
+    /// The names that a scope binds otherwise than by importing them.
+    rebound: HashSet<(usize, &'s str)>,
+}
+
+/// What an `import` brings in scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PythonImport {
+    /// As written: `pkg.mod`, `.mod`.
+    pub module: String,
+    pub what: Imported,
+    /// The name it has here (`*` for `Imported::All`).
+    pub name: String,
+    /// Not in a function or class.
+    pub of_module: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Imported {
+    /// `import m`, `import m as n`
+    Module,
+    /// `from m import name`
+    Member(String),
+    /// `from m import *`
+    All,
+}
+
+impl PythonImport {
+    /// Whether the name given here is another than the one it has.
+    pub fn is_alias(&self) -> bool {
+        match &self.what {
+            // `import a.b` is an import of `a`.
+            Imported::Module => self.module != self.name,
+            Imported::Member(member) => *member != self.name,
+            Imported::All => false,
+        }
+    }
+}
+
+/// The imports an imported name may stand for where it is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportedName {
+    /// Indexes in `PythonScopes::into_imports`.
+    pub imports: Vec<usize>,
+    /// Its scope binds it only once.
+    pub is_sure: bool,
 }
 
 const MODULE: usize = 0;
@@ -55,6 +102,8 @@ impl<'s> PythonScopes<'s> {
                 names: HashMap::new(),
             }],
             imports: HashMap::new(),
+            declared: Vec::new(),
+            rebound: HashSet::new(),
         };
         let mut cursor = tree.walk();
         let mut current = MODULE;
@@ -79,6 +128,12 @@ impl<'s> PythonScopes<'s> {
     /// Whether `name`, used at `byte`, is bound by a scope around it, not by the module.
     /// Names imported inside a function are not local: they stand for the imported ones.
     pub fn is_local(&self, name: &str, byte: usize) -> bool {
+        self.binding(name, byte).is_some_and(|(_, local)| local)
+    }
+
+    /// The scope inside the module that binds `name` for a use at `byte`, and whether the
+    /// name is local to it (not under `global`).
+    fn binding(&self, name: &str, byte: usize) -> Option<(usize, bool)> {
         let last_started = self.scopes.partition_point(|s| s.bytes.start <= byte);
         let innermost = self.enclosing(last_started - 1, |s| s.contains(byte));
         let mut around = innermost;
@@ -86,11 +141,44 @@ impl<'s> PythonScopes<'s> {
             let scope = &self.scopes[around];
             let visible = scope.kind != ScopeKind::Class || around == innermost;
             if let Some(&local) = scope.names.get(name).filter(|_| visible) {
-                return local;
+                return Some((around, local));
             }
             around = self.enclosing(parent, |s| s.contains(byte));
         }
-        false
+        None
+    }
+
+    /// The imports that `name`, used at `byte`, may stand for; `None` when it is bound there
+    /// by something else. A name imported in a function without an alias counts for the whole
+    /// module, as in `is_local`.
+    pub fn imported(&self, name: &str, byte: usize) -> Option<ImportedName> {
+        let local = self.binding(name, byte).filter(|&(_, local)| local);
+        let scope = local.map_or(MODULE, |(scope, _)| scope);
+        let is_there = |(of, import): &(usize, PythonImport)| {
+            import.name == name && (*of == scope || (scope == MODULE && !import.is_alias()))
+        };
+        let declared = self.declared.iter().enumerate();
+        let imports: Vec<usize> = declared
+            .filter(|(_, d)| is_there(d))
+            .map(|(i, _)| i)
+            .collect();
+        (!imports.is_empty()).then(|| ImportedName {
+            is_sure: imports.len() == 1 && !self.rebound.contains(&(scope, name)),
+            imports,
+        })
+    }
+
+    /// The names that some import binds.
+    pub fn imported_names(&self) -> HashSet<&str> {
+        let declared = self.declared.iter();
+        declared.map(|(_, import)| import.name.as_str()).collect()
+    }
+
+    pub fn into_imports(self) -> Vec<PythonImport> {
+        self.declared
+            .into_iter()
+            .map(|(_, import)| import)
+            .collect()
     }
 
     /// The imported names that the module also binds in another way, anywhere in the file:
@@ -159,6 +247,7 @@ impl<'s> PythonScopes<'s> {
                 for name in node.named_children(&mut cursor) {
                     let name = self.text(name);
                     self.scopes[MODULE].names.insert(name, true);
+                    self.rebound.insert((MODULE, name));
                     self.scopes[scope].names.insert(name, false);
                 }
             }
@@ -171,10 +260,13 @@ impl<'s> PythonScopes<'s> {
     fn bind_imports(&mut self, import: Node, scope: usize) {
         let module = import.child_by_field_name("module_name");
         let module = module.map_or("", |m| self.text(m));
+        self.declare_imports(import, module, scope);
         let mut cursor = import.walk();
         for name in import.children_by_field_name("name", &mut cursor) {
             let alias = name.child_by_field_name("alias");
-            self.bind_pattern(alias, scope);
+            if let Some(alias) = alias {
+                self.bind(self.text(alias), scope);
+            }
             if alias.is_some() && scope != MODULE {
                 continue;
             }
@@ -190,14 +282,55 @@ impl<'s> PythonScopes<'s> {
         }
     }
 
+    /// Adds to `declared` what `import` brings in `scope`, from `module` for a `from` one.
+    fn declare_imports(&mut self, import: Node, module: &str, scope: usize) {
+        let mut add = |module: &str, what: Imported, name: &str| {
+            let import = PythonImport {
+                module: module.to_string(),
+                what,
+                name: name.to_string(),
+                of_module: scope == MODULE,
+            };
+            self.declared.push((scope, import));
+        };
+        let mut cursor = import.walk();
+        for child in import.named_children(&mut cursor) {
+            if child.kind() == "wildcard_import" {
+                add(module, Imported::All, "*");
+            }
+        }
+        let text = |n: Node| n.utf8_text(self.source).unwrap_or("");
+        for name in import.children_by_field_name("name", &mut cursor) {
+            let alias = name.child_by_field_name("alias").map(text);
+            let own = text(name.child_by_field_name("name").unwrap_or(name));
+            if import.kind() == "import_from_statement" {
+                add(
+                    module,
+                    Imported::Member(own.to_string()),
+                    alias.unwrap_or(own),
+                );
+            } else if let Some(alias) = alias {
+                add(own, Imported::Module, alias);
+            } else {
+                let root = own.split('.').next().unwrap_or(own);
+                add(root, Imported::Module, root);
+            }
+        }
+    }
+
+    fn bind(&mut self, name: &'s str, scope: usize) {
+        // `global` wins wherever it is.
+        self.scopes[scope].names.entry(name).or_insert(true);
+    }
+
     /// Binds in `scope` the names of a parameter list or assignment target.
     fn bind_pattern(&mut self, pattern: Option<Node>, scope: usize) {
         let Some(pattern) = pattern else { return };
         match pattern.kind() {
             "identifier" => {
                 let name = self.text(pattern);
-                // `global` wins wherever it is.
-                self.scopes[scope].names.entry(name).or_insert(true);
+                self.rebound.insert((scope, name));
+                self.bind(name, scope);
             }
             "default_parameter" | "typed_default_parameter" => {
                 self.bind_pattern(pattern.child_by_field_name("name"), scope)
@@ -399,6 +532,69 @@ mod tests {
             let scopes = PythonScopes::new(&tree, src.as_bytes());
             assert_eq!(scopes.rebound_imports().any(|n| n == "S"), rebound, "{src}");
         }
+    }
+
+    #[test]
+    fn a_name_stands_for_the_imports_of_its_scope() {
+        // The imports that the last `S.` may stand for, and whether it is sure.
+        let imported = |source: &str| {
+            let tree = parse("x.py", Lang::Python, source.as_bytes()).unwrap();
+            let scopes = PythonScopes::new(&tree, source.as_bytes());
+            let found = scopes.imported("S", source.rfind("S.").unwrap());
+            let imports = scopes.into_imports();
+            found.map(|f| {
+                let modules = f.imports.iter().map(|&i| imports[i].module.clone());
+                (modules.collect::<Vec<_>>().join(" "), f.is_sure)
+            })
+        };
+        let some = |modules: &str, is_sure| Some((modules.to_string(), is_sure));
+        for (source, expected) in [
+            ("from m import a as S\nS.x", some("m", true)),
+            ("import m.n as S\ndef f(): S.x", some("m.n", true)),
+            ("from .m import S\ndef f(): S.x", some(".m", true)),
+            (
+                "def f():\n    from m import a as S\n    S.x",
+                some("m", true),
+            ),
+            ("def f():\n    from m import a as S\nS.x", None),
+            (
+                "from m import a as S\ndef f():\n    from n import a as S\n    S.x",
+                some("n", true),
+            ),
+            ("from m import a as S\ndef f(S): S.x", None),
+            ("from m import a as S\n[S.x for S in b]", None),
+            (
+                "try:\n    from m import a as S\nexcept E:\n    from n import a as S\nS.x",
+                some("m n", false),
+            ),
+            (
+                "try:\n    from m import a as S\nexcept E:\n    S = None\nS.x",
+                some("m", false),
+            ),
+            ("from m import *\nS.x", None),
+        ] {
+            assert_eq!(imported(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn imports_with_another_name_are_aliases() {
+        let source = "import a, b.c, d as e, f.g as f\nfrom .h import i, j as k\nfrom l import *\n";
+        let tree = parse("x.py", Lang::Python, source.as_bytes()).unwrap();
+        let imports = PythonScopes::new(&tree, source.as_bytes()).into_imports();
+        let described = imports.iter().map(|i| (i.name.as_str(), i.is_alias()));
+        assert_eq!(
+            described.collect::<Vec<_>>(),
+            [
+                ("a", false),
+                ("b", false),
+                ("e", true),
+                ("f", true),
+                ("i", false),
+                ("k", true),
+                ("*", false),
+            ]
+        );
     }
 
     #[test]

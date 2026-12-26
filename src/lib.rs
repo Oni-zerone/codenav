@@ -43,6 +43,8 @@ mod python_scopes;
 pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;
+#[cfg(feature = "indexer")]
+mod rust_names;
 #[cfg(all(test, feature = "indexer"))]
 mod test_git;
 #[cfg(feature = "indexer")]

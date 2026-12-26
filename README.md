@@ -53,6 +53,9 @@ priority: same file → imported files → same directory → same crate (Rust) 
   exported. A nested function is visible only inside the function that contains it. Files with no
   `import`, `export` or `module.exports` are scripts: their top-level definitions are global; a
   CommonJS file without `export` exposes everything to whoever imports it;
+- an alias in Rust and Python (`use m::far as f`, `from m import far as f`, `import m as n`) stands
+  for what it imports, followed through re-exports (`pub use`, `__init__.py`), in calls, types and
+  base classes, and never for a symbol of another file called like it;
 - monorepos: imports of local packages (npm workspaces with their `package.json`, Cargo crates
   with their `Cargo.toml`) are linked to the package's files (its entry point, or the file of a
   subpath such as `@acme/utils/strings`) instead of staying external packages;
@@ -478,9 +481,13 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
 | `src/js_modules.rs` | The names a JS/TS file imports and exports |
-| `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file |
+| `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file, and those it imports |
+| `src/rust_names.rs` | The `use` declarations and modules of a Rust file, and the names bound by its functions and patterns |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
+| `src/indexer/aliases.rs` | What the names given by an import alias stand for in Rust and Python |
+| `src/indexer/rust_paths.rs` | What a Rust path means, followed through modules, `use` declarations and re-exports |
+| `src/indexer/python_names.rs` | What an imported name stands for in Python, followed through packages |
 | `src/indexer/origins.rs` | The file declaring each name a JS/TS file imports, followed through barrels |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
@@ -520,8 +527,8 @@ import resolution in `indexer.rs`.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
   the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
   (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), constants and statics outside
-  JavaScript/TypeScript, and calls through another name: an alias in Python or Rust
-  (`from s import far as f`, `use s::far as f`), a module (`ns.far()` after `import * as ns`), a
+  JavaScript/TypeScript, and calls through another name: a Go import alias (`s "app/store"`), a
+  module (`ns.far()` after `import * as ns`), a
   default import with a name of its own when the module exports an expression
   (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
   re-export gives it: `export … from`, `export { far as f }` of an imported `far`, `pub use` and
