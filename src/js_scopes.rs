@@ -21,6 +21,22 @@ struct Binding {
     /// The binding of the same name around this one: its index.
     around: Option<usize>,
     loaded: Loaded,
+    of: ValueOf,
+    /// The member of `of` it is: `a` in `{ a }` and `{ a: b }`.
+    member: Option<String>,
+}
+
+impl Binding {
+    /// That of a value of which nothing is known.
+    fn plain(scope: Range<usize>) -> Self {
+        Binding {
+            scope,
+            around: None,
+            loaded: Loaded::No,
+            of: ValueOf::Types(Rc::default()),
+            member: None,
+        }
+    }
 }
 
 /// Whether a value is taken from a module loaded there: `const { a } = await import('./a')`.
@@ -30,6 +46,15 @@ enum Loaded {
     Yes,
     /// It is if this variable, used at this byte, is.
     With(Rc<str>, usize),
+}
+
+/// What tells the types of the value a pattern matches.
+#[derive(Clone)]
+enum ValueOf {
+    /// Those its annotation names; often none.
+    Types(Rc<[String]>),
+    /// It is a variable, used at this byte.
+    Variable(Rc<str>, usize),
 }
 
 impl LocalNames {
@@ -47,17 +72,13 @@ impl LocalNames {
     pub fn of_scopes(scopes: impl IntoIterator<Item = (String, Range<usize>)>) -> Self {
         let mut locals = Self::default();
         for (name, scope) in scopes {
-            locals.insert(name, scope, Loaded::No);
+            locals.insert(name, Binding::plain(scope));
         }
         locals.nested()
     }
 
-    fn insert(&mut self, name: String, scope: Range<usize>, loaded: Loaded) {
-        self.0.entry(name).or_default().push(Binding {
-            scope,
-            around: None,
-            loaded,
-        });
+    fn insert(&mut self, name: String, binding: Binding) {
+        self.0.entry(name).or_default().push(binding);
     }
 
     fn nested(mut self) -> Self {
@@ -70,11 +91,49 @@ impl LocalNames {
             return;
         };
         let loaded = loaded(pattern, around, source);
-        let mut names = Vec::new();
-        pattern_names(pattern, source, &mut names);
-        for name in names {
-            self.insert(name, scope.byte_range(), loaded.clone());
+        let declarator = around.first().copied();
+        let declarator = declarator.filter(|p| p.kind() == "variable_declarator");
+        let mut patterns = vec![pattern];
+        if pattern.kind() == "formal_parameters" {
+            patterns = pattern.named_children(&mut pattern.walk()).collect();
         }
+        for pattern in patterns {
+            let of = value_of(pattern, declarator, source);
+            let mut members = destructured(pattern, source);
+            let mut names = Vec::new();
+            pattern_names(pattern, source, &mut names);
+            for name in names {
+                let member = members.remove(&name);
+                // Another name of a pattern is something in a member of the value.
+                let is_known = member.is_some() || !is_destructuring(pattern);
+                let mut binding = Binding::plain(scope.byte_range());
+                binding.loaded = loaded.clone();
+                binding.member = member;
+                if is_known {
+                    binding.of = of.clone();
+                }
+                self.insert(name, binding);
+            }
+        }
+    }
+
+    /// The member that `name` stands for at `byte`, and the types of the value it is taken
+    /// from: `run` of `Props` for `go` with `{ run: go }: Props`.
+    pub fn member_at(&self, name: &str, byte: usize) -> Option<(&[String], &str)> {
+        let binding = self.innermost(name, byte)?;
+        let member = binding.member.as_deref()?;
+        let types = match &binding.of {
+            ValueOf::Types(types) => types,
+            ValueOf::Variable(variable, at) => match self.innermost(variable, *at)? {
+                Binding {
+                    of: ValueOf::Types(types),
+                    member: None,
+                    ..
+                } => types,
+                _ => return None,
+            },
+        };
+        (!types.is_empty()).then_some((types, member))
     }
 
     /// Whether `name` is a local one at `byte`.
@@ -230,6 +289,113 @@ fn awaited_by<'t>(pattern: Node<'t>, around: &[Node<'t>], source: &[u8]) -> Opti
     let is_then =
         arguments.named_child(0) == Some(*callback) && method.utf8_text(source) == Ok("then");
     called.child_by_field_name("object").filter(|_| is_then)
+}
+
+/// What `pattern`, of a variable if there is a `declarator`, matches: a value with an
+/// annotation, or a variable.
+fn value_of(pattern: Node, declarator: Option<Node>, source: &[u8]) -> ValueOf {
+    let binder = declarator.unwrap_or(pattern);
+    let mut types = Vec::new();
+    if let Some(annotation) = binder.child_by_field_name("type") {
+        named_types(annotation, source, &mut types);
+    } else if let Some(value) = declarator.and_then(|d| d.child_by_field_name("value"))
+        && value.kind() == "identifier"
+    {
+        let name = value.utf8_text(source).unwrap_or("");
+        return ValueOf::Variable(name.into(), value.start_byte());
+    }
+    ValueOf::Types(types.into())
+}
+
+/// Generic types with the members of their first argument.
+const TRANSPARENT_TYPES: &[&str] = &[
+    "Partial",
+    "Required",
+    "Readonly",
+    "Pick",
+    "Omit",
+    "PropsWithChildren",
+    "PropsWithRef",
+];
+
+/// The names of the types whose members a value of `annotation` has.
+fn named_types(annotation: Node, source: &[u8], out: &mut Vec<String>) {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    match annotation.kind() {
+        "type_identifier" => out.push(text(annotation)),
+        "nested_type_identifier" => {
+            out.extend(annotation.child_by_field_name("name").map(text));
+        }
+        "generic_type" => {
+            let mut own = Vec::new();
+            if let Some(name) = annotation.child_by_field_name("name") {
+                named_types(name, source, &mut own);
+            }
+            let argument = annotation
+                .child_by_field_name("type_arguments")
+                .and_then(|arguments| arguments.named_child(0));
+            match argument {
+                Some(a) if own.iter().any(|n| TRANSPARENT_TYPES.contains(&n.as_str())) => {
+                    named_types(a, source, out);
+                }
+                _ => out.extend(own),
+            }
+        }
+        "type_annotation" | "union_type" | "intersection_type" | "parenthesized_type"
+        | "readonly_type" => {
+            for part in annotation.named_children(&mut annotation.walk()) {
+                named_types(part, source, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The pattern of a parameter, without its annotation.
+fn bare_pattern(pattern: Node) -> Node {
+    match pattern.kind() {
+        "required_parameter" | "optional_parameter" => {
+            pattern.child_by_field_name("pattern").unwrap_or(pattern)
+        }
+        _ => pattern,
+    }
+}
+
+fn is_destructuring(pattern: Node) -> bool {
+    bare_pattern(pattern).kind() != "identifier"
+}
+
+/// The names an object pattern gives to the members of its value -> the member. Not those
+/// of the patterns nested in it.
+fn destructured(pattern: Node, source: &[u8]) -> HashMap<String, String> {
+    let pattern = bare_pattern(pattern);
+    let mut members = HashMap::new();
+    if pattern.kind() != "object_pattern" {
+        return members;
+    }
+    // `a` in `a` and `a = 1`
+    let name = |n: Node| {
+        let n = n.child_by_field_name("left").unwrap_or(n);
+        matches!(
+            n.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        )
+        .then(|| n.utf8_text(source).unwrap_or("").to_string())
+    };
+    for part in pattern.named_children(&mut pattern.walk()) {
+        if part.kind() != "pair_pattern" {
+            members.extend(name(part).map(|n| (n.clone(), n)));
+            continue;
+        }
+        let key = part
+            .child_by_field_name("key")
+            .filter(|k| k.kind() == "property_identifier");
+        let value = part.child_by_field_name("value").and_then(name);
+        if let (Some(key), Some(value)) = (key, value) {
+            members.insert(value, key.utf8_text(source).unwrap_or("").to_string());
+        }
+    }
+    members
 }
 
 /// Names bound by a parameter list or destructuring pattern (not default values or types).

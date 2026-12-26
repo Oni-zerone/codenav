@@ -1511,6 +1511,101 @@ fn the_member_of_a_local_name_is_not_that_of_the_import() {
 }
 
 #[test]
+fn a_destructured_method_is_that_of_the_type() {
+    let base = [
+        (
+            "p.ts",
+            "export interface Base { onBase(): void }\n\
+             export interface Props extends Base { onPick(n: number): void; id: string }\n\
+             export type Alias = { onPick(n: number): void };\n",
+        ),
+        ("index.ts", "export { Props as Shape } from './p';\n"),
+        // As in #92: no type, no link.
+        ("w.ts", "export class Wheel { onPick() {} onBase() {} }\n"),
+    ];
+    let pick = "p.ts::Props::onPick [3] inferred";
+    let on_base = "p.ts::Base::onBase [3] inferred";
+    for (user, calls) in [
+        ("function f({ onPick }: Props) { onPick(1); }", vec![pick]),
+        (
+            "function f({ onPick: pick }: Props) { pick(1); }",
+            vec![pick],
+        ),
+        (
+            "function f({ onPick = no }: Props) { onPick?.(1); }",
+            vec![pick],
+        ),
+        (
+            "function f({ onPick: pick = no }: Props = {}) { pick(1); }",
+            vec![pick],
+        ),
+        ("const f = ({ onPick }: P) => { onPick(1); }", vec![pick]),
+        ("function f({ onPick }: Shape) { onPick(1); }", vec![pick]),
+        (
+            "function f({ onPick }: Readonly<Props>) { return () => onPick(1); }",
+            vec![pick],
+        ),
+        (
+            "function f({ onPick }: Props & { x: 1 }) { onPick(1); }",
+            vec![pick],
+        ),
+        (
+            "function f(props: Props) { const { onPick } = props; onPick(1); }",
+            vec![pick],
+        ),
+        (
+            "function f() { const { onPick }: Props = make(); onPick(1); }",
+            vec![pick],
+        ),
+        (
+            "function f({ onPick }: Alias) { onPick(1); }",
+            vec!["p.ts::Alias::onPick [3] inferred"],
+        ),
+        ("function f({ onBase }: Props) { onBase(); }", vec![on_base]),
+        (
+            "function f({ onPick }: Props | Alias) { onPick(1); }",
+            vec![
+                "p.ts::Alias::onPick [3] ambiguous",
+                "p.ts::Props::onPick [3] ambiguous",
+            ],
+        ),
+        ("function f({ onPick }) { onPick(1); }", vec![]),
+        (
+            "function f({ onPick }: any, p: Props) { onPick(1); }",
+            vec![],
+        ),
+        // Another member than the method, or a value of another type.
+        ("function f({ id: onPick }: Props) { onPick(1); }", vec![]),
+        (
+            "function f({ x: { onPick } }: Props) { onPick(1); }",
+            vec![],
+        ),
+        ("function f({ ...onPick }: Props) { onPick(1); }", vec![]),
+        (
+            "function f({ onPick }: Map<1, Props>) { onPick(1); }",
+            vec![],
+        ),
+        ("function f({ onPick }: Props[]) { onPick(1); }", vec![]),
+        // A nearer one with that name.
+        (
+            "function f({ onPick }: Props) { return (onPick) => onPick(1); }",
+            vec![],
+        ),
+        (
+            "function f(props: Props) { return (props) => { const { onPick } = props; onPick(1); } }",
+            vec![],
+        ),
+    ] {
+        let source = format!(
+            "import type {{ Props, Props as P, Alias }} from './p';\nimport {{ Shape }} from './index';\nexport {user}\n"
+        );
+        let files: Vec<_> = base.into_iter().chain([("user.ts", &*source)]).collect();
+        let repo = indexed("destructured", &files);
+        assert_eq!(calls_of(&repo, "user.ts::f"), calls, "{user}");
+    }
+}
+
+#[test]
 fn a_namespace_exported_under_another_name_is_followed() {
     let util = ("util.ts", "export function conf() {}\n");
     // Not the module of the namespace, but with a function called so.

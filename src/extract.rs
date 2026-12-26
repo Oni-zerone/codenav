@@ -150,6 +150,18 @@ pub(crate) struct IndexFacts {
     /// JS/TS: where the `refs` start whose first name is a local one taken from a module
     /// loaded there (`const { a } = await import('./a')`).
     loaded_names: HashSet<usize>,
+    /// JS/TS: the calls among `refs` to a destructured member of a value with a type.
+    pub member_calls: Vec<MemberCall>,
+}
+
+/// A call to a member of a value by the name destructuring gave it: `go()` with
+/// `{ run: go }: Props`.
+pub(crate) struct MemberCall {
+    pub member: String,
+    /// The names of the types of the value.
+    pub types: Vec<String>,
+    pub byte: usize,
+    pub line: u32,
 }
 
 /// The imports of a Python file, and which of them its references start with.
@@ -591,6 +603,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     };
     let mut macro_calls: HashSet<usize> = HashSet::new();
     let mut loaded_names: HashSet<usize> = HashSet::new();
+    let mut member_calls: Vec<MemberCall> = Vec::new();
     let mut export_names: HashSet<String> = HashSet::new();
     let mut local_patterns: Vec<(Node, Node)> = Vec::new();
     let mut value_refs: Vec<Ref> = Vec::new();
@@ -746,11 +759,22 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     }
     for r in &mut facts.refs {
         let root = r.root(&['.', '?', ':']);
-        let is_loaded = locals.is_loaded_at(root, r.byte);
-        r.local_root = locals.bound_at(root, r.byte);
-        if is_loaded {
+        let is_local = locals.bound_at(root, r.byte);
+        if locals.is_loaded_at(root, r.byte) {
             loaded_names.insert(r.byte);
         }
+        if r.kind == RefKind::Call
+            && r.qualifier.is_none()
+            && let Some((types, member)) = locals.member_at(root, r.byte)
+        {
+            member_calls.push(MemberCall {
+                member: member.to_string(),
+                types: types.to_vec(),
+                byte: r.byte,
+                line: r.line,
+            });
+        }
+        r.local_root = is_local;
     }
     // A value ref shadowed by a local binding is not the constant.
     facts.refs.extend(
@@ -805,6 +829,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         go_names,
         macro_calls,
         loaded_names,
+        member_calls,
     })
 }
 

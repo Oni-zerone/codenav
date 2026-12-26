@@ -2579,6 +2579,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn incremental_index_follows_local_names_and_types() {
+        let types = "export interface Props { onPick(): void }\n";
+        let user = "import { far } from './a';\nimport { Props } from './p';\n\
+                    export function f({ onPick }: Props) { onPick(); far(); }\n";
+        let repo = TempRepo::new(
+            "incremental-locals",
+            &[
+                ("a.ts", "export function far() {}\n"),
+                ("p.ts", types),
+                ("user.ts", user),
+            ],
+        );
+        let opts = IndexOptions::default();
+        let mut cache = FactsCache::default();
+        index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+        let (far, pick) = ("a.ts::far", "p.ts::Props::onPick");
+        for (path, text, expected) in [
+            ("p.ts", "export interface Props { id: 1 }\n", vec![far]),
+            ("p.ts", types, vec![far, pick]),
+            (
+                "user.ts",
+                &user.replace("{ onPick }", "{ onPick, far }"),
+                vec![pick],
+            ),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(repo.0.join(path), text).unwrap();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{path}");
+            let calls = full.edges.iter().filter(|e| e.kind == EdgeKind::Calls);
+            let mut called: Vec<_> = calls.map(|e| full.nodes[e.to].id.as_str()).collect();
+            called.sort();
+            assert_eq!(called, expected, "{path}: {text}");
+        }
+    }
+
+    #[test]
     fn incremental_index_follows_a_barrel_changed_alone() {
         let repo = TempRepo::new(
             "incremental-barrel",

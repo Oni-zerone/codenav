@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::{Builder, FastMap, FastSet, MAX_AMBIGUOUS};
-use crate::extract::{FileFacts, MemberUseKind, RefKind};
+use crate::extract::{FileFacts, MemberCall, MemberUseKind, RefKind};
 use crate::graph::{Confidence, EdgeKind, Node, SymKind};
 use crate::lang::Lang;
 use crate::members::{MemberDecl, MemberOwner, MemberRef, Qualifier, QualifierRoot};
@@ -141,7 +141,42 @@ impl<'a> Builder<'a> {
                     self.add_edge(scope, t, kind, u.line, conf, Some(fi));
                 }
             }
+            for call in &f.member_calls {
+                let Some(scope) = self.scope_of(fi, call.byte, RefKind::Call) else {
+                    continue;
+                };
+                let (methods, conf) = self.methods_called(fi, scope, call);
+                for m in methods {
+                    self.add_edge(scope, m, EdgeKind::Calls, call.line, conf, Some(fi));
+                }
+            }
             self.mark_imported_files(fi, false);
+        }
+    }
+
+    /// The methods a destructured member can be: those of the types of its value, else of
+    /// what they inherit from. Fields have their `reads` edges.
+    fn methods_called(&self, fi: usize, scope: usize, call: &MemberCall) -> Targets {
+        let named = call.types.iter();
+        let mut types: Vec<usize> = named
+            .flat_map(|name| self.types_called(fi, scope, name))
+            .collect();
+        types.sort_unstable();
+        types.dedup();
+        let of_type = |t: usize| -> Vec<usize> {
+            let called = self.names.get(&call.member).into_iter().flatten().copied();
+            called
+                .filter(|&n| {
+                    let node = &self.graph.nodes[n];
+                    node.kind == SymKind::Method && node.parent == Some(t)
+                })
+                .collect()
+        };
+        let methods: Vec<usize> = types.iter().flat_map(|&t| of_type(t)).collect();
+        if methods.is_empty() {
+            self.inherited(&types, of_type)
+        } else {
+            self.guessed(methods)
         }
     }
 
@@ -202,7 +237,15 @@ impl<'a> Builder<'a> {
             .filter(|fields| !fields.is_empty())
             .collect();
         Some(match declaring.len() {
-            0 => self.inherited(&receivers, access),
+            0 => {
+                let types = receivers.iter().filter_map(|&o| match o {
+                    Owner::Node(n) => Some(n),
+                    Owner::Constant(..) => None,
+                });
+                self.inherited(&types.collect::<Vec<_>>(), |t| {
+                    self.declared(Owner::Node(t), access)
+                })
+            }
             1 => (declaring[0].clone(), conf),
             // Types or constants sharing the name, all as near.
             k if k <= MAX_AMBIGUOUS => (
@@ -269,16 +312,11 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// The fields `access` refers to in the nearest supertypes declaring one.
-    fn inherited(&self, owners: &[Owner<'a>], access: Access<'a>) -> Targets {
+    /// The members `declared` finds in the nearest supertypes of `types` with one.
+    fn inherited(&self, types: &[usize], declared: impl Fn(usize) -> Vec<usize>) -> Targets {
         let mut seen: FastSet<usize> = FastSet::default();
-        let mut level: Vec<(usize, Confidence)> = owners
-            .iter()
-            .filter_map(|&o| match o {
-                Owner::Node(n) => Some((n, Confidence::Inferred)),
-                Owner::Constant(..) => None,
-            })
-            .collect();
+        let mut level: Vec<(usize, Confidence)> =
+            types.iter().map(|&t| (t, Confidence::Inferred)).collect();
         while !level.is_empty() {
             let mut above = Vec::new();
             for &(t, conf) in &level {
@@ -290,9 +328,9 @@ impl<'a> Builder<'a> {
             }
             let mut targets = NO_TARGET;
             for &(t, conf) in &above {
-                let fields = self.declared(Owner::Node(t), access);
-                if !fields.is_empty() {
-                    targets.0.extend(fields);
+                let members = declared(t);
+                if !members.is_empty() {
+                    targets.0.extend(members);
                     targets.1 = targets.1.max(conf);
                 }
             }
@@ -408,16 +446,21 @@ impl<'a> Builder<'a> {
             }
         }
         let path = u.qualifier.as_ref().map_or(&[][..], |q| &q.path);
-        let fields: Vec<usize> = by_type
+        let fields = by_type
             .into_iter()
-            .flat_map(|(t, fields)| self.likeliest(t, fields, path))
-            .collect();
-        // Declarations of one owner (the variants of a union type) are the same field.
-        let owners: FastSet<_> = fields.iter().map(|&f| self.graph.nodes[f].parent).collect();
+            .flat_map(|(t, fields)| self.likeliest(t, fields, path));
+        self.guessed(fields.collect())
+    }
+
+    /// `members`, one of which is meant: none if they have too many owners.
+    fn guessed(&self, members: Vec<usize>) -> Targets {
+        // Declarations of one owner (the variants of a union type) are the same member.
+        let nodes = &self.graph.nodes;
+        let owners: FastSet<_> = members.iter().map(|&m| nodes[m].parent).collect();
         match owners.len() {
             0 => NO_TARGET,
-            1 => (fields, Confidence::Inferred),
-            k if k <= MAX_AMBIGUOUS => (fields, Confidence::Ambiguous),
+            1 => (members, Confidence::Inferred),
+            k if k <= MAX_AMBIGUOUS => (members, Confidence::Ambiguous),
             _ => NO_TARGET,
         }
     }
@@ -437,6 +480,15 @@ impl<'a> Builder<'a> {
         if direct.is_empty() { nested } else { direct }
     }
 
+    /// The types `name` can be in `scope`: the nearest ones.
+    fn types_called(&self, fi: usize, scope: usize, name: &str) -> Vec<usize> {
+        let named = self
+            .visible_defs(fi, scope, name, SymKind::is_type)
+            .into_iter()
+            .map(|n| (n, self.def_distance(fi, name, n)));
+        nearest(named.collect()).0
+    }
+
     /// The types the code of `scope` names (see `scope_names`), sorted.
     fn types_in_scope(&self, fi: usize, scope: usize) -> Rc<Vec<usize>> {
         if let Some(types) = self.fields.types_in_scope.borrow().get(&(fi, scope)) {
@@ -448,11 +500,7 @@ impl<'a> Builder<'a> {
                 types.extend(self.type_around(scope).map(|(t, _)| t));
                 continue;
             }
-            let named = self
-                .visible_defs(fi, scope, name, SymKind::is_type)
-                .into_iter()
-                .map(|n| (n, self.def_distance(fi, name, n)));
-            types.extend(nearest(named.collect()).0);
+            types.extend(self.types_called(fi, scope, name));
         }
         types.sort_unstable();
         types.dedup();
