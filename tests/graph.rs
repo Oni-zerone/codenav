@@ -2007,6 +2007,61 @@ fn the_limit_leaves_every_test_file_in_the_answer() {
     }
 }
 
+/// The budget a cut answer suggests to see everything.
+fn suggested_budget(text: &str) -> usize {
+    let notice = text.lines().next().unwrap();
+    assert!(notice.starts_with("[!] TRUNCATED"), "{notice}");
+    let after = notice.split("token_budget=").nth(1).unwrap();
+    after.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn tests_for_too_long_for_the_budget_names_every_test_first() {
+    let repo = shared_module_repo("tests-summary");
+    let run = |budget: usize| {
+        let (ok, text) = tool_text_in(
+            &repo.0,
+            "tests_for",
+            json!({ "id": "src/units/units.ts", "limit": 62, "token_budget": budget }),
+        );
+        assert!(ok, "{text}");
+        text.trim_end().to_string()
+    };
+    let full = run(100_000);
+    assert!(!full.contains("tests_by_directory"), "{full}");
+
+    // Cut: every test file, direct first, then the detail that fits.
+    let cut = run(2000);
+    let names = format!(
+        "\ntests_by_directory:\n  direct: {{src/units: {}}}\n  indirect:\n    src/plan: {}\ndirect:\n",
+        test_names("u", 12),
+        test_names("p", 50)
+    );
+    assert!(cut.contains(&names), "{cut}");
+    assert!(cut.contains("test_files: 62"), "{cut}");
+    assert!(
+        cut.lines().next().unwrap().contains("; cut: indirect ("),
+        "{cut}"
+    );
+    assert!(cut.len() <= 2000 * 3, "{}", cut.len());
+
+    // The budget it suggests shows the whole answer, without the summary.
+    let suggested = suggested_budget(&cut);
+    assert_eq!(suggested, full.len().div_ceil(3));
+    assert_eq!(run(suggested), full);
+    // Around the threshold, 25% over the budget: whole just above, cut just below.
+    let threshold = (full.len() * 4).div_ceil(5 * 3);
+    assert_eq!(run(threshold + 1), full);
+    let below = run(threshold - 1);
+    assert!(below.contains(&names), "{below}");
+    assert_eq!(suggested_budget(&below), suggested);
+
+    // The smallest budget names the tests that fit, direct first.
+    let small = run(200);
+    assert!(small.len() <= 200 * 3, "{small}");
+    assert!(small.contains("u00.test.ts, u01.test.ts"), "{small}");
+}
+
 #[test]
 fn all_the_tests_of_an_impact_leave_its_direct_dependents_in() {
     // A module used directly by 54 files in 6 directories, each tested by 3 files there:

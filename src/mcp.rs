@@ -504,7 +504,7 @@ impl Server {
                     let view = summary.as_ref().unwrap_or(&v);
                     instead
                         .and_then(|(kept, views)| whole_instead(view, kept, &views, &notes, budget))
-                        .unwrap_or_else(|| fit_noted(view, &notes, budget, hint))
+                        .unwrap_or_else(|| fit_noted(view, &notes, text.len(), budget, hint))
                 }
             }
         })
@@ -791,13 +791,11 @@ impl Server {
                     Some(c) => parse_confidence(c)?,
                     None => Confidence::Inferred,
                 };
-                Ok(tests_for::tests_for(
-                    g,
-                    i,
-                    uint(a, "depth", 4)?.clamp(1, 8) as u32,
-                    uint(a, "limit", 50)?.max(1),
-                    min,
-                ))
+                let depth = uint(a, "depth", 4)?.clamp(1, 8) as u32;
+                let limit = uint(a, "limit", 50)?.max(1);
+                let tests = tests_for::find_tests(g, i, depth, min);
+                self.summary = Some(tests.summary(g, limit));
+                Ok(tests.full(g, limit))
             }
             "find_cycles" => {
                 let level = match opt_str(a, "level")?.unwrap_or("file") {
@@ -922,13 +920,11 @@ fn noted_lines(v: &Value, notes: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A tool's answer cut to `budget` by sections (`output::fit_sections`), with the
-/// `note:` line for `notes` as the first one, so it stays first under the notice.
-fn fit_noted(v: &Value, notes: &[String], budget: usize, hint: &str) -> String {
-    if notes.is_empty() {
-        return output::fit_value(v, budget, hint);
-    }
-    output::fit_sections("", &noted_sections(v, notes), budget, hint)
+/// A view of a tool's answer, itself `whole` bytes long, cut to `budget` by sections
+/// (`output::fit_view`), with the `note:` line for `notes` as the first one, so it stays
+/// first under the notice.
+fn fit_noted(v: &Value, notes: &[String], whole: usize, budget: usize, hint: &str) -> String {
+    output::fit_view("", &noted_sections(v, notes), Some(whole), budget, hint)
 }
 
 /// The first of `views` that `budget` shows whole, if it would cut the section `kept` of
@@ -1489,7 +1485,8 @@ mod tests {
         let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
         let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("line {i:04}")).collect() };
         let v = json!({ "target": "f", "direct": lines(30), "indirect": lines(200) });
-        let out = fit_noted(&v, &notes, 300, "narrow");
+        let whole = noted_lines(&v, &notes).join("\n");
+        let out = fit_noted(&v, &notes, whole.len(), 300, "narrow");
         let mut rows = out.lines();
         let notice = rows.next().unwrap();
         assert!(notice.starts_with("[!] TRUNCATED: showing "), "{notice}");
@@ -1504,15 +1501,19 @@ mod tests {
         );
         assert!(out.len() <= 300 * output::CHARS_PER_TOKEN, "{}", out.len());
         // The suggested budget shows everything, note and all.
-        let whole = noted_lines(&v, &notes).join("\n");
         let needed = whole.len().div_ceil(output::CHARS_PER_TOKEN);
         assert!(notice.contains(&format!("token_budget={needed} would show all")));
-        assert_eq!(fit_noted(&v, &notes, needed, "narrow"), whole);
+        let fits = fit_noted(&v, &notes, whole.len(), needed, "narrow");
+        assert_eq!(fits, whole);
         // Without notes, the answer is cut as any other value.
+        let plain = noted_lines(&v, &[]).join("\n").len();
         assert_eq!(
-            fit_noted(&v, &[], 300, "narrow"),
+            fit_noted(&v, &[], plain, 300, "narrow"),
             output::fit_value(&v, 300, "narrow")
         );
+        // A view of a longer answer: the budget suggested is the one of that answer.
+        let out = fit_noted(&v, &[], 30_000, 300, "narrow");
+        assert!(out.contains("token_budget=10000 would show all"), "{out}");
     }
 
     #[test]

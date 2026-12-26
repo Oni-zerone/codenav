@@ -199,6 +199,16 @@ impl TestsFor<'_> {
     /// The first `limit` test files with their detail, after the names of all of them when
     /// the limit leaves some out: the tests to run must be complete.
     pub(crate) fn full(&self, g: &Graph, limit: usize) -> Value {
+        self.answer(g, limit, self.tests.len() > limit)
+    }
+
+    /// For a text answer too long for its budget: the names of all the test files first,
+    /// then the detail, which is what gets cut.
+    pub(crate) fn summary(&self, g: &Graph, limit: usize) -> Value {
+        self.answer(g, limit, true)
+    }
+
+    fn answer(&self, g: &Graph, limit: usize, all_names: bool) -> Value {
         let total = self.tests.len();
         let mut out = json!({
             "target": query::summary(g, self.target),
@@ -211,6 +221,8 @@ impl TestsFor<'_> {
                  details all",
                 total - limit
             ));
+        }
+        if all_names {
             out["tests_by_directory"] = self.by_directory();
         }
         let (direct, indirect): (Vec<&TestFile>, Vec<&TestFile>) =

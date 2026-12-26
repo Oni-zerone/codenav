@@ -142,13 +142,26 @@ pub struct Section {
 /// When it has to be cut, trailing sections are dropped whole and named in the notice
 /// (`; cut: a, b`), instead of stopping wherever the budget runs out. The first section
 /// that does not fit is cut line by line only if what comes before it takes less than
-/// three quarters of the room (or it is `ALL_TESTS`), and the notice says how many of its
-/// lines were kept.
+/// three quarters of the room (or it is `ALL_TESTS`, whose long lines end after the last
+/// name that fits), and the notice says how many of its lines were kept.
 ///
 /// A section that writes nothing (no lines, or a single empty one) is neither counted nor
 /// named as cut. A cut output stays within the budget as long as the notice alone does:
 /// the header is clipped further when it would not leave room for the notice.
 pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hint: &str) -> String {
+    fit_view(header, sections, None, token_budget, hint)
+}
+
+/// `fit_sections` for the sections of a view written in place of a `whole` answer, given
+/// its length in bytes: the notice suggests the budget that shows that one, whatever the
+/// length of the view.
+pub(crate) fn fit_view(
+    header: &str,
+    sections: &[Section],
+    whole: Option<usize>,
+    token_budget: usize,
+    hint: &str,
+) -> String {
     let header = clip(header, HEADER_MAX);
     let (sections, rendered): (Vec<&Section>, Vec<String>) = sections
         .iter()
@@ -162,8 +175,9 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
 
     let limit = token_budget.saturating_mul(CHARS_PER_TOKEN);
     let total: usize = sections.iter().map(|s| s.lines.len()).sum();
+    let whole = whole.unwrap_or(all.len());
     // The notice and the newline after it.
-    let longest = longest_sections_notice(total, all.len(), token_budget, hint);
+    let longest = longest_sections_notice(total, whole, token_budget, hint);
     let reserve = NOTICE_RESERVE.max(longest + 1);
     let header = clip_or_drop(&header, limit.saturating_sub(reserve + 1));
     let prefix = if header.is_empty() {
@@ -185,19 +199,28 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
 
     let mut cut: Vec<String> = Vec::new();
     if let Some(s) = sections.get(kept) {
-        let lines = if s.name == ALL_TESTS || cuts_by_line(body.len(), room) {
-            s.lines
+        let names = s.name == ALL_TESTS;
+        let (mut lines, mut part) = (0, false);
+        if names || cuts_by_line(body.len(), room) {
+            lines = s
+                .lines
                 .iter()
                 .take_while(|l| push_within(&mut body, l, room))
-                .count()
-        } else {
-            0
-        };
+                .count();
+        }
+        if names {
+            part = s
+                .lines
+                .get(lines)
+                .and_then(|l| first_files(l, room.saturating_sub(body.len() + 1)))
+                .is_some_and(|l| push_within(&mut body, &l, room));
+        }
         shown += lines;
         let name = clip(&s.name, SECTION_NAME_MAX);
-        cut.push(match lines {
-            0 => name,
-            n => format!("{name} ({n} of {} lines kept)", s.lines.len()),
+        cut.push(match (lines, part) {
+            (0, false) => name,
+            (0, true) => format!("{name} (partly kept)"),
+            (n, _) => format!("{name} ({n} of {} lines kept)", s.lines.len()),
         });
         let dropped = &sections[kept + 1..];
         cut.extend(dropped.iter().map(|s| clip(&s.name, SECTION_NAME_MAX)));
@@ -205,7 +228,7 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
 
     let shown = format!("{shown} of {total} lines");
     let cut = format!("; cut: {}", clip(&name_list(&cut), CUT_NAMES_MAX));
-    let notice = truncation_notice(&shown, &cut, all.len(), token_budget, hint);
+    let notice = truncation_notice(&shown, &cut, whole, token_budget, hint);
     join(&header, Some(&notice), "\n", &[body])
 }
 
@@ -228,6 +251,31 @@ pub(crate) fn keeps_whole(sections: &[Section], name: &str, token_budget: usize)
 /// `room` the sections before it take: only below `PARTIAL_BELOW_QUARTERS` of it.
 fn cuts_by_line(used: usize, room: usize) -> bool {
     (used as u128) * 4 < (room as u128) * PARTIAL_BELOW_QUARTERS
+}
+
+/// The files of a long line (`dir: a.ts, b.ts, …`) that fit within `max` bytes, with the
+/// mark of the cut: one line can name every test file of a directory, too many to lose
+/// together. `None` for a line of ordinary length, or when no name fits.
+fn first_files(line: &str, max: usize) -> Option<String> {
+    const MARK: &str = ", …";
+    if line.len() <= INLINE_MAX {
+        return None;
+    }
+    let mut end = max.checked_sub(MARK.len())?.min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let names = line.find(": ")? + 2;
+    // A name that ends exactly there is whole.
+    let mut kept = line.get(names..end)?;
+    if !line[end..].starts_with(", ") {
+        kept = kept.rsplit_once(", ")?.0;
+    }
+    // A name can hold the separator: what has no extension is the first half of one.
+    while !kept.rsplit(", ").next()?.contains('.') {
+        kept = kept.rsplit_once(", ")?.0;
+    }
+    Some(format!("{}{kept}{MARK}", &line[..names]))
 }
 
 /// The length of the longest notice `fit_sections` can write for an output of `total`
@@ -756,6 +804,62 @@ mod tests {
         let out = fit_sections("", &parts, 500, "narrow");
         assert!(out.contains("; cut: second. "), "{out}");
         assert!(out.ends_with("first line 0059"), "{out}");
+    }
+
+    #[test]
+    fn a_long_line_of_tests_is_cut_after_the_last_name_that_fits() {
+        let names: Vec<String> = (0..300).map(|i| format!("t{i:03}.ts")).collect();
+        let named = |name: &str| Section {
+            name: name.into(),
+            lines: vec!["tests:".into(), format!("  lib: {}", names.join(", "))],
+        };
+        let tests = named(ALL_TESTS);
+        let out = fit_sections("", &[tests.clone(), section("detail", 9)], 300, "narrow");
+        assert!(!over(&out, 300), "{}", out.len());
+        assert!(
+            out.contains("; cut: tests_by_directory (1 of 2 lines kept), detail. "),
+            "{out}"
+        );
+        let last = out.lines().last().unwrap();
+        assert!(last.starts_with("  lib: t000.ts, t001.ts, "), "{out}");
+        assert!(last.ends_with(".ts, …") && last.len() > 400, "{out}");
+
+        // The only line of its section.
+        let alone = Section {
+            name: ALL_TESTS.into(),
+            lines: tests.lines[1..].to_vec(),
+        };
+        let out = fit_sections("", &[alone], 300, "narrow");
+        assert!(
+            out.contains("; cut: tests_by_directory (partly kept). "),
+            "{out}"
+        );
+
+        // It takes the room left, however little; any other section keeps whole lines.
+        let out = fit_sections("", &[section("first", 60), tests], 500, "narrow");
+        assert!(out.ends_with(".ts, …"), "{out}");
+        let out = fit_sections("", &[named("notes")], 300, "narrow");
+        assert!(out.ends_with("\ntests:"), "{out}");
+
+        // Exact ends, characters of several bytes, and lines left alone.
+        let line = format!("d: {}", names[..30].join(", "));
+        let cut_at = |bytes: usize| first_files(&line, bytes + ", …".len());
+        assert_eq!(cut_at(10).unwrap(), "d: t000.ts, …");
+        assert_eq!(cut_at(18).unwrap(), "d: t000.ts, …");
+        assert_eq!(cut_at(19).unwrap(), "d: t000.ts, t001.ts, …");
+        assert_eq!(cut_at(9), None);
+        assert_eq!(first_files(&line, 2), None);
+        let wide = format!("d: {}", vec!["漢字.ts"; 60].join(", "));
+        for max in 0..60 {
+            assert!(first_files(&wide, max).is_none_or(|s| s.len() <= max));
+        }
+        assert_eq!(first_files("d: a.ts, b.ts", 11), None);
+        // Half a name with a comma in it is not taken for a file.
+        let commas = format!("d: a.ts, one, two.ts, {}", names[..30].join(", "));
+        assert_eq!(first_files(&commas, 20).unwrap(), "d: a.ts, …");
+        assert_eq!(first_files(&commas, 25).unwrap(), "d: a.ts, one, two.ts, …");
+        let first = format!("d: one, two.ts, {}", names[..30].join(", "));
+        assert_eq!(first_files(&first, 15), None);
     }
 
     #[test]
