@@ -45,7 +45,8 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - JS/TS respect module scope: a symbol from another file is a candidate only if it is top-level
   and exported (`export`, `export { … }`, `export default`) and, for a bare name (`f()`,
   `new C()`, `x: T`), if it is imported: from its file, through barrel files passing that name on
-  (`export { f } from`, `export * from`, an import exported again), or with
+  (`export { f } from`, `export * from`, an import exported again) and under the name given by an
+  alias (`import { f as g }`, `export { f as g }`) or a default import, or with
   `import { f } from '…'` from a source the resolver cannot map to a file (an external package, a
   tsconfig alias; the edge stays `inferred`, also when a barrel is what imports from there). Members of classes and
   namespaces are reachable through an instance or a qualifier, even when the class is not
@@ -406,11 +407,11 @@ import resolution in `indexer.rs`.
 - Fields have nodes and `reads`/`writes` edges in TypeScript/JavaScript, Python and Rust, not in
   Go or Swift; not for Python attributes only set in methods (`self.x = …` in `__init__`), Rust enum
   variants and inline parameter types.
-- Some uses of a field get no edge: constants imported with an alias (`import { SHEETS as S }`) or
-  reached through a module (`module.SHEETS.x`), `cls.x` in Python, JSX attributes
-  (`<Card title="…">` does not write `Props.title`), and values whose type the code around does
-  not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only those in
-  files that reference the owner, which these often do not.
+- Some uses of a field get no edge: constants reached through a module (`module.SHEETS.x`) or, in
+  Python and Rust, imported with an alias (`import SHEETS as S`), `cls.x` in Python, JSX
+  attributes (`<Card title="…">` does not write `Props.title`), and values whose type the code
+  around does not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only
+  those in files that reference the owner, which these often do not.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.

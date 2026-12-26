@@ -67,7 +67,7 @@ const JSON_FORMAT_VERSION: u32 = 3;
 /// 5: JS/TS runtime globals (`localStorage`, `fetch`…) are nodes with edges to them.
 /// 6: fields and constant keys are nodes, with `reads` and `writes` edges to them.
 /// 7: calls without a receiver never go to methods (except in Swift);
-///    names imported through JS/TS barrels are followed one by one;
+///    names imported through JS/TS barrels or with an alias are followed one by one;
 ///    Rust `name!(…)` only goes to macros;
 ///    the signature of a JS/TS function ends where its body starts.
 pub const ANALYSIS_VERSION: u32 = 7;

@@ -128,7 +128,7 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
     whose field it is, when known. For a common name (`id`, `status`) start with `of`.
   - Before renaming or removing a field, check the `unattributed` uses with `read_code`, then call
     again without `of` and check the uses with no `of`: only there are those in other files through
-    an import alias, `module.SHEETS.x`, a JSX attribute or a value of unknown type.
+    a Python or Rust import alias, `module.SHEETS.x`, a JSX attribute or a value of unknown type.
   - `impact_analysis` on the field's id instead tells what breaks: also who calls the code using it.
 
   `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;

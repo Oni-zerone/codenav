@@ -6,6 +6,9 @@ use tree_sitter::{Node, Tree};
 /// The name a module's default export has for those importing it.
 pub(crate) const DEFAULT: &str = "default";
 
+/// The name of a module as a whole: `* as ns`.
+pub(crate) const NAMESPACE: &str = "*";
+
 /// The `import` and `export` statements of a file, by name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JsModule {
@@ -15,7 +18,8 @@ pub(crate) struct JsModule {
     pub(crate) stars: Vec<String>,
 }
 
-/// `import { name as local } from 'path'`; the name of `import local from` is `DEFAULT`.
+/// `import { name as local } from 'path'`; the name of `import local from` is `DEFAULT`, the
+/// one of `import * as local` is `NAMESPACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImportedName {
     pub local: String,
@@ -32,10 +36,10 @@ pub(crate) struct Export {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExportSource {
-    /// Something with this name in the module: declared there, imported, or the namespace
-    /// of an `export * as name`. `None`: an expression (`export default memo(Card)`).
+    /// Something with this name in the module: declared there or imported. `None`: an
+    /// expression (`export default memo(Card)`).
     Own(Option<String>),
-    /// `export { name } from 'path'`.
+    /// `export { name } from 'path'`; of `export * as` it is `NAMESPACE`.
     From { name: String, path: String },
 }
 
@@ -71,6 +75,10 @@ impl JsModule {
         if let Some(local) = child(clause, "identifier") {
             bind(local, DEFAULT.to_string());
         }
+        let namespace = child(clause, "namespace_import");
+        if let Some(local) = namespace.and_then(|n| child(n, "identifier")) {
+            bind(local, NAMESPACE.to_string());
+        }
         let Some(names) = child(clause, "named_imports") else {
             return;
         };
@@ -99,8 +107,13 @@ impl JsModule {
                 self.export(text(exported, source), from);
             }
         } else if let Some(namespace) = child(statement, "namespace_export") {
-            if let Some(name) = namespace.named_child(0) {
-                self.export_own(text(name, source));
+            if let (Some(name), Some(path)) = (namespace.named_child(0), path) {
+                let name_there = NAMESPACE.to_string();
+                let from = ExportSource::From {
+                    name: name_there,
+                    path,
+                };
+                self.export(text(name, source), from);
             }
         } else if let Some(path) = path {
             self.stars.push(path);
@@ -228,7 +241,7 @@ mod tests {
                 "T = T of ./x",
                 "U = U of ./u",
                 "s = a name of ./x",
-                "ns = ns",
+                "ns = * of ./z",
             ]
         );
         assert_eq!(module(source).stars, ["./y", "./v"]);
@@ -280,7 +293,8 @@ mod tests {
                 "def = default of ./x",
                 "a = a of ./x",
                 "c = b of ./x",
-                "U = T of ./x"
+                "U = T of ./x",
+                "ns = * of ./y",
             ]
         );
     }

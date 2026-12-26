@@ -2,11 +2,12 @@
 //! that pass them on (barrels: `export { a } from`, `export * from`, or an import exported
 //! again).
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::{Builder, FastMap, FastSet, Target};
-use crate::extract::IndexFacts;
-use crate::js_modules::{DEFAULT, ExportSource, ImportedName};
+use crate::extract::{IndexFacts, Ref, RefKind};
+use crate::js_modules::{DEFAULT, ExportSource, ImportedName, NAMESPACE};
 use crate::lang::Lang;
 
 /// The places an imported name may come from: usually one, none when nothing exports it.
@@ -16,7 +17,8 @@ struct Origin<'a> {
     /// The file (node) declaring it; `None` when it is not in the repository, or its path
     /// leads nowhere we can tell.
     file: Option<usize>,
-    /// The name it has there; `None` for a default export that does not tell one.
+    /// The name it has there, `NAMESPACE` for that file as a whole; `None` for a default
+    /// export that does not tell one: it is taken to be the one the importing file gives it.
     name: Option<&'a str>,
 }
 
@@ -29,20 +31,32 @@ impl<'a> Origin<'a> {
     }
 }
 
+/// `local` is the name the importing file gives it.
 impl Origins<'_> {
     /// Whether `file` declares it, as `name`.
-    pub(super) fn are_in(&self, file: usize, name: &str) -> bool {
-        self.has(Some(file), name)
+    pub(super) fn are_in(&self, file: usize, name: &str, local: &str) -> bool {
+        self.has(Some(file), name, local)
     }
 
-    /// Whether it comes from a source that is no file we know, where it is called `name`.
-    pub(super) fn are_outside(&self, name: &str) -> bool {
-        self.has(None, name)
+    /// Whether what `file` calls `name` may be it: declared there, or coming from a source
+    /// that is no file we know, where it has that name.
+    pub(super) fn may_be(&self, file: usize, name: &str, local: &str) -> bool {
+        self.are_in(file, name, local) || self.has(None, name, local)
     }
 
-    fn has(&self, file: Option<usize>, name: &str) -> bool {
+    /// Whether `file` declares it, whatever its name.
+    fn include_file(&self, file: usize) -> bool {
+        self.0.iter().any(|o| o.file == Some(file))
+    }
+
+    /// The names it has where it is declared.
+    pub(super) fn names<'s>(&'s self, local: &'s str) -> impl Iterator<Item = &'s str> {
+        self.0.iter().map(move |o| o.name.unwrap_or(local))
+    }
+
+    fn has(&self, file: Option<usize>, name: &str, local: &str) -> bool {
         let mut origins = self.0.iter();
-        origins.any(|o| o.file == file && o.name.is_none_or(|n| n == name))
+        origins.any(|o| o.file == file && o.name.unwrap_or(local) == name)
     }
 }
 
@@ -84,6 +98,9 @@ impl<'a> Module<'a> {
     /// Where to look for the export `name`. As in ES modules, what a file exports by name
     /// hides what its `export *` pass on, and those never pass the default export on.
     fn steps(&self, name: &'a str) -> Vec<Step<'a>> {
+        if name == NAMESPACE {
+            return vec![Step::Declared(Some(name))];
+        }
         if !self.facts.has_exports {
             // CommonJS or a script: the facts do not tell what it exports.
             return vec![Step::Declared(known_name(name))];
@@ -126,7 +143,9 @@ impl<'a> Builder<'a> {
         let mut origins = Vec::with_capacity(self.facts.len());
         for f in self.facts {
             let mut of_file = FastMap::default();
-            for import in &f.js_module.imports {
+            // The file of `import * as ns` is the one its import edge goes to.
+            let imports = f.js_module.imports.iter();
+            for import in imports.filter(|i| i.name != NAMESPACE) {
                 let found = match self.imported_file(f, &import.path) {
                     Some(file) => Rc::clone(
                         known
@@ -140,6 +159,120 @@ impl<'a> Builder<'a> {
             origins.push(of_file);
         }
         self.origins = origins;
+    }
+
+    /// Where the import `name` of file `fi` is declared, when it has another name there:
+    /// one imported with an alias, renamed by a barrel, a default export.
+    pub(super) fn renamed(&self, fi: usize, name: &str) -> Option<&Origins<'a>> {
+        let origins = self.origins[fi].get(name)?;
+        let is_renamed = origins.names(name).any(|n| n != name);
+        is_renamed.then_some(&**origins)
+    }
+
+    /// The definitions `name` may mean in file `fi`, going by names: those called so or,
+    /// for a renamed import, those of the file itself and what it stands for.
+    pub(super) fn defs_named(&self, fi: usize, name: &str) -> Cow<'_, [usize]> {
+        let called = |name: &str| self.names.get(name).map_or(&[][..], Vec::as_slice);
+        let Some(origins) = self.renamed(fi, name) else {
+            return Cow::Borrowed(called(name));
+        };
+        let file = self.file_nodes[fi];
+        let own = called(name).iter().filter(|&&n| self.node_file[n] == file);
+        let mut defs: Vec<usize> = own.copied().collect();
+        for original in origins.names(name) {
+            defs.extend(
+                called(original)
+                    .iter()
+                    .filter(|&&n| match self.node_file[n] {
+                        f if f == file => origins.are_in(f, original, name),
+                        f => origins.may_be(f, original, name),
+                    }),
+            );
+        }
+        defs.sort_unstable();
+        defs.dedup();
+        Cow::Owned(defs)
+    }
+
+    /// `defs_named` for the reference `r`: a member (`x.f()`) or a local binding with the
+    /// name of a renamed import is not that import.
+    pub(super) fn defs_meant(&self, fi: usize, r: &Ref) -> Cow<'_, [usize]> {
+        if r.qualifier.is_some() {
+            return Cow::Borrowed(self.names.get(&r.name).map_or(&[][..], Vec::as_slice));
+        }
+        let mut defs = self.defs_named(fi, &r.name);
+        if is_shadowed(r)
+            && let Cow::Owned(defs) = &mut defs
+        {
+            defs.retain(|&n| self.node_file[n] == self.file_nodes[fi]);
+        }
+        defs
+    }
+
+    /// Whether `name`, the one of `r` or its qualifier, is that of a type in file `fi`.
+    pub(super) fn names_a_type(&self, fi: usize, r: &Ref, name: &str) -> bool {
+        match self.renamed(fi, name) {
+            Some(_) if is_shadowed(r) => false,
+            Some(origins) => origins.names(name).any(|n| self.type_names.contains(n)),
+            None => self.type_names.contains(name),
+        }
+    }
+
+    /// Those of `candidates` that are members of the import `name` with these `origins`.
+    /// `members_of` gives those of a type or module, by its name.
+    pub(super) fn members_of_import(
+        &self,
+        name: &str,
+        origins: &Origins,
+        candidates: &[usize],
+        members_of: impl Fn(&str) -> Vec<usize>,
+    ) -> Vec<usize> {
+        let of_module = |&n: &usize| {
+            let file = self.node_file[n];
+            self.graph.nodes[n].parent == Some(file) && origins.are_in(file, NAMESPACE, name)
+        };
+        let mut members: Vec<usize> = candidates.iter().copied().filter(of_module).collect();
+        if !members.is_empty() {
+            return members;
+        }
+        // The name given here may be that of the module it is from, or a type of its own.
+        // Of any module when we cannot tell what it is: a namespace passing names on.
+        members = members_of(name);
+        if self.are_defined(origins, name) {
+            members.retain(|&n| origins.include_file(self.node_file[n]));
+        }
+        members.extend(origins.names(name).flat_map(members_of));
+        members.sort_unstable();
+        members.dedup();
+        members
+    }
+
+    /// Whether the import `name` with these `origins` only stands for symbols of the graph.
+    fn are_defined(&self, origins: &Origins, name: &str) -> bool {
+        origins.0.iter().all(|o| {
+            let defs = self.names.get(o.name.unwrap_or(name));
+            let mut defs = defs.into_iter().flatten();
+            defs.any(|&n| Some(self.node_file[n]) == o.file)
+        })
+    }
+
+    /// Whether file `fi` imports what `file` calls `original` from that file itself, under
+    /// the alias `name`.
+    pub(super) fn imports_alias_from(
+        &self,
+        fi: usize,
+        name: &str,
+        file: usize,
+        original: &str,
+    ) -> bool {
+        let f = self.facts[fi];
+        let mut imports = f.js_module.imports.iter();
+        imports.any(|i| {
+            i.local == name
+                && i.name == original
+                && name != original
+                && self.imported_file(f, &i.path) == Some(file)
+        })
     }
 
     /// The repository file that `path` is in an import of the JS/TS file `f`.
@@ -187,6 +320,12 @@ impl<'a> Builder<'a> {
         }
         Rc::new(Origins(found))
     }
+}
+
+/// Whether the name `r` starts with is that of a parameter or variable around it. A type
+/// is never one.
+fn is_shadowed(r: &Ref) -> bool {
+    r.local_root && r.kind != RefKind::TypeRef
 }
 
 /// The name of what a file or package exports as `name`, as far as that tells it: a default

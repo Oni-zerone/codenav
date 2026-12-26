@@ -6,6 +6,7 @@
 //! directory, then a small set of global candidates. Each edge records how sure the
 //! match is (`Confidence`): exact, inferred by proximity, or ambiguous.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1069,10 +1070,8 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         let root = path.first().copied().unwrap_or(global);
-        let f = self.facts[fi];
         let file_node = self.file_nodes[fi];
-        let shadowed = f.import_bindings.iter().any(|(name, _)| name == root)
-            || f.imports.iter().any(|i| i.names.iter().any(|n| n == root))
+        let shadowed = self.origins[fi].contains_key(root)
             || self.names.get(root).is_some_and(|defs| {
                 defs.iter()
                     .any(|&d| self.graph.nodes[d].parent == Some(file_node))
@@ -1491,7 +1490,7 @@ impl<'a> Builder<'a> {
                 let names = std::iter::once(&r.name).chain(&r.qualifier);
                 v.extend(
                     names
-                        .filter(|n| self.type_names.contains(n.as_str()))
+                        .filter(|n| self.names_a_type(fi, r, n))
                         .map(|n| (r.byte, n.as_str())),
                 );
             }
@@ -1596,9 +1595,10 @@ impl<'a> Builder<'a> {
                     self.add_edge(scope, target, kind, r.line, Confidence::Exact, Some(fi));
                 }
                 // Most identifiers name nothing in the repo: skip them before the scope scan.
-                let Some(named) = self.names.get(&r.name) else {
+                let named = self.defs_meant(fi, r);
+                if named.is_empty() {
                     continue;
-                };
+                }
                 if r.kind == RefKind::Value
                     && !named
                         .iter()
@@ -1618,7 +1618,7 @@ impl<'a> Builder<'a> {
                     RefKind::TypeRef => (EdgeKind::References, SymKind::is_type),
                     RefKind::Value => (EdgeKind::References, |k| k == SymKind::Constant),
                 };
-                let (targets, conf) = self.pick_targets(fi, scope, r, accept);
+                let (targets, conf) = self.pick_targets(fi, scope, r, named, accept);
                 for t in targets {
                     if t == scope && kind != EdgeKind::Calls {
                         continue;
@@ -1683,19 +1683,27 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Definitions a reference may point to, and how sure the match is.
-    fn pick_targets(
+    /// The definitions among `named` that the reference `r` in `scope` can target, before
+    /// looking at its qualifier. `named` is borrowed when it depends on its name alone.
+    fn candidates_for(
         &self,
         fi: usize,
         scope: usize,
         r: &'a extract::Ref,
+        named: Cow<[usize]>,
         accept: fn(SymKind) -> bool,
-    ) -> (Vec<usize>, Confidence) {
-        let none = (vec![], Confidence::Ambiguous);
-        let family = self.facts[fi].lang.family();
+    ) -> Vec<usize> {
         let family_id = self.facts[fi].lang.family_id();
-        let Some(all) = self.names.get(&r.name) else {
-            return none;
+        let is_js = family_id == Lang::JavaScript.family_id();
+        let is_kind = |n: usize| {
+            accept(self.graph.nodes[n].kind) && self.lang_of_node[n].family_id() == family_id
+        };
+        let all = match named {
+            Cow::Borrowed(all) => all,
+            Cow::Owned(mut meant) => {
+                meant.retain(|&n| is_kind(n) && self.js_visible(fi, scope, n, &r.name, true));
+                return meant;
+            }
         };
         // The same for every reference with that name, kind and language: computed once.
         let ref_kind = match r.kind {
@@ -1705,20 +1713,18 @@ impl<'a> Builder<'a> {
             RefKind::TypeRef => 2,
             RefKind::Value => 3,
         };
-        let is_js = family == Lang::JavaScript.family();
         let mut cache = self.candidates.borrow_mut();
         let all = cache
             .entry((r.name.as_str(), family_id, ref_kind))
             .or_insert_with(|| {
                 all.iter()
                     .copied()
-                    .filter(|&n| accept(self.graph.nodes[n].kind))
-                    .filter(|&n| self.lang_of_node[n].family_id() == family_id)
+                    .filter(|&n| is_kind(n))
                     .map(|n| (n, is_js && self.js_visible_qualified_elsewhere(n)))
                     .collect()
             });
         let file_node = self.file_nodes[fi];
-        let mut cands: Vec<usize> = if !is_js {
+        if !is_js {
             all.iter().map(|&(n, _)| n).collect()
         } else if r.qualifier.is_some() {
             // Only same-file candidates depend on where the reference is.
@@ -1737,8 +1743,23 @@ impl<'a> Builder<'a> {
                 .map(|&(n, _)| n)
                 .filter(|&n| self.js_visible(fi, scope, n, &r.name, true))
                 .collect()
-        };
-        drop(cache);
+        }
+    }
+
+    /// Definitions a reference may point to, among those its name may mean (`defs_meant`),
+    /// and how sure the match is.
+    fn pick_targets(
+        &self,
+        fi: usize,
+        scope: usize,
+        r: &'a extract::Ref,
+        named: Cow<[usize]>,
+        accept: fn(SymKind) -> bool,
+    ) -> (Vec<usize>, Confidence) {
+        let none = (vec![], Confidence::Ambiguous);
+        let is_js = self.facts[fi].lang.family() == Lang::JavaScript.family();
+        let file_node = self.file_nodes[fi];
+        let mut cands = self.candidates_for(fi, scope, r, named, accept);
         if r.kind == RefKind::Call && r.qualifier.is_none() {
             cands.retain(|&n| self.bare_call_reaches(scope, n));
         }
@@ -1772,20 +1793,23 @@ impl<'a> Builder<'a> {
                     !path.contains(['.', ':', '(', '[', '-'])
                         || self.facts[fi].imports.iter().any(|i| i.path == path),
                 );
-                let q_ids = (
-                    self.parent_name_ids.get(q).copied(),
-                    self.stem_ids.get(q).copied(),
-                    self.dirname_ids.get(q).copied(),
-                );
                 // No parent, file or directory has that name: nothing to compare.
-                let matched: Vec<usize> = if q_ids == (None, None, None) {
-                    Vec::new()
-                } else {
-                    cands
-                        .iter()
-                        .copied()
-                        .filter(|&n| self.qualifier_matches(n, module_like, q_ids))
-                        .collect()
+                let matching = |q: &str| -> Vec<usize> {
+                    let q_ids = (
+                        self.parent_name_ids.get(q).copied(),
+                        self.stem_ids.get(q).copied(),
+                        self.dirname_ids.get(q).copied(),
+                    );
+                    if q_ids == (None, None, None) {
+                        return Vec::new();
+                    }
+                    let matches = |&n: &usize| self.qualifier_matches(n, module_like, q_ids);
+                    cands.iter().copied().filter(matches).collect()
+                };
+                let is_import = path == q && !r.local_root;
+                let matched = match self.renamed(fi, q).filter(|_| is_import) {
+                    Some(origins) => self.members_of_import(q, origins, &cands, matching),
+                    None => matching(q),
                 };
                 if !matched.is_empty() {
                     cands = matched;
@@ -1816,9 +1840,7 @@ impl<'a> Builder<'a> {
                 let mut types: Vec<usize> = self
                     .scope_names(fi, scope)
                     .into_iter()
-                    .filter_map(|name| self.names.get(name))
-                    .flatten()
-                    .copied()
+                    .flat_map(|name| self.defs_named(fi, name).into_owned())
                     .filter(|&t| self.graph.nodes[t].kind.is_type())
                     .collect();
                 types.sort_unstable();
@@ -1858,7 +1880,7 @@ impl<'a> Builder<'a> {
         let tiers: Vec<u8> = cands
             .iter()
             .map(|&n| match origins.flatten() {
-                Some(origins) => self.tier_of_import(file_node, origins, n),
+                Some(origins) => self.tier_of_import(file_node, origins, n, &r.name),
                 None => self.tier_of(file_node, n),
             })
             .collect();
@@ -1906,13 +1928,19 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `tier_of` for a name with these `origins`, where only a file declaring it counts as
-    /// imported: the others a barrel passes on do not.
-    fn tier_of_import(&self, file_node: usize, origins: &origins::Origins, n: usize) -> u8 {
+    /// `tier_of` for a `name` with these `origins`, where only a file declaring it counts
+    /// as imported: the others a barrel passes on do not.
+    fn tier_of_import(
+        &self,
+        file_node: usize,
+        origins: &origins::Origins,
+        n: usize,
+        name: &str,
+    ) -> u8 {
         let file = self.node_file[n];
         if file == file_node {
             0
-        } else if origins.are_in(file, &self.graph.nodes[n].name) {
+        } else if origins.are_in(file, &self.graph.nodes[n].name, name) {
             1
         } else {
             self.tier_by_place(file_node, n)
@@ -1997,7 +2025,7 @@ impl<'a> Builder<'a> {
             && parent_kind == SymKind::File
             && (is_script || !self.hidden.contains(&n))
             && match self.origins[fi].get(name) {
-                Some(origins) => origins.are_in(file, name) || origins.are_outside(name),
+                Some(origins) => origins.may_be(file, &nodes[n].name, name),
                 None => is_script || self.imports_file[file],
             }
     }
@@ -2401,6 +2429,37 @@ pub(crate) mod tests {
             let calls = full.edges.iter().filter(|e| e.kind == EdgeKind::Calls);
             let calls: Vec<_> = calls.map(|e| full.nodes[e.to].id.as_str()).collect();
             assert_eq!(calls, called, "{barrel}");
+        }
+    }
+
+    #[test]
+    fn incremental_index_follows_an_alias_changed_alone() {
+        let repo = TempRepo::new(
+            "incremental-alias",
+            &[
+                (
+                    "a.ts",
+                    "export function one() {}\nexport function two() {}\n",
+                ),
+                ("user.ts", ""),
+            ],
+        );
+        let mut cache = FactsCache::default();
+        for (alias, called) in [
+            ("one as go", vec!["a.ts::one"]),
+            ("two as go", vec!["a.ts::two"]),
+            ("two as no", vec![]),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            let user = format!("import {{ {alias} }} from './a';\nexport const f = () => go();\n");
+            fs::write(repo.0.join("user.ts"), user).unwrap();
+            let opts = IndexOptions::default();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{alias}");
+            let calls = full.edges.iter().filter(|e| e.kind == EdgeKind::Calls);
+            let calls: Vec<_> = calls.map(|e| full.nodes[e.to].id.as_str()).collect();
+            assert_eq!(calls, called, "{alias}");
         }
     }
 

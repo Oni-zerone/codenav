@@ -1009,7 +1009,7 @@ fn calls_through_a_barrel_follow_the_name() {
     let cases: &[(&str, &[&str])] = &[
         (
             "export { modern as conf } from './new'; export { helper } from './legacy';\n",
-            &[],
+            &["src/new.ts::modern [2] exact"],
         ),
         (
             "export function conf() {}\nexport { helper } from './legacy';\n",
@@ -1114,9 +1114,231 @@ fn an_import_with_an_alias_is_not_another_function_with_that_name() {
             ),
         ],
     );
-    assert_eq!(calls_of(&repo, "alias.ts::f"), [""; 0]);
+    assert_eq!(calls_of(&repo, "alias.ts::f"), ["a.ts::helper [2] exact"]);
     assert_eq!(calls_of(&repo, "back.ts::f"), ["a.ts::conf [2] exact"]);
     assert_eq!(calls_of(&repo, "ext.ts::f"), ["a.ts::conf [3] inferred"]);
+}
+
+#[test]
+fn a_name_imported_under_an_alias_is_followed() {
+    let base = [
+        (
+            "a.ts",
+            "export function run() { return 1; }\nexport default function start() {}\n\
+             export class Store {\n  static open() {}\n  get() {}\n}\n",
+        ),
+        (
+            "b.ts",
+            "export function run() { return 2; }\nexport class Store { static open() {} }\n",
+        ),
+        // Has the names the aliases below give.
+        (
+            "names.ts",
+            "export function runA() {}\nexport class S { static open() {} }\nexport function begin() {}\n",
+        ),
+        (
+            "index.ts",
+            "export { run as go, Store as Shop, default as boot } from './a';\n",
+        ),
+    ];
+    for (what, user, calls) in [
+        (
+            "with the original name imported from elsewhere",
+            "import { run as runA } from './a';\nimport { run } from './b';\n\
+             export function f() { return runA() + run(); }\n",
+            vec!["a.ts::run [3] exact", "b.ts::run [3] exact"],
+        ),
+        (
+            "alone",
+            "import { run as runA } from './a';\nexport function f() { runA(); }\n",
+            vec!["a.ts::run [2] exact"],
+        ),
+        (
+            "with a function of the file called as the original",
+            "import { run as runA } from './a';\nfunction run() { return runA(); }\n\
+             export function f() { runA(); }\n",
+            vec!["a.ts::run [3] exact"],
+        ),
+        (
+            "through a barrel that renames too",
+            "import { go as runA, boot as begin } from './index';\n\
+             export function f() { runA(); begin(); }\n",
+            vec!["a.ts::run [2] exact", "a.ts::start [2] exact"],
+        ),
+        (
+            "renamed by the barrel alone",
+            "import { go } from './index';\nexport function f() { go(); }\n",
+            vec!["a.ts::run [2] exact"],
+        ),
+        (
+            "of a default export",
+            "import { default as begin } from './a';\nexport function f() { begin(); }\n",
+            vec!["a.ts::start [2] exact"],
+        ),
+        (
+            "a default import with a name of its own",
+            "import begin from './a';\nexport function f() { begin(); }\n",
+            vec!["a.ts::start [2] exact"],
+        ),
+        (
+            "hidden by a parameter",
+            "import { run as runA } from './a';\nexport function f(runA) { runA(); }\n",
+            vec![],
+        ),
+        (
+            "hidden by a function around",
+            "import { run as runA } from './a';\n\
+             export function f() { function runA() {} runA(); }\n",
+            vec!["user.ts::f::runA [2] exact"],
+        ),
+        (
+            "of a class, on its members",
+            "import { Store as S } from './a';\nexport function f(s: S) { S.open(); s.get(); }\n",
+            vec![
+                "a.ts::Store::get [2] inferred",
+                "a.ts::Store::open [2] exact",
+            ],
+        ),
+        (
+            "from a package",
+            "import { start as runA } from 'ext';\nexport function f() { runA(); }\n",
+            vec!["a.ts::start [2] inferred"],
+        ),
+        (
+            "called as a global",
+            "import { run as fetch } from './a';\nexport function f() { fetch('/x'); }\n",
+            vec!["a.ts::run [2] exact"],
+        ),
+    ] {
+        let files: Vec<_> = base.iter().copied().chain([("user.ts", user)]).collect();
+        let repo = indexed("aliascalls", &files);
+        assert_eq!(calls_of(&repo, "user.ts::f"), calls, "{what}");
+    }
+}
+
+#[test]
+fn a_namespace_exported_under_another_name_is_followed() {
+    let util = ("util.ts", "export function conf() {}\n");
+    // Not the module of the namespace, but with a function called so.
+    let other = ("kit.ts", "export function conf() {}\n");
+    let lib = ("lib.ts", "export * from './util';\n");
+    let util_conf = "util.ts::conf [2] exact";
+    for (barrel, import, calls) in [
+        (
+            "import * as u from './util';\nexport { u as util };\n",
+            "{ util }",
+            util_conf,
+        ),
+        (
+            "export * as helpers from './util';\n",
+            "{ helpers as util }",
+            util_conf,
+        ),
+        (
+            "import * as u from './util';\nexport default u;\n",
+            "util",
+            util_conf,
+        ),
+        (
+            "import * as u from './util';\nexport { u as kit };\n",
+            "{ kit as util }",
+            util_conf,
+        ),
+        (
+            "import * as util from './util';\nexport { util };\n",
+            "{ util }",
+            util_conf,
+        ),
+        // The names of the module are those of another: only its name tells.
+        (
+            "export * as helpers from './lib';\n",
+            "{ helpers as util }",
+            util_conf,
+        ),
+    ] {
+        let user =
+            format!("import {import} from './index';\nexport function f() {{ util.conf(); }}\n");
+        let files = [util, other, lib, ("index.ts", barrel), ("user.ts", &user)];
+        let repo = indexed("aliasnamespace", &files);
+        assert_eq!(
+            calls_of(&repo, "user.ts::f"),
+            [calls],
+            "{barrel}import {import}"
+        );
+    }
+}
+
+#[test]
+fn a_type_imported_under_an_alias_is_followed() {
+    let repo = indexed(
+        "aliastypes",
+        &[
+            ("a.ts", "export class Label {}\nexport interface Shape {}\n"),
+            ("b.ts", "export class Label {}\nexport class Base {}\n"),
+            (
+                "user.ts",
+                "import { type Label as LabelT, Label as Base, type Shape as Form } from './a';\n\
+                 import { Label } from './b';\nexport function page(l: LabelT) {}\n\
+                 export class Mine extends Base implements Form {}\n",
+            ),
+        ],
+    );
+    let g = exported(&repo.0);
+    let id = |e: &Value, k: &str| g["nodes"][e[k].as_u64().unwrap() as usize]["id"].clone();
+    let edges = g["edges"].as_array().unwrap().iter();
+    let mut found: Vec<String> = edges
+        .filter(|e| ["references", "inherits"].contains(&e["kind"].as_str().unwrap()))
+        .map(|e| {
+            let conf = e["confidence"].as_str().unwrap_or("exact");
+            let (from, to) = (id(e, "from"), id(e, "to"));
+            let kind = e["kind"].as_str().unwrap();
+            format!(
+                "{} {kind} {} {conf}",
+                from.as_str().unwrap(),
+                to.as_str().unwrap()
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "user.ts::Mine inherits a.ts::Label exact",
+            "user.ts::Mine inherits a.ts::Shape exact",
+            "user.ts::page references a.ts::Label exact",
+        ]
+    );
+}
+
+#[test]
+fn an_alias_is_in_the_answers_about_what_it_stands_for() {
+    let repo = indexed(
+        "aliasanswers",
+        &[
+            ("a.ts", "export function run() { return 1; }\n"),
+            ("b.ts", "export function run() { return 2; }\n"),
+            (
+                "p.ts",
+                "import { run as runA } from \"./a\";\nimport { run } from \"./b\";\n\
+                 export function page() { return runA() + run(); }\n",
+            ),
+            (
+                "api.ts",
+                "export type Label = { id: string; uses: number };\n",
+            ),
+            ("ui.ts", "export function Label() { return 1; }\n"),
+            (
+                "q.ts",
+                "import { type Label as LabelT } from \"./api\";\nimport { Label } from \"./ui\";\n\
+                 export function show(l: LabelT) { Label(); return l.uses; }\n",
+            ),
+        ],
+    );
+    let (ok, text) = tool_text_in(&repo.0, "impact_analysis", json!({ "id": "a.ts::run" }));
+    assert!(ok && text.contains("- page (function)"), "{text}");
+    let of = json!({ "of": "api.ts::Label::uses" });
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", of);
+    assert!(ok && text.contains("q.ts::show"), "{text}");
 }
 
 #[test]
