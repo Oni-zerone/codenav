@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::extract::{self, Def, FileFacts, MemberUseKind};
@@ -16,6 +17,7 @@ use crate::lang::Lang;
 use crate::members::{MemberDecl, MemberOwner};
 use crate::query;
 use crate::tests_for;
+use crate::vcs;
 
 /// Which changes to analyse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,15 +215,43 @@ fn git_diff(root: &Path, source: &DiffSource) -> Result<String> {
         DiffSource::WorkingTree => args.push("HEAD"),
         DiffSource::Staged => args.push("--cached"),
         DiffSource::Base(base) => {
-            if base.is_empty() || base.starts_with('-') {
-                bail!("`base` must be a branch, tag or commit, got `{base}`");
-            }
             range = format!("{base}...HEAD");
             args.push(&range);
         }
     }
     args.extend(["--", "."]);
     git(root, &args)
+}
+
+/// The commit the diff starts from.
+fn old_revision(root: &Path, source: &DiffSource) -> Result<String> {
+    match source {
+        DiffSource::Base(base) => Ok(git(root, &["merge-base", base, "HEAD"])?.trim().to_string()),
+        _ => Ok("HEAD".to_string()),
+    }
+}
+
+/// The uncommitted files the diff does not tell about: untracked ones, each followed by a
+/// NUL, for `WorkingTree`; those that differ from HEAD, a line each, for `Base`.
+fn uncommitted(root: &Path, source: &DiffSource) -> Result<String> {
+    match source {
+        DiffSource::WorkingTree => git(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ],
+        ),
+        DiffSource::Staged => Ok(String::new()),
+        DiffSource::Base(_) => git(
+            root,
+            &["diff", "--name-only", "--relative", "HEAD", "--", "."],
+        ),
+    }
 }
 
 /// How far and how wide to look.
@@ -257,45 +287,46 @@ pub fn diff_impact(
     source: &DiffSource,
     opts: &Options,
 ) -> Result<DiffImpact> {
-    let mut diff = parse_diff(&git_diff(root, source)?);
+    if let DiffSource::Base(base) = source
+        && (base.is_empty() || base.starts_with('-'))
+    {
+        bail!("`base` must be a branch, tag or commit, got `{base}`");
+    }
+    let (text, (old_rev, uncommitted)) = rayon::join(
+        || git_diff(root, source),
+        || {
+            rayon::join(
+                // The old version, to tell which symbols were removed.
+                || old_revision(root, source),
+                || uncommitted(root, source),
+            )
+        },
+    );
+    let (mut diff, old_rev, uncommitted) = (parse_diff(&text?), old_rev?, uncommitted?);
     if *source == DiffSource::WorkingTree {
         // Untracked files are uncommitted too (and the index includes them).
-        let untracked = git(
-            root,
-            &[
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".",
-            ],
-        )?;
-        for path in untracked.split('\0').filter(|p| !p.is_empty()) {
+        for path in uncommitted.split('\0').filter(|p| !p.is_empty()) {
             let entry = diff.entry(path.to_string()).or_default();
             entry.added = true;
             entry.ranges = vec![Range::Lines(1, u32::MAX)];
         }
     }
-    // The old version, to tell which symbols were removed.
-    let old_rev = match source {
-        DiffSource::Base(base) => git(root, &["merge-base", base, "HEAD"])?.trim().to_string(),
-        _ => "HEAD".to_string(),
-    };
-    let old_source = |path: &str| git(root, &["show", &format!("{old_rev}:./{path}")]).ok();
+    let old_paths: Vec<&str> = diff
+        .iter()
+        .filter(|(p, _)| within(p, opts.path))
+        .filter_map(|(p, fd)| old_path(p, fd))
+        .collect();
+    let old_files = vcs::files_at(root, &old_rev, &old_paths);
+    let old_files: HashMap<&str, Option<String>> = old_paths.into_iter().zip(old_files).collect();
     let sources = Sources {
-        old: &old_source,
+        old: &|path| old_files.get(path).cloned().flatten(),
         new: &|path| std::fs::read_to_string(root.join(path)).ok(),
     };
     let mut impact = impact_of(g, source, &diff, &sources, opts);
 
     if let DiffSource::Base(_) = source {
         // The graph reflects the working tree: uncommitted edits shift its lines.
-        let dirty = git(
-            root,
-            &["diff", "--name-only", "--relative", "HEAD", "--", "."],
-        )?;
-        let overlap: Vec<&str> = dirty
+        let overlap: Vec<&str> = uncommitted
             .lines()
             .filter(|p| impact.changed_files.contains(*p))
             .collect();
@@ -362,29 +393,34 @@ pub fn impact_of(
     let mut deleted = Vec::new();
     let mut renamed = Vec::new();
     let mut removed: Vec<String> = Vec::new();
-    for (path, fd) in diff.iter().filter(|(p, _)| within(p, opts.path)) {
-        changed_files.insert(path.clone());
+    let files: Vec<(&str, &FileDiff)> = diff
+        .iter()
+        .map(|(path, fd)| (path.as_str(), fd))
+        .filter(|(path, _)| within(path, opts.path))
+        .collect();
+    let old_versions = OldVersion::read_all(&files, sources.old);
+    let nodes_of = nodes_by_file(g);
+    for ((path, fd), old) in files.into_iter().zip(old_versions) {
+        let in_file = nodes_of.get(path).map_or(&[][..], Vec::as_slice);
+        changed_files.insert(path.to_string());
         if let Some(from) = &fd.renamed_from {
             renamed.push(format!("{from} → {path}"));
         }
-        let old = OldVersion::read(path, fd, sources.old);
         if let Some(old) = &old {
-            removed.extend(old.removed_symbols(g, path, fd));
+            removed.extend(old.removed_symbols(g, in_file, fd));
         }
         if fd.deleted {
-            deleted.push(path.clone());
+            deleted.push(path.to_string());
             continue;
         }
         if fd.added {
-            added.push(path.clone());
+            added.push(path.to_string());
         }
         let Some(&file) = g.by_file.get(path) else {
-            not_indexed.push(path.clone());
+            not_indexed.push(path.to_string());
             continue;
         };
-        let syms: Vec<usize> = (0..g.nodes.len())
-            .filter(|&i| g.nodes[i].file == *path && g.nodes[i].kind != SymKind::File)
-            .collect();
+        let syms: Vec<usize> = symbols(g, in_file.iter().copied()).collect();
         let mut nodes: BTreeSet<usize> = fd
             .ranges
             .iter()
@@ -450,6 +486,15 @@ pub fn impact_of(
         not_indexed,
         warning,
     }
+}
+
+/// The nodes of each file, the file itself included.
+fn nodes_by_file(g: &Graph) -> HashMap<&str, Vec<usize>> {
+    let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        by_file.entry(&n.file).or_default().push(i);
+    }
+    by_file
 }
 
 /// The nodes among `nodes` that are symbols, not files.
@@ -712,6 +757,16 @@ struct OldVersion<'a> {
     facts: FileFacts,
 }
 
+/// Where a changed file (`path`) was before the diff; None if there is nothing to compare:
+/// a file that is new, only renamed, or not source code.
+fn old_path<'a>(path: &'a str, fd: &'a FileDiff) -> Option<&'a str> {
+    if fd.added || (fd.ranges.is_empty() && fd.old_ranges.is_empty()) {
+        return None;
+    }
+    let path = fd.renamed_from.as_deref().unwrap_or(path);
+    Lang::from_path(Path::new(path)).map(|_| path)
+}
+
 /// The facts of a file, if it is source code.
 fn facts_of(path: &str, source: Option<String>) -> Option<FileFacts> {
     let lang = Lang::from_path(Path::new(path))?;
@@ -753,26 +808,37 @@ struct FieldChanges {
 }
 
 impl<'a> OldVersion<'a> {
-    /// `None` for a file that is new, only renamed, or not source code.
-    fn read(path: &'a str, fd: &'a FileDiff, source: ReadSource) -> Option<OldVersion<'a>> {
-        if fd.added || (fd.ranges.is_empty() && fd.old_ranges.is_empty()) {
-            return None;
-        }
-        let path = fd.renamed_from.as_deref().unwrap_or(path);
-        let facts = facts_of(path, source(path))?;
-        Some(OldVersion { path, facts })
+    /// The old version of each of `files`, parsed in parallel; None for those without one
+    /// to compare (see `old_path`).
+    fn read_all(files: &[(&'a str, &'a FileDiff)], source: ReadSource) -> Vec<Option<Self>> {
+        let sources: Vec<Option<(&'a str, String)>> = files
+            .iter()
+            .map(|&(path, fd)| {
+                let path = old_path(path, fd)?;
+                Some((path, source(path)?))
+            })
+            .collect();
+        sources
+            .into_par_iter()
+            .map(|old| {
+                let (path, source) = old?;
+                let facts = facts_of(path, Some(source))?;
+                Some(OldVersion { path, facts })
+            })
+            .collect()
     }
 
-    /// Definitions touched by removed lines that no longer exist in the file (`path`, or
-    /// the renamed file): `path::Name (kind)`.
-    fn removed_symbols(&self, g: &Graph, path: &str, fd: &FileDiff) -> Vec<String> {
+    /// Definitions touched by removed lines that no longer exist in the file, whose nodes
+    /// now are `in_file`: `path::Name (kind)`.
+    fn removed_symbols(&self, g: &Graph, in_file: &[usize], fd: &FileDiff) -> Vec<String> {
         let defs = &self.facts.defs;
         let still_there: BTreeSet<&str> = if fd.deleted {
             BTreeSet::new()
         } else {
-            g.nodes
+            in_file
                 .iter()
-                .filter(|n| n.file == path && n.kind != SymKind::Field)
+                .map(|&n| &g.nodes[n])
+                .filter(|n| n.kind != SymKind::Field)
                 .map(|n| n.name.as_str())
                 .collect()
         };
