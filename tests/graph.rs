@@ -4382,6 +4382,109 @@ fn mcp_session(requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Text of a tool called through `codenav serve`, and whether it succeeded.
+fn mcp_tool(name: &str, args: &Value) -> (bool, String) {
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": name, "arguments": args } });
+    let result = mcp_session(&[call])[0]["result"].clone();
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    (result["isError"] == false, text)
+}
+
+const SERVICE: &str = "web/src/lib/api.ts";
+
+#[test]
+fn a_target_is_accepted_under_the_names_other_tools_give_it() {
+    let file = |key: &str| json!({ key: SERVICE });
+    let lines = |key: &str| json!({ key: SERVICE, "start_line": 1, "end_line": 2 });
+    for (tool, given, documented) in [
+        ("impact_analysis", file("path"), file("id")),
+        ("tests_for", file("path"), file("id")),
+        (
+            "get_symbol",
+            json!({ "name": "UserService" }),
+            json!({ "id": "UserService" }),
+        ),
+        ("get_neighbors", file("file"), file("id")),
+        ("get_community", file("symbol"), file("id")),
+        ("read_code", lines("path"), lines("file")),
+        ("file_outline", file("file"), file("path")),
+    ] {
+        let expected = tool_text(tool, documented);
+        assert!(expected.0, "{tool}: {}", expected.1);
+        assert_eq!(tool_text(tool, given.clone()), expected, "{tool}");
+        let (ok, text) = mcp_tool(tool, &given);
+        assert_eq!(
+            (ok, text.trim_end()),
+            (true, expected.1.trim_end()),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn a_target_given_twice_is_the_documented_one_or_an_error() {
+    let lines = json!({ "file": SERVICE, "end_line": 2 });
+    let mut both = lines.clone();
+    both["path"] = json!("other.ts");
+    let (ok, text) = tool_text("read_code", both);
+    assert!(ok, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "note: `path` ignored: `file` is given\n{}",
+            tool_text("read_code", lines).1
+        )
+    );
+
+    let args = json!({ "path": SERVICE, "symbol": "UserService" });
+    for (ok, text) in [
+        tool_text("get_symbol", args.clone()),
+        mcp_tool("get_symbol", &args),
+    ] {
+        assert!(
+            !ok && text.contains("`path`") && text.contains("`symbol`"),
+            "{text}"
+        );
+        assert!(text.contains("pass only `id`"), "{text}");
+    }
+}
+
+#[test]
+fn a_missing_target_names_the_unknown_arguments_received() {
+    for (tool, args, message) in [
+        (
+            "get_symbol",
+            json!({ "target": "x", "depth": 1 }),
+            "missing required argument `id` (got `target`, `depth`)",
+        ),
+        (
+            "impact_analysis",
+            json!({ "depth": 1 }),
+            "missing required argument `id`",
+        ),
+        (
+            "find_paths",
+            json!({ "source": "a", "to": "b" }),
+            "missing required argument `from` (got `source`)",
+        ),
+        (
+            "find_usages",
+            json!({ "symbol": "x" }),
+            "pass `name`, or a field as `of` (got `symbol`)",
+        ),
+        (
+            "get_community",
+            json!({ "number": 1 }),
+            "pass `id` (a node in the community) or `community` (its number) (got `number`)",
+        ),
+    ] {
+        assert_eq!(mcp_tool(tool, &args), (false, message.to_string()));
+        let (ok, text) = tool_text(tool, args);
+        assert!(!ok && text.contains(message), "{tool}: {text}");
+    }
+}
+
 #[test]
 fn mcp_resources_and_prompts() {
     let lines = mcp_session(&[

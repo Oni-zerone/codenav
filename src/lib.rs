@@ -8,6 +8,8 @@ pub mod lang;
 pub mod packages;
 
 #[cfg(feature = "indexer")]
+mod arguments;
+#[cfg(feature = "indexer")]
 pub mod cycles;
 #[cfg(feature = "indexer")]
 pub mod diff_impact;

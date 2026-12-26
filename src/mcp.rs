@@ -4,9 +4,10 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
+use crate::arguments::{self, Missing};
 use crate::cycles;
 use crate::diff_impact::{self, DiffSource};
 use crate::embeddings::Embeddings;
@@ -116,8 +117,8 @@ pub struct Server {
     embeddings: Option<Embeddings>,
     /// A shorter view of the last tool's result, for a text answer over its budget.
     summary: Option<Value>,
-    /// Where the last tool found the nodes it was asked about, when not where the caller
-    /// said: shown first in its answer.
+    /// What the last tool did otherwise than the caller said (a node found somewhere else,
+    /// an argument ignored): shown first in its answer.
     notes: Vec<String>,
 }
 
@@ -469,13 +470,17 @@ impl Server {
             anyhow::bail!("`{name}` always returns text; format=json is not supported");
         }
         let budget = token_budget(a)?;
+        let (a, ignored) = arguments::with_target(name, a)?;
         self.summary = None;
         self.notes.clear();
-        let v = self.run_tool(name, a)?;
-        let notes = std::mem::take(&mut self.notes);
+        let v = self
+            .run_tool(name, &a)
+            .map_err(|e| name_unknown(e, &unknown_arguments(name, &a)))?;
+        let mut notes = std::mem::take(&mut self.notes);
+        notes.extend(ignored);
         let summary = self.summary.take();
         Ok(match v {
-            Value::String(text) => text,
+            Value::String(text) => noted_text(text, &notes),
             v if format == "json" => serde_json::to_string(&with_notes(v, &notes))?,
             v => {
                 let text = noted_lines(&v, &notes).join("\n");
@@ -534,7 +539,9 @@ impl Server {
                     None => {
                         anyhow::ensure!(
                             a.get("id").is_some_and(Value::is_string),
-                            "pass `id` (a node in the community) or `community` (its number)"
+                            Missing::other(
+                                "pass `id` (a node in the community) or `community` (its number)"
+                            )
                         );
                         let i = node_arg(g, a, "id", &mut self.notes)?;
                         let c = g.nodes[i].community.ok_or_else(|| {
@@ -635,7 +642,7 @@ impl Server {
                 let name = match (opt_str(a, "name")?, of) {
                     (Some(name), _) => name.trim(),
                     (None, Some(field)) if g.is_field(field) => &g.nodes[field].name,
-                    _ => anyhow::bail!("pass `name`, or a field as `of`"),
+                    _ => anyhow::bail!(Missing::other("pass `name`, or a field as `of`")),
                 };
                 anyhow::ensure!(!name.is_empty(), "`name` must not be empty");
                 Ok(usages::find_usages(
@@ -819,7 +826,12 @@ impl Server {
                 let file = string(a, "file")?;
                 let start = uint(a, "start_line", 1)? as u32;
                 let end = uint(a, "end_line", start as usize + 80)? as u32;
-                let path = self.cur.root().join(&file).canonicalize()?;
+                let path = self
+                    .cur
+                    .root()
+                    .join(&file)
+                    .canonicalize()
+                    .with_context(|| format!("cannot read `{file}`"))?;
                 anyhow::ensure!(
                     path.starts_with(self.cur.root().canonicalize()?),
                     "path outside repository"
@@ -846,6 +858,35 @@ fn node_arg(g: &Graph, a: &Value, key: &str, notes: &mut Vec<String>) -> Result<
     let found = resolve::resolve(g, &string(a, key)?)?;
     notes.extend(found.note);
     Ok(found.node)
+}
+
+/// The arguments of a call that the schema of the tool does not have.
+fn unknown_arguments<'a>(tool: &str, a: &'a Value) -> Vec<&'a str> {
+    let tools = tool_definitions();
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["name"] == tool)
+        .map(|t| arguments::unknown(tool, a, &t["inputSchema"]["properties"]))
+        .unwrap_or_default()
+}
+
+/// Adds the unknown arguments to the error about a missing one: one of them is probably
+/// that argument under a wrong name.
+fn name_unknown(e: anyhow::Error, unknown: &[&str]) -> anyhow::Error {
+    if unknown.is_empty() || !e.is::<Missing>() {
+        return e;
+    }
+    anyhow!("{e} (got {})", arguments::quoted(unknown))
+}
+
+/// A plain text answer, after one `note:` line for `notes`.
+fn noted_text(text: String, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return text;
+    }
+    format!("note: {}\n{text}", notes.join("; "))
 }
 
 /// A tool's answer as lines of text, after one `note:` line for `notes`. A note of the
@@ -1079,7 +1120,7 @@ fn string(a: &Value, key: &str) -> Result<String> {
     a.get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| anyhow!("missing required argument `{key}`"))
+        .ok_or_else(|| Missing::required(key).into())
 }
 
 /// An optional non-negative integer argument; a wrong type is an error, not a default.

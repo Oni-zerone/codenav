@@ -318,6 +318,11 @@ edges weigh half; `get_community` counts them separately (`ambiguous_edges`).
 Wherever an id is expected you can also pass a unique name (`Graph::load`, `UserService`) or a
 path: when it is ambiguous the tool answers with the list of candidate ids.
 
+Tools with a single target (`get_symbol`, `get_neighbors`, `get_community`, `impact_analysis`,
+`tests_for`, `file_outline`, `read_code`) take it as `id`, `path`, `file`, `symbol` or `name`,
+whichever of these they document. The documented one wins, with a note when another differs; without
+it, two different values are an error.
+
 An id that names the wrong file (`src/types.ts::isFixed` when `isFixed` is in `src/use.ts`) does
 not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths` (both ends),
 `impact_analysis`, `tests_for` and `get_community`:
@@ -391,6 +396,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
+| `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
 | `src/lib.rs` | The library: the graph format always, everything else with the default `indexer` feature |
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
