@@ -5,13 +5,13 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::extract::{self, Def, FileFacts, MemberUseKind};
+use crate::git::Git;
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::lang::Lang;
 use crate::members::{MemberDecl, MemberOwner};
@@ -176,30 +176,25 @@ fn path_of(raw: &str, prefix: &str) -> Option<String> {
     Some(raw.strip_prefix(prefix).unwrap_or(raw).to_string())
 }
 
-/// Runs git in `root` (no optional locks, unquoted paths) and returns stdout.
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotePath=false"])
+/// The output of a git command, with unquoted paths.
+fn read(git: &Git, args: &[&str]) -> Result<String> {
+    let out = git
+        .command(&["-c", "core.quotePath=false"])
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
         .output()
         .map_err(|e| anyhow!("cannot run git ({e}): diff_impact needs git"))?;
     if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args[0],
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        // Without a repository `git diff` only tells how to use it.
+        let problem = git.problem();
+        let reason = problem.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).into_owned());
+        bail!("git {} failed: {}", args[0], reason.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `git diff` for `source`, paths relative to `root` and limited to it, fixed prefixes
+/// `git diff` for `source`, paths relative to the root and limited to it, fixed prefixes
 /// whatever the user's diff settings.
-fn git_diff(root: &Path, source: &DiffSource) -> Result<String> {
+fn git_diff(git: &Git, source: &DiffSource) -> Result<String> {
     let mut args = vec![
         "diff",
         "--no-color",
@@ -220,23 +215,23 @@ fn git_diff(root: &Path, source: &DiffSource) -> Result<String> {
         }
     }
     args.extend(["--", "."]);
-    git(root, &args)
+    read(git, &args)
 }
 
 /// The commit the diff starts from.
-fn old_revision(root: &Path, source: &DiffSource) -> Result<String> {
+fn old_revision(git: &Git, source: &DiffSource) -> Result<String> {
     match source {
-        DiffSource::Base(base) => Ok(git(root, &["merge-base", base, "HEAD"])?.trim().to_string()),
+        DiffSource::Base(base) => Ok(read(git, &["merge-base", base, "HEAD"])?.trim().to_string()),
         _ => Ok("HEAD".to_string()),
     }
 }
 
 /// The uncommitted files the diff does not tell about: untracked ones, each followed by a
 /// NUL, for `WorkingTree`; those that differ from HEAD, a line each, for `Base`.
-fn uncommitted(root: &Path, source: &DiffSource) -> Result<String> {
+fn uncommitted(git: &Git, source: &DiffSource) -> Result<String> {
     match source {
-        DiffSource::WorkingTree => git(
-            root,
+        DiffSource::WorkingTree => read(
+            git,
             &[
                 "ls-files",
                 "--others",
@@ -247,8 +242,8 @@ fn uncommitted(root: &Path, source: &DiffSource) -> Result<String> {
             ],
         ),
         DiffSource::Staged => Ok(String::new()),
-        DiffSource::Base(_) => git(
-            root,
+        DiffSource::Base(_) => read(
+            git,
             &["diff", "--name-only", "--relative", "HEAD", "--", "."],
         ),
     }
@@ -292,13 +287,14 @@ pub fn diff_impact(
     {
         bail!("`base` must be a branch, tag or commit, got `{base}`");
     }
+    let git = &Git::at(root);
     let (text, (old_rev, uncommitted)) = rayon::join(
-        || git_diff(root, source),
+        || git_diff(git, source),
         || {
             rayon::join(
                 // The old version, to tell which symbols were removed.
-                || old_revision(root, source),
-                || uncommitted(root, source),
+                || old_revision(git, source),
+                || uncommitted(git, source),
             )
         },
     );
@@ -316,7 +312,7 @@ pub fn diff_impact(
         .filter(|(p, _)| within(p, opts.path))
         .filter_map(|(p, fd)| old_path(p, fd))
         .collect();
-    let old_files = vcs::files_at(root, &old_rev, &old_paths);
+    let old_files = vcs::files_at(git, &old_rev, &old_paths);
     let old_files: HashMap<&str, Option<String>> = old_paths.into_iter().zip(old_files).collect();
     let sources = Sources {
         old: &|path| old_files.get(path).cloned().flatten(),

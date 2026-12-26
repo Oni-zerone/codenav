@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use rayon::prelude::*;
 
+use crate::git::Git;
 use crate::graph::Graph;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,42 +21,23 @@ pub struct Head {
     pub branch: Option<String>,
 }
 
-/// A `git` command in `root` that never takes optional locks (`.git/index.lock`), so it
-/// cannot make the user's own git commands fail.
-fn git_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-/// The output of a `git` command in `root`; None when git is missing or fails.
-fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = git_command(root, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
-/// The files `paths` (relative to `root`) as they were at `rev`, in the same order; None
-/// for those it does not have. One git process reads them all; what it gives no content
-/// for is asked again with a process of its own.
-pub(crate) fn files_at(root: &Path, rev: &str, paths: &[&str]) -> Vec<Option<String>> {
+/// The files `paths` (relative to the root of `git`) as they were at `rev`, in the same
+/// order; None for those it does not have. One git process reads them all; what it gives no
+/// content for is asked again with a process of its own.
+pub(crate) fn files_at(git: &Git, rev: &str, paths: &[&str]) -> Vec<Option<String>> {
     let names: Vec<String> = paths.iter().map(|p| format!("{rev}:./{p}")).collect();
     let batch: Vec<&str> = names
         .iter()
         .map(String::as_str)
         .filter(|name| fits_batch(name))
         .collect();
-    let blobs = read_blobs(root, &batch);
+    let blobs = read_blobs(git, &batch);
+    let show = |name: &str| git.read(&["show", name]);
     names
         .par_iter()
         .map(|name| match blobs.get(name.as_str()) {
             Some(text) => Some(text.clone()),
-            None => git(root, &["show", name]).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            None => show(name).map(|b| String::from_utf8_lossy(&b).into_owned()),
         })
         .collect()
 }
@@ -68,14 +50,16 @@ fn fits_batch(name: &str) -> bool {
 
 /// The contents of the blobs `names` (`rev:path`), by name, from one `git cat-file`. Those
 /// that are missing or not blobs are left out, and so is what follows a failure.
-fn read_blobs<'a>(root: &Path, names: &[&'a str]) -> HashMap<&'a str, String> {
+fn read_blobs<'a>(git: &Git, names: &[&'a str]) -> HashMap<&'a str, String> {
     let mut blobs = HashMap::new();
     if names.is_empty() {
         return blobs;
     }
-    let child = git_command(root, &["cat-file", "--batch", "--buffer"])
+    let child = git
+        .command(&["cat-file", "--batch", "--buffer"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = child else {
         return blobs;
@@ -143,7 +127,8 @@ fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
             None
         };
         if let Some(git_dir) = git_dir {
-            if d != root && git(root, &["ls-files", "--error-unmatch", "--", "."]).is_none() {
+            let tracked = ["ls-files", "--error-unmatch", "--", "."];
+            if d != root && Git::around(root).read(&tracked).is_none() {
                 return None;
             }
             let common = fs::read_to_string(git_dir.join("commondir"))
@@ -193,8 +178,10 @@ fn head_from_files(git_dir: &Path, common: &Path) -> Option<Head> {
 /// HEAD through the git command, for layouts the files don't cover (e.g. reftable).
 fn head_from_git(root: &Path) -> Option<Head> {
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
-    let commit = text(git(root, &["rev-parse", "--verify", "-q", "HEAD"])?);
-    let branch = git(root, &["symbolic-ref", "-q", "--short", "HEAD"])
+    let git = Git::around(root);
+    let commit = text(git.read(&["rev-parse", "--verify", "-q", "HEAD"])?);
+    let branch = git
+        .read(&["symbolic-ref", "-q", "--short", "HEAD"])
         .map(text)
         .filter(|b| !b.is_empty());
     is_sha(&commit).then_some(Head { commit, branch })
@@ -215,25 +202,20 @@ fn is_sha(s: &str) -> bool {
 /// Whether the indexed code under `root` differs from HEAD: changes to tracked files
 /// (staged or not), or untracked files the index includes. None without git.
 fn uncommitted_changes(root: &Path, indexed: &dyn Fn(&str) -> bool) -> Option<bool> {
-    let tracked = git(
-        root,
-        &["status", "--porcelain", "--untracked-files=no", "--", "."],
-    )?;
+    let git = Git::around(root);
+    let tracked = git.read(&["status", "--porcelain", "--untracked-files=no", "--", "."])?;
     if !tracked.is_empty() {
         return Some(true);
     }
     // Paths relative to `root`, like the graph's.
-    let untracked = git(
-        root,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            ".",
-        ],
-    )?;
+    let untracked = git.read(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        ".",
+    ])?;
     Some(
         untracked
             .split(|&b| b == 0)
@@ -358,7 +340,6 @@ mod tests {
     struct Dir(PathBuf);
     impl Dir {
         fn new(name: &str) -> Dir {
-            test_git::detach_process();
             let d = std::env::temp_dir().join(format!("codenav-vcs-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
@@ -413,6 +394,11 @@ mod tests {
                 branch: None
             })
         );
+    }
+
+    /// `super::files_at` in the directory `root`.
+    fn files_at(root: &Path, rev: &str, paths: &[&str]) -> Vec<Option<String>> {
+        super::files_at(&Git::at(root), rev, paths)
     }
 
     /// Commits everything under `d`, a new repository.

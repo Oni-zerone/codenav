@@ -1,8 +1,8 @@
 //! End-to-end checks on the multi-language fixture in `tests/fixtures/poly`.
 
 use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
@@ -2537,6 +2537,367 @@ fn git_in(root: &Path, args: &[&str]) -> String {
 fn tests_run_from_a_hook_leave_its_repository_alone() {
     let repo = TempRepo::new("hook", &[("a.py", "x = 1\n".into())]);
     test_git::check_from_a_hook(&repo.0, "overview_reports_the_indexed_commit");
+}
+
+/// A TypeScript file with the function `name`, returning `value`.
+fn ts_function(name: &str, value: u32) -> String {
+    format!("export function {name}() {{\n  return {value};\n}}\n")
+}
+
+/// A repository with these files committed.
+fn committed(name: &str, files: &[(&str, String)]) -> TempRepo {
+    let repo = TempRepo::new(name, files);
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "one"],
+    ] {
+        git_in(&repo.0, args);
+    }
+    repo
+}
+
+#[test]
+fn diff_impact_ignores_the_repository_of_the_environment() {
+    let first = committed("env-first", &[("a.ts", ts_function("f_g1", 1))]);
+    let second = committed("env-second", &[("a.ts", ts_function("f_g2", 1))]);
+    std::fs::write(first.0.join("a.ts"), ts_function("f_g1", 2)).unwrap();
+    git_in(&first.0, &["add", "a.ts"]);
+
+    let git_dir = second.0.join(".git");
+    let index = git_dir.join("index");
+    let objects = git_dir.join("objects");
+    let refs = PathBuf::from(format!("files://{}", git_dir.display()));
+    let environments = [
+        vec![],
+        vec![("GIT_DIR", &git_dir)],
+        vec![("GIT_INDEX_FILE", &index)],
+        vec![
+            ("GIT_DIR", &git_dir),
+            ("GIT_WORK_TREE", &second.0),
+            ("GIT_COMMON_DIR", &git_dir),
+            ("GIT_INDEX_FILE", &index),
+            ("GIT_OBJECT_DIRECTORY", &objects),
+            ("GIT_REFERENCE_BACKEND", &refs),
+        ],
+    ];
+    for args in ["{}", r#"{"staged":true}"#, r#"{"base":"HEAD"}"#] {
+        // From the repository of the variables, as in a hook, and from the other.
+        let answers = [&first.0, &second.0].map(|dir| {
+            environments.clone().map(|env| {
+                let out = codenav()
+                    .current_dir(dir)
+                    .envs(env)
+                    .args(["tool", "diff_impact", args, "--path"])
+                    .arg(&first.0)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            })
+        });
+        let expected = &answers[0][0];
+        assert_eq!(expected.contains("f_g1"), !args.contains("base"));
+        for answer in answers.iter().flatten() {
+            assert_eq!(answer, expected, "{args}");
+        }
+    }
+}
+
+#[test]
+fn overview_ignores_the_repository_of_the_environment() {
+    let files = ["a.ts", "pkg/b.ts"].map(|file| (file, ts_function("f", 1)));
+    let first = committed("state-first", &files);
+    let second = committed("state-second", &[("a.ts", ts_function("g", 1))]);
+    std::fs::write(first.0.join(".git/info/exclude"), ".codenav/\nout/\n").unwrap();
+    // A branch that only git can follow, not the files of `.git`.
+    let head = git_in(&first.0, &["rev-parse", "HEAD"]);
+    git_in(
+        &first.0,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    git_in(&first.0, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+    std::fs::create_dir(first.0.join("out")).unwrap();
+    std::fs::write(first.0.join("out/c.ts"), ts_function("h", 1)).unwrap();
+
+    let git_dir = second.0.join(".git");
+    let index = |root: &Path, work_tree: Option<&Path>| -> Value {
+        let _ = std::fs::remove_dir_all(root.join(".codenav"));
+        let mut overview = codenav();
+        overview
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_INDEX_FILE", git_dir.join("index"));
+        if let Some(work_tree) = work_tree {
+            overview.env("GIT_WORK_TREE", work_tree);
+        }
+        overview.args(["tool", "graph_overview", r#"{"format":"json"}"#, "--path"]);
+        let out = overview.arg(root).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["index"].clone()
+    };
+    for root in [first.0.clone(), first.0.join("pkg")] {
+        for work_tree in [None, Some(root.as_path())] {
+            let index = index(&root, work_tree);
+            assert_eq!(index["commit"], head, "{root:?} {work_tree:?}: {index}");
+            assert_eq!(index["uncommitted_changes"], false, "{root:?}: {index}");
+        }
+    }
+    // Not tracked by the repository around it: it has no commit.
+    let out = first.0.join("out");
+    let index = index(&out, Some(&out));
+    assert!(index.get("commit").is_none(), "{index}");
+}
+
+#[test]
+fn diff_impact_uses_a_temporary_index_kept_outside() {
+    let repo = committed("env-index", &[("a.ts", ts_function("f", 1))]);
+    let index = TempRepo::new("env-index-file", &[("empty", String::new())]);
+    let index = index.0.join("index");
+    std::fs::copy(repo.0.join(".git/index"), &index).unwrap();
+    let staged = |file: &str| {
+        let content = ts_function("f", 2);
+        std::fs::write(repo.0.join(file), content).unwrap();
+        git_in(&repo.0, &["add", file]);
+        let out = codenav()
+            .current_dir(&repo.0)
+            .env("GIT_INDEX_FILE", &index)
+            .args(["tool", "diff_impact", r#"{"staged":true}"#])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Staged in the index of the repository, not in the one given.
+    assert!(staged("a.ts").contains("changed_files: 0"));
+    std::fs::copy(repo.0.join(".git/index"), &index).unwrap();
+    assert!(staged("b.ts").contains("changed_files: 1"));
+}
+
+#[test]
+fn diff_impact_finds_a_repository_kept_elsewhere() {
+    let repo = committed("work-tree", &[("a.ts", ts_function("f", 1))]);
+    let store = TempRepo::new("git-dir", &[("empty", String::new())]);
+    let git_dir = store.0.join("git");
+    std::fs::rename(repo.0.join(".git"), &git_dir).unwrap();
+    std::fs::write(repo.0.join("a.ts"), ts_function("f", 2)).unwrap();
+    let mut diff = codenav();
+    diff.args(["tool", "diff_impact", "{}", "--path"])
+        .arg(&repo.0);
+    assert!(!diff.output().unwrap().status.success());
+    // `git --git-dir=… --work-tree=…` around the command.
+    diff.env("GIT_DIR", &git_dir).env("GIT_WORK_TREE", &repo.0);
+    let check = |out: Output| {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("f (function) L1-3"), "{out:?}");
+    };
+    check(diff.output().unwrap());
+
+    // Without a work tree the files tell which it is, from wherever.
+    diff.env_remove("GIT_WORK_TREE");
+    for dir in [&repo.0, repo.0.parent().unwrap(), &store.0] {
+        check(diff.current_dir(dir).output().unwrap());
+    }
+    // Not when most are missing.
+    std::fs::rename(repo.0.join("a.ts"), repo.0.join("b.ts")).unwrap();
+    let out = diff.output().unwrap();
+    std::fs::rename(repo.0.join("b.ts"), repo.0.join("a.ts")).unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        error.contains("not a git repository") && error.contains("set GIT_WORK_TREE"),
+        "{error}"
+    );
+    assert!(!error.contains("--no-index"), "{error}");
+    // Unless the repository has one.
+    let work_tree = repo.0.to_str().unwrap();
+    let git_dir = git_dir.to_str().unwrap();
+    let config = ["config", "core.worktree", work_tree];
+    git_in(&store.0, &[&["--git-dir", git_dir][..], &config].concat());
+    check(diff.output().unwrap());
+}
+
+/// Runs git on the work tree `site` of the Git directory `git_dir`, kept elsewhere.
+fn git_apart(git_dir: &Path, site: &Path, args: &[&str]) -> String {
+    let git_dir = format!("--git-dir={}", git_dir.display());
+    let work_tree = format!("--work-tree={}", site.display());
+    git_in(site, &[&[git_dir.as_str(), &work_tree], args].concat())
+}
+
+/// Makes `site` the work tree of a new repository in `git_dir`, with a change staged in
+/// `s.ts`.
+fn commit_apart(git_dir: &Path, site: &Path) {
+    std::fs::create_dir_all(site.join("sub")).unwrap();
+    for (file, name) in [("s.ts", "s"), ("z.ts", "z"), ("sub/u.ts", "u")] {
+        std::fs::write(site.join(file), ts_function(name, 1)).unwrap();
+    }
+    let git = |args: &[&str]| git_apart(git_dir, site, args);
+    git(&["init", "-q"]);
+    // Set by `init` when it is given a work tree.
+    git(&["config", "--unset", "core.worktree"]);
+    git(&["add", "s.ts", "z.ts", "sub"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(site.join("s.ts"), ts_function("s", 2)).unwrap();
+    git(&["add", "s.ts"]);
+}
+
+/// The staged changes of `root`, asked from the directory `from` with these variables.
+fn staged_apart(from: &Path, root: &Path, git_dir: &Path, work_tree: Option<&Path>) -> String {
+    let mut diff = codenav();
+    diff.current_dir(from).env("GIT_DIR", git_dir);
+    if let Some(work_tree) = work_tree {
+        diff.env("GIT_WORK_TREE", work_tree);
+    }
+    diff.args(["tool", "diff_impact", r#"{"staged":true}"#, "--path"]);
+    let out = diff.arg(root).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// The change `commit_apart` stages.
+const SITE_CHANGE: &str = "s (function) L1-3";
+
+/// `site` in the work tree of another repository, `home`, and on its own.
+#[test]
+fn diff_impact_finds_the_work_tree_from_wherever_a_hook_is() {
+    let home = committed("apart-home", &[("h.ts", ts_function("h", 1))]);
+    let alone = TempRepo::new("alone", &[("empty", String::new())]);
+    let here = Some(Path::new("."));
+    for parent in [&home.0, &alone.0] {
+        let store = TempRepo::new("apart-store", &[("empty", String::new())]);
+        let git_dir = store.0.join("git");
+        let (site, sub) = (parent.join("site"), parent.join("site/sub"));
+        commit_apart(&git_dir, &site);
+        let disk = site.ancestors().last().unwrap();
+        for from in [&site, parent, disk, &sub, &git_dir] {
+            let text = staged_apart(from, &site, &git_dir, here);
+            assert!(text.contains(SITE_CHANGE), "{from:?}: {text}");
+            // With `GIT_DIR` alone, the repository around comes first.
+            let text = staged_apart(from, &site, &git_dir, None);
+            let is_alone = parent == &alone.0;
+            assert_eq!(text.contains(SITE_CHANGE), is_alone, "{from:?}: {text}");
+        }
+        // A directory of the work tree, from the top.
+        std::fs::write(sub.join("u.ts"), ts_function("u", 2)).unwrap();
+        git_apart(&git_dir, &site, &["add", "sub"]);
+        let text = staged_apart(&site, &sub, &git_dir, here);
+        assert!(text.contains("u (function) L1-3"), "{text}");
+        assert!(text.contains("changed_files: 1"), "{text}");
+    }
+}
+
+#[test]
+fn diff_impact_tells_a_work_tree_from_the_repository_around_it() {
+    let home = committed("home", &[("h.ts", ts_function("h", 1))]);
+    let store = TempRepo::new("home-store", &[("empty", String::new())]);
+    let git_dir = store.0.join("git");
+    let site = home.0.join("site");
+    commit_apart(&git_dir, &site);
+    let staged = |from: &Path, root: &Path, work_tree: Option<&Path>| {
+        staged_apart(from, root, &git_dir, work_tree)
+    };
+    assert!(staged(&store.0, &site, Some(&site)).contains(SITE_CHANGE));
+    // Only what contains the root counts.
+    let other = home.0.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("o.ts"), ts_function("o", 1)).unwrap();
+    git_in(&home.0, &["add", "other"]);
+    let text = staged(&site, &home.0, Some(&site));
+    assert!(text.contains("other/o.ts"), "{text}");
+    assert!(!text.contains(SITE_CHANGE), "{text}");
+
+    // A hook that moved to a directory of the other repository, also with most files left
+    // out of a sparse checkout.
+    let here = Some(Path::new("."));
+    let is_others = || staged(&other, &other, here).contains("o (function) L1-3");
+    assert!(is_others());
+    let git = |args: &[&str]| git_apart(&git_dir, &site, args);
+    git(&["update-index", "--skip-worktree", "z.ts", "sub/u.ts"]);
+    std::fs::remove_file(site.join("z.ts")).unwrap();
+    std::fs::remove_file(site.join("sub/u.ts")).unwrap();
+    assert!(is_others());
+    assert!(staged(&home.0, &site, here).contains(SITE_CHANGE));
+
+    git(&["config", "core.worktree", site.to_str().unwrap()]);
+    assert!(staged(&store.0, &site, None).contains(SITE_CHANGE));
+
+    // With nothing in the index, only the current directory may be the work tree.
+    git(&["rm", "-rq", "--cached", "."]);
+    git(&["config", "--unset", "core.worktree"]);
+    assert!(staged(&site, &site, here).contains("s.ts::s (function)"));
+    assert!(staged(&home.0, &site, here).contains("changed_files: 0"));
+}
+
+/// Makes `command` the pre-commit hook of `repo`.
+fn set_pre_commit(repo: &Path, command: &str) {
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{command}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn diff_impact_sees_what_a_hook_is_committing() {
+    let files = ["a.ts", "b.ts"].map(|f| (f, ts_function(&f[..1], 1)));
+    let repo = committed("hook-staged", &files);
+    let other = committed("hook-other", &files);
+    let linked = TempRepo::new("hook-linked", &[]);
+    git_in(
+        &repo.0,
+        &["worktree", "add", "-q", linked.0.to_str().unwrap()],
+    );
+    let answer = TempRepo::new("hook-answer", &[("out", String::new())]);
+    let answer = answer.0.join("out");
+    // The files changed in the answer of the hook of a commit in `dir`, asked there or
+    // from the root directory about `path`.
+    let changed = |dir: &Path, path: &Path, from: &str, commit: &[&str]| {
+        set_pre_commit(
+            &repo.0,
+            &format!(
+                "{from}'{}' tool diff_impact '{{\"staged\":true,\"format\":\"json\"}}' \
+                 --path '{}' > '{}'",
+                env!("CARGO_BIN_EXE_codenav"),
+                path.display(),
+                answer.display()
+            ),
+        );
+        git_in(dir, &[&["commit", "-q", "-m", "x"], commit].concat());
+        let answer: Value = serde_json::from_slice(&std::fs::read(&answer).unwrap()).unwrap();
+        let changed = answer["changed"].as_object().unwrap();
+        changed.keys().cloned().collect::<Vec<_>>()
+    };
+    let mut value = 1;
+    for dir in [&repo.0, &linked.0] {
+        for from in ["", "cd / && "] {
+            let mut edit = || {
+                value += 1;
+                for file in ["a.ts", "b.ts"] {
+                    std::fs::write(dir.join(file), ts_function(&file[..1], value)).unwrap();
+                }
+            };
+            // One file staged, nothing staged, one staged and the other committed.
+            edit();
+            git_in(dir, &["add", "a.ts"]);
+            assert_eq!(changed(dir, dir, from, &[]), ["a.ts"]);
+            assert_eq!(changed(dir, dir, from, &["-a"]), ["b.ts"]);
+            edit();
+            git_in(dir, &["add", "a.ts"]);
+            assert_eq!(changed(dir, dir, from, &["b.ts"]), ["b.ts"]);
+            assert_eq!(changed(dir, dir, from, &["-a"]), ["a.ts"]);
+            // About another repository, where nothing is staged.
+            edit();
+            assert_eq!(changed(dir, &other.0, from, &["-a"]), [""; 0]);
+        }
+    }
+    // A hook that moves to the other repository before asking.
+    std::fs::write(repo.0.join("a.ts"), ts_function("a", 0)).unwrap();
+    let moved = format!("cd '{}' && ", other.0.display());
+    assert_eq!(changed(&repo.0, &other.0, &moved, &["-a"]), [""; 0]);
+    // The main work tree is not the linked one: each has its index.
+    std::fs::write(linked.0.join("a.ts"), ts_function("a", 0)).unwrap();
+    assert_eq!(changed(&linked.0, &repo.0, "", &["-a"]), [""; 0]);
 }
 
 #[test]
