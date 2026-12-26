@@ -22,6 +22,9 @@ const SECTION_NAME_MAX: usize = 40;
 /// A section is cut line by line only while less than this many quarters of the room
 /// are used; past that it is dropped whole, so the output does not stop mid-list.
 const PARTIAL_BELOW_QUARTERS: u128 = 3;
+/// The section naming every test file to run: whatever room is left, it is cut line by
+/// line and never dropped whole, since each name counts by itself.
+pub(crate) const ALL_TESTS: &str = "tests_by_directory";
 /// Room kept for the `… N more lines cut` marker of a partially shown block.
 const MARKER_RESERVE: usize = 40;
 /// Headers longer than this are clipped, so they cannot eat the budget.
@@ -139,7 +142,8 @@ pub struct Section {
 /// When it has to be cut, trailing sections are dropped whole and named in the notice
 /// (`; cut: a, b`), instead of stopping wherever the budget runs out. The first section
 /// that does not fit is cut line by line only if what comes before it takes less than
-/// three quarters of the room, and the notice says how many of its lines were kept.
+/// three quarters of the room (or it is `ALL_TESTS`), and the notice says how many of its
+/// lines were kept.
 ///
 /// A section that writes nothing (no lines, or a single empty one) is neither counted nor
 /// named as cut. A cut output stays within the budget as long as the notice alone does:
@@ -181,7 +185,7 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
 
     let mut cut: Vec<String> = Vec::new();
     if let Some(s) = sections.get(kept) {
-        let lines = if cuts_by_line(body.len(), room) {
+        let lines = if s.name == ALL_TESTS || cuts_by_line(body.len(), room) {
             s.lines
                 .iter()
                 .take_while(|l| push_within(&mut body, l, room))
@@ -203,6 +207,21 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
     let cut = format!("; cut: {}", clip(&name_list(&cut), CUT_NAMES_MAX));
     let notice = truncation_notice(&shown, &cut, all.len(), token_budget, hint);
     join(&header, Some(&notice), "\n", &[body])
+}
+
+/// Whether `fit_sections` shows the section `name` whole, given that its notice stays
+/// within `NOTICE_RESERVE`.
+pub(crate) fn keeps_whole(sections: &[Section], name: &str, token_budget: usize) -> bool {
+    let written = |sections: &[Section]| {
+        let lines = sections.iter().filter(|s| s.lines != [""]);
+        let bytes: usize = lines.flat_map(|s| &s.lines).map(|l| l.len() + 1).sum();
+        bytes.saturating_sub(1)
+    };
+    let upto = sections.iter().position(|s| s.name == name);
+    let upto = upto.map_or(sections.len(), |i| i + 1);
+    let room = token_budget.saturating_mul(CHARS_PER_TOKEN);
+    fits_whole(written(sections), token_budget)
+        || written(&sections[..upto]) <= room.saturating_sub(NOTICE_RESERVE)
 }
 
 /// Whether a section that does not fit is still cut line by line, given how much of the

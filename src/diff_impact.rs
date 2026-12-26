@@ -672,22 +672,8 @@ impl DiffImpact {
             }
         }
         indirect.retain(|f| !direct.contains(f));
-        json!({ "direct": names_by_dir(&direct), "indirect": names_by_dir(&indirect) })
+        query::tests_by_directory(&direct, &indirect)
     }
-}
-
-/// File names joined per directory (`.` for top-level files): `dir: a.ts, b.ts`, so a
-/// long list of files takes a line per directory.
-fn names_by_dir<'a>(files: &BTreeSet<&'a str>) -> BTreeMap<&'a str, String> {
-    let mut by_dir: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for f in files {
-        let (dir, name) = f.rsplit_once('/').unwrap_or((".", f));
-        by_dir.entry(dir).or_default().push(name);
-    }
-    by_dir
-        .into_iter()
-        .map(|(dir, names)| (dir, names.join(", ")))
-        .collect()
 }
 
 /// Nodes a changed range belongs to: each symbol (or the file, for top-level code) with

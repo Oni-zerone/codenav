@@ -117,6 +117,9 @@ pub struct Server {
     embeddings: Option<Embeddings>,
     /// A shorter view of the last tool's result, for a text answer over its budget.
     summary: Option<Value>,
+    /// The section of `summary` that must not be cut when one of these other views can be
+    /// shown whole instead.
+    instead: Option<(&'static str, Vec<Value>)>,
     /// What the last tool did otherwise than the caller said (a node found somewhere else,
     /// an argument ignored): shown first in its answer.
     notes: Vec<String>,
@@ -147,6 +150,7 @@ impl Server {
             clock: 0,
             embeddings: None,
             summary: None,
+            instead: None,
             notes: Vec::new(),
         }
     }
@@ -472,6 +476,7 @@ impl Server {
         let budget = token_budget(a)?;
         let (a, ignored) = arguments::with_target(name, a)?;
         self.summary = None;
+        self.instead = None;
         self.notes.clear();
         let unknown = unknown_arguments(name, &a);
         let v = self
@@ -486,6 +491,7 @@ impl Server {
             ));
         }
         let summary = self.summary.take();
+        let instead = self.instead.take();
         Ok(match v {
             Value::String(text) => noted_text(text, &notes),
             v if format == "json" => serde_json::to_string(&with_notes(v, &notes))?,
@@ -495,7 +501,10 @@ impl Server {
                     text
                 } else {
                     // Too long: the tool's summary, if it has one, so what gets cut matters least.
-                    fit_noted(summary.as_ref().unwrap_or(&v), &notes, budget, hint)
+                    let view = summary.as_ref().unwrap_or(&v);
+                    instead
+                        .and_then(|(kept, views)| whole_instead(view, kept, &views, &notes, budget))
+                        .unwrap_or_else(|| fit_noted(view, &notes, budget, hint))
                 }
             }
         })
@@ -752,6 +761,7 @@ impl Server {
                 let limit = uint(a, "limit", 200)?;
                 let impact = query::impact_of(g, i, depth, min_confidence(a)?);
                 self.summary = Some(impact.summary(g, limit));
+                self.instead = Some((query::DIRECT, impact.within_limit(g, limit)));
                 Ok(impact.full(g, limit))
             }
             "diff_impact" => {
@@ -919,6 +929,22 @@ fn fit_noted(v: &Value, notes: &[String], budget: usize, hint: &str) -> String {
         return output::fit_value(v, budget, hint);
     }
     output::fit_sections("", &noted_sections(v, notes), budget, hint)
+}
+
+/// The first of `views` that `budget` shows whole, if it would cut the section `kept` of
+/// `view`.
+fn whole_instead(
+    view: &Value,
+    kept: &str,
+    views: &[Value],
+    notes: &[String],
+    budget: usize,
+) -> Option<String> {
+    if output::keeps_whole(&noted_sections(view, notes), kept, budget) {
+        return None;
+    }
+    let mut texts = views.iter().map(|v| noted_lines(v, notes).join("\n"));
+    texts.find(|text| output::fits_whole(text.len(), budget))
 }
 
 /// The sections of a tool's answer: one `resolution` section with the `note:` line for
@@ -1385,7 +1411,7 @@ fn base_tool_definitions() -> Value {
                 "id": { "type": "string", "description": "Symbol or file (id, unique name or path)." },
                 "depth": { "type": "integer", "description": "Max dependency hops from a test to the target (1-8, default 4)." },
                 "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Least confidence of the edges followed (default inferred; ambiguous adds tests reached through name guesses)." },
-                "limit": { "type": "integer", "description": "Test files listed (default 50)." }
+                "limit": { "type": "integer", "description": "Test files detailed (default 50)." }
             }, "required": ["id"] }
         },
         {

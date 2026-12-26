@@ -116,6 +116,10 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   request. Narrow first, and raise `token_budget` (up to 100000) only if you need the rest.
   `format: "json"` returns the full structured result with no budget, except in `explore` and
   `read_code`.
+- **`limit` is not the budget.** In `impact_analysis` and `tests_for`, a `beyond_limit` line says
+  what `limit` left out and the `limit` that brings it back; `token_budget` does not. The test
+  files are all named anyway in `tests_by_directory`, unless the answer is cut or has no
+  `tests_by_directory`: then raise `token_budget`.
 - **Check the confidence.** Calls are resolved by name, without a type checker, so an edge can
   be wrong. Answers label edges that are not `exact`:
   - `inferred`: one candidate, found by proximity or unique in the repository;
