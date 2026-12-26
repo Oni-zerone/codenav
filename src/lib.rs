@@ -41,6 +41,8 @@ mod python_scopes;
 pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;
+#[cfg(all(test, feature = "indexer"))]
+mod test_git;
 #[cfg(feature = "indexer")]
 pub mod tests_for;
 #[cfg(feature = "indexer")]

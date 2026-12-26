@@ -466,6 +466,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
+| `src/test_git.rs` | Git for the tests, unit and integration: ignores the repository of a hook they run from |
 | `src/lib.rs` | The library: the graph format always, everything else with the default `indexer` feature |
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
 
