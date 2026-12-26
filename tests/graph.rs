@@ -1884,6 +1884,399 @@ fn tests_for_review_cases() {
 }
 
 #[test]
+fn an_empty_tests_for_says_what_it_does_not_cover() {
+    let repo = TempRepo::new(
+        "testsfor-empty",
+        &[
+            // Two `reload`s: the call of `use_it`, which has a test, may be to either.
+            ("lib/a.py", "def reload():\n    pass\n".into()),
+            ("lib/b.py", "def reload():\n    pass\n".into()),
+            ("app/use.py", "def use_it():\n    reload()\n".into()),
+            (
+                "app/test_use.py",
+                "from use import use_it\n\ndef test_use():\n    use_it()\n".into(),
+            ),
+            ("lib/alone.py", "def alone():\n    pass\n".into()),
+        ],
+    );
+    let tests_for = |args: Value| json_in(&repo, "tests_for", args);
+    let meaning = "no test uses this code, directly or through other code, within depth 4; \
+                   tests that launch the program or read files as text are not seen";
+
+    let v = tests_for(json!({ "id": "lib/alone.py::alone" }));
+    assert_eq!(v["test_files"], 0, "{v:#}");
+    assert_eq!(v["direct"], json!([]), "{v:#}");
+    assert_eq!(v["note"], meaning);
+
+    // The dependents left out are counted, and the suggestion finds them.
+    let v = tests_for(json!({ "id": "lib/a.py::reload" }));
+    assert_eq!(v["test_files"], 0, "{v:#}");
+    assert_eq!(
+        v["note"],
+        format!(
+            "{meaning}; 2 dependents left out, reached only through relations below \
+             min_confidence=inferred: min_confidence=ambiguous follows them"
+        )
+    );
+    let v = tests_for(json!({ "id": "lib/a.py::reload", "min_confidence": "ambiguous" }));
+    assert_eq!(v["test_files"], 1, "{v:#}");
+    assert!(v.get("note").is_none(), "{v:#}");
+    let v = tests_for(json!({ "id": "app/use.py::use_it" }));
+    assert_eq!(v["test_files"], 1, "{v:#}");
+    assert!(v.get("note").is_none(), "{v:#}");
+
+    // In text it comes before the empty lists.
+    let (_, text) = tool_text_in(&repo.0, "tests_for", json!({ "id": "lib/alone.py" }));
+    assert!(
+        text.contains(&format!("\nnote: {meaning}\ndirect: []")),
+        "{text}"
+    );
+}
+
+/// A module tested directly by 12 files of `src/units` and, through `src/plan/plan.ts`,
+/// by 50 of `src/plan`: more test files than the default limit of `tests_for`.
+fn shared_module_repo(name: &str) -> TempRepo {
+    let mut files = vec![
+        (
+            "src/units/units.ts".to_string(),
+            "export function toKilos(x: number) { return x; }\n".to_string(),
+        ),
+        (
+            "src/plan/plan.ts".to_string(),
+            "import { toKilos } from \"../units/units\";\n\
+             export function load(x: number) { return toKilos(x); }\n"
+                .to_string(),
+        ),
+    ];
+    for i in 0..12 {
+        files.push((
+            format!("src/units/u{i:02}.test.ts"),
+            format!(
+                "import {{ toKilos }} from \"./units\";\n\
+                 export function checksUnits{i}() {{ return toKilos({i}); }}\n"
+            ),
+        ));
+    }
+    for i in 0..50 {
+        files.push((
+            format!("src/plan/p{i:02}.test.ts"),
+            format!(
+                "import {{ load }} from \"./plan\";\n\
+                 export function checksPlan{i}() {{ return load({i}); }}\n"
+            ),
+        ));
+    }
+    let refs: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    TempRepo::new(name, &refs)
+}
+
+/// `prefix00.test.ts, prefix01.test.ts, …`: `n` test files as listed per directory.
+fn test_names(prefix: &str, n: usize) -> String {
+    let names: Vec<String> = (0..n).map(|i| format!("{prefix}{i:02}.test.ts")).collect();
+    names.join(", ")
+}
+
+#[test]
+fn the_limit_leaves_every_test_file_in_the_answer() {
+    let repo = shared_module_repo("limit-tests");
+    let all_tests = json!({
+        "direct": { "src/units": test_names("u", 12) },
+        "indirect": { "src/plan": test_names("p", 50) },
+    });
+
+    // The default limit details 50 of the 62 test files, and names them all.
+    let id = "src/units/units.ts";
+    let v = json_in(&repo, "tests_for", json!({ "id": id }));
+    assert_eq!(v["test_files"], 62, "{v:#}");
+    assert_eq!(v["truncated"], true, "{v:#}");
+    assert_eq!(
+        v["beyond_limit"],
+        "12 of 62 test files only named, without symbols and path; limit=62 details all"
+    );
+    assert_eq!(v["tests_by_directory"], all_tests, "{v:#}");
+    assert_eq!(v["direct"].as_array().unwrap().len(), 12);
+    assert_eq!(v["indirect"].as_array().unwrap().len(), 38);
+    // The limit it suggests details everything, and nothing new is said.
+    let v = json_in(&repo, "tests_for", json!({ "id": id, "limit": 62 }));
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["target", "test_files", "truncated", "direct", "indirect"]
+    );
+    // In text too.
+    let (_, text) = tool_text_in(&repo.0, "tests_for", json!({ "id": id, "limit": 3 }));
+    assert!(
+        text.contains("beyond_limit: 59 of 62 test files")
+            && text.contains(&format!("src/plan: {}", test_names("p", 50))),
+        "{text}"
+    );
+
+    // impact_analysis: the limit cuts the dependents, not the test files.
+    let whole = json_in(&repo, "impact_analysis", json!({ "id": id }));
+    assert!(
+        whole.get("beyond_limit").is_none() && whole.get("tests_by_directory").is_none(),
+        "{whole:#}"
+    );
+    let v = json_in(&repo, "impact_analysis", json!({ "id": id, "limit": 5 }));
+    assert_eq!(v["affected_symbols"], whole["affected_symbols"], "{v:#}");
+    assert_eq!(v["truncated"], true, "{v:#}");
+    let listed = v["by_file"].as_object().unwrap();
+    assert_eq!(listed.len(), v["affected_files"], "{v:#}");
+    let dependents: usize = whole["by_file"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|hits| hits.as_array().unwrap().len())
+        .sum();
+    assert_eq!(
+        v["beyond_limit"],
+        format!(
+            "{} of {dependents} dependents not listed ({} more files); limit={dependents} lists all",
+            dependents - 5,
+            63 - listed.len()
+        )
+    );
+    assert_eq!(v["tests_by_directory"], all_tests, "{v:#}");
+    let v = json_in(
+        &repo,
+        "impact_analysis",
+        json!({ "id": id, "limit": dependents }),
+    );
+    assert_eq!(v, whole);
+    // In text, whole or summary first.
+    for budget in [2000, 20_000] {
+        let (_, text) = tool_text_in(
+            &repo.0,
+            "impact_analysis",
+            json!({ "id": id, "limit": 5, "token_budget": budget }),
+        );
+        assert!(
+            text.contains("beyond_limit: ") && text.matches(".test.ts").count() >= 62,
+            "{text}"
+        );
+    }
+}
+
+/// The budget a cut answer suggests to see everything.
+fn suggested_budget(text: &str) -> usize {
+    let notice = text.lines().next().unwrap();
+    assert!(notice.starts_with("[!] TRUNCATED"), "{notice}");
+    let after = notice.split("token_budget=").nth(1).unwrap();
+    after.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn tests_for_too_long_for_the_budget_names_every_test_first() {
+    let repo = shared_module_repo("tests-summary");
+    let run = |budget: usize| {
+        let (ok, text) = tool_text_in(
+            &repo.0,
+            "tests_for",
+            json!({ "id": "src/units/units.ts", "limit": 62, "token_budget": budget }),
+        );
+        assert!(ok, "{text}");
+        text.trim_end().to_string()
+    };
+    let full = run(100_000);
+    assert!(!full.contains("tests_by_directory"), "{full}");
+
+    // Cut: every test file, direct first, then the detail that fits.
+    let cut = run(2000);
+    let names = format!(
+        "\ntests_by_directory:\n  direct: {{src/units: {}}}\n  indirect:\n    src/plan: {}\ndirect:\n",
+        test_names("u", 12),
+        test_names("p", 50)
+    );
+    assert!(cut.contains(&names), "{cut}");
+    assert!(cut.contains("test_files: 62"), "{cut}");
+    assert!(
+        cut.lines().next().unwrap().contains("; cut: indirect ("),
+        "{cut}"
+    );
+    assert!(cut.len() <= 2000 * 3, "{}", cut.len());
+
+    // The budget it suggests shows the whole answer, without the summary.
+    let suggested = suggested_budget(&cut);
+    assert_eq!(suggested, full.len().div_ceil(3));
+    assert_eq!(run(suggested), full);
+    // Around the threshold, 25% over the budget: whole just above, cut just below.
+    let threshold = (full.len() * 4).div_ceil(5 * 3);
+    assert_eq!(run(threshold + 1), full);
+    let below = run(threshold - 1);
+    assert!(below.contains(&names), "{below}");
+    assert_eq!(suggested_budget(&below), suggested);
+
+    // The smallest budget names the tests that fit, direct first.
+    let small = run(200);
+    assert!(small.len() <= 200 * 3, "{small}");
+    assert!(small.contains("u00.test.ts, u01.test.ts"), "{small}");
+}
+
+#[test]
+fn all_the_tests_of_an_impact_leave_its_direct_dependents_in() {
+    // A module used directly by 54 files in 6 directories, each tested by 3 files there:
+    // the default limit leaves out most of the tests.
+    let mut files = vec![(
+        "src/lib/core.ts".to_string(),
+        "export function core(x: number) { return x; }\n".to_string(),
+    )];
+    for i in 0..54 {
+        let dir = format!("src/app/area{}", i % 6);
+        files.push((
+            format!("{dir}/use{i:02}.ts"),
+            format!(
+                "import {{ core }} from \"../../lib/core\";\n\
+                 export function use{i:02}() {{ return core({i}); }}\n"
+            ),
+        ));
+        for t in ["a", "b", "c"] {
+            files.push((
+                format!("{dir}/use{i:02}{t}.test.ts"),
+                format!(
+                    "import {{ use{i:02} }} from \"./use{i:02}\";\n\
+                     export function checks{i:02}{t}() {{ return use{i:02}(); }}\n"
+                ),
+            ));
+        }
+    }
+    let refs: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    let repo = TempRepo::new("impact-direct-and-tests", &refs);
+    let impact = |limit: usize, budget: usize| -> String {
+        let args = json!({ "id": "src/lib/core.ts", "limit": limit, "token_budget": budget });
+        let (ok, text) = tool_text_in(&repo.0, "impact_analysis", args);
+        assert!(ok, "{text}");
+        text
+    };
+    let directs = |text: &str| {
+        let named = |i: &usize| text.contains(&format!("use{i:02}.ts"));
+        (0..54).filter(named).count()
+    };
+    let all_tests = |text: &str| {
+        let named = |i: usize, t: &str| text.contains(&format!("use{i:02}{t}.test.ts"));
+        (0..54).all(|i| ["a", "b", "c"].iter().all(|t| named(i, t)))
+    };
+
+    // The default budget has room for both.
+    let text = impact(200, 2000);
+    assert_eq!(directs(&text), 54, "{text}");
+    assert!(all_tests(&text), "{text}");
+
+    // With less, the tests give way: more room never names fewer direct dependents, and
+    // where the answer without the tests fits whole, it is given instead of a cut one (at
+    // the lower limit, which leaves few indirect dependents in).
+    let (mut instead, mut partial) = (0, 0);
+    for limit in [110, 200] {
+        let mut most = 0;
+        for budget in (200..3000).step_by(20) {
+            let text = impact(limit, budget);
+            let direct = directs(&text);
+            assert!(direct >= most, "{budget}: {direct} < {most}\n{text}");
+            most = direct;
+            let cut = text.starts_with("[!] TRUNCATED");
+            assert!(!cut || text.len() <= budget * 3, "{budget}: {}", text.len());
+            let tests = text.contains("tests_by_directory:\n");
+            if !cut && !tests {
+                assert_eq!(direct, 54, "{text}");
+                instead += 1;
+            }
+            partial += usize::from(cut && tests && !all_tests(&text));
+        }
+        assert_eq!(most, 54);
+    }
+    assert!(instead > 0 && partial > 0, "{instead} {partial}");
+}
+
+#[test]
+fn the_tests_of_an_impact_come_first_only_when_they_take_less_room() {
+    let core = (
+        "src/lib/core.ts".to_string(),
+        "export function core(x: number) { return x; }\n".to_string(),
+    );
+    let user = |path: String, import: &str, called: &str, name: String| {
+        let code = format!(
+            "import {{ {called} }} from \"{import}\";\n\
+             export function {name}() {{ return {called}(1); }}\n"
+        );
+        (path, code)
+    };
+    let impact = |name: &str, files: &[(String, String)]| -> String {
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+        let repo = TempRepo::new(name, &refs);
+        let args = json!({ "id": "src/lib/core.ts::core", "token_budget": 2000 });
+        let (ok, text) = tool_text_in(&repo.0, "impact_analysis", args);
+        assert!(ok, "{text}");
+        text
+    };
+
+    // 100 files use the module and 200 tests use them, most beyond the limit: naming them
+    // takes more than the few within it, so they come after the direct dependents.
+    let mut files = vec![core.clone()];
+    for i in 0..100 {
+        let used = format!("use{i:02}");
+        let path = format!("src/app/{used}.ts");
+        files.push(user(path, "../lib/core", "core", used.clone()));
+        for t in ["a", "b"] {
+            let path = format!("src/app/{used}{t}.test.ts");
+            let name = format!("checks{i:02}{t}");
+            files.push(user(path, &format!("./{used}"), &used, name));
+        }
+    }
+    let text = impact("impact-tests-after", &files);
+    for i in 0..100 {
+        assert!(text.contains(&format!("use{i:02}.ts")), "use{i:02}: {text}");
+    }
+
+    // 250 tests use the module directly, in 5 directories: all of them by directory take
+    // less than the paths of those within the limit.
+    let mut files = vec![core];
+    for i in 0..30 {
+        let path = format!("src/app/feature{i:02}/use{i:02}.ts");
+        files.push(user(path, "../../lib/core", "core", format!("use{i:02}")));
+    }
+    for i in 0..250 {
+        let path = format!("src/features/area{}/components/w{i:03}.test.ts", i % 5);
+        files.push(user(
+            path,
+            "../../../lib/core",
+            "core",
+            format!("checks{i:03}"),
+        ));
+    }
+    let text = impact("impact-tests-first", &files);
+    let at = |field: &str| text.find(&format!("\n{field}:"));
+    let tests = at("tests_by_directory").unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        at("direct_dependents").is_some_and(|directs| tests < directs),
+        "{text}"
+    );
+}
+
+#[test]
+fn impact_names_the_tests_inside_source_files_beyond_the_limit() {
+    let repo = TempRepo::new(
+        "limit-inline-tests",
+        &[(
+            "src/parser.rs",
+            "pub fn parse() -> i32 { 1 }\n\npub fn run() -> i32 { parse() }\n\n\
+             #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    \
+             fn parses() { let x = parse(); }\n}\n"
+                .into(),
+        )],
+    );
+    let v = json_in(
+        &repo,
+        "impact_analysis",
+        json!({ "id": "src/parser.rs::parse", "limit": 1 }),
+    );
+    assert_eq!(
+        v["tests_by_directory"]["direct"],
+        json!({ "src": "parser.rs" }),
+        "{v:#}"
+    );
+}
+
+#[test]
 fn insights_are_deterministic_on_the_fixture() {
     let a = tool("insights", json!({}));
     let b = tool("insights", json!({}));
@@ -4018,9 +4411,9 @@ fn near_miss_results_are_returned_whole() {
         assert!(cut.len() <= budget * 3, "{name}: {} bytes", cut.len());
         let suggested = format!("token_budget={} would show all", full.len().div_ceil(3));
         assert!(notice.contains(&suggested), "{name}: {notice}");
-        // A structured answer names the section the cut fell in.
+        // A structured answer names what was cut: here an outline keeps every name.
         assert_eq!(
-            notice.contains("; cut: symbols ("),
+            notice.contains("; cut: symbol details. "),
             name == "file_outline",
             "{name}: {notice}"
         );
@@ -4274,6 +4667,137 @@ fn file_outline_is_never_larger_than_a_small_file() {
     for path in ["src/render.ts", "src/shapes.ts"] {
         assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
     }
+}
+
+#[test]
+fn file_outline_over_the_budget_keeps_the_importers() {
+    // Two modules of 90 functions and a type each: one imported by 3 files, the other by
+    // 120 in 6 directories.
+    let module = |name: &str| -> String {
+        let functions: String = (0..90)
+            .map(|i| {
+                format!(
+                    "export function {name}{i:02}(first: number, second: number): number {{\n  \
+                     const total = first + second;\n  const scaled = total * {i};\n  \
+                     return Math.round(scaled);\n}}\n"
+                )
+            })
+            .collect();
+        format!("export interface Pair {{\n  left: number;\n  right: number;\n}}\n{functions}")
+    };
+    let mut files = vec![
+        ("src/few.ts".to_string(), module("few")),
+        ("src/many.ts".to_string(), module("many")),
+    ];
+    for i in 0..3 {
+        files.push((
+            format!("app/few{i}.ts"),
+            format!(
+                "import {{ few0{i} }} from \"../src/few\";\nexport const f{i} = few0{i}(1, 2);\n"
+            ),
+        ));
+    }
+    for i in 0..120 {
+        files.push((
+            format!("app/area{}/user{i:03}.ts", i % 6),
+            format!(
+                "import {{ many00 }} from \"../../src/many\";\nexport const u{i} = many00({i}, 2);\n"
+            ),
+        ));
+    }
+    let refs: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    let repo = TempRepo::new("outline-budget", &refs);
+    let outline = |path: &str, detail: Option<&str>, budget: usize| {
+        let mut args = json!({ "path": path, "token_budget": budget });
+        if let Some(d) = detail {
+            args["detail"] = json!(d);
+        }
+        let (ok, text) = tool_text_in(&repo.0, "file_outline", args);
+        assert!(ok, "{text}");
+        text.trim_end().to_string()
+    };
+    let few = "\nimported_by: [app/few0.ts, app/few1.ts, app/few2.ts]\n";
+
+    // Over the budget: the importers, then every symbol by name.
+    let full = outline("src/few.ts", None, 100_000);
+    let cut = outline("src/few.ts", None, 2000);
+    assert!(
+        cut.contains(&format!("{few}symbol_ids: src/few.ts::<name>\nsymbols:\n")),
+        "{cut}"
+    );
+    assert!(cut.contains("name: few89;") && !cut.contains("signature: "));
+    let notice = cut.lines().next().unwrap();
+    assert!(
+        notice.contains("; cut: symbol details. ")
+            && notice.ends_with("or use get_symbol on the members you need."),
+        "{notice}"
+    );
+    // The budget it suggests shows the whole outline, signatures and all.
+    let suggested = suggested_budget(&cut);
+    assert_eq!(suggested, full.len().div_ceil(3));
+    assert_eq!(outline("src/few.ts", None, suggested), full);
+    // Around the threshold, 25% over the budget: whole just above, by name just below.
+    let threshold = (full.len() * 4).div_ceil(5 * 3);
+    assert_eq!(outline("src/few.ts", None, threshold + 1), full);
+    let below = outline("src/few.ts", None, threshold - 1);
+    assert!(below.contains(few) && below.contains("name: few89;"));
+    assert_eq!(suggested_budget(&below), suggested);
+    // Then the names are cut, never the importers.
+    let less = outline("src/few.ts", None, 600);
+    assert!(less.contains(few) && less.len() <= 600 * 3, "{less}");
+    assert!(
+        less.contains("; cut: symbol details, symbols (") && !less.contains("name: few89;"),
+        "{less}"
+    );
+    let least = outline("src/few.ts", None, 200);
+    assert!(
+        least.contains(few.trim_end()) && least.len() <= 200 * 3,
+        "{least}"
+    );
+
+    // Many importers: how many and where, with room for the symbols.
+    let many = outline("src/many.ts", None, 2000);
+    assert!(
+        many.contains("\nimported_by_count: 120\nimported_by_directory:")
+            && many.contains("app/area5: 20 files")
+            && many.contains("name: many89;"),
+        "{many}"
+    );
+    assert!(
+        many.contains("; cut: importer names, symbol details. "),
+        "{many}"
+    );
+    let least = outline("src/many.ts", None, 200);
+    assert!(
+        least.contains("imported_by_count: 120") && least.len() <= 200 * 3,
+        "{least}"
+    );
+
+    // A detail asked for is kept: the importers first, then the symbols that fit.
+    let asked = outline("src/few.ts", Some("signatures"), 2000);
+    assert!(
+        asked.contains(few) && asked.contains("signature: ") && !asked.contains("name: few89;"),
+        "{asked}"
+    );
+    let notice = asked.lines().next().unwrap();
+    assert!(
+        notice.contains("; cut: symbols (") && notice.contains("pass detail=names"),
+        "{notice}"
+    );
+    let names = outline("src/few.ts", Some("names"), 600);
+    assert!(
+        names.contains(few) && names.contains("; cut: symbols ("),
+        "{names}"
+    );
+
+    // JSON has no budget and keeps its shape.
+    let v = json_in(
+        &repo,
+        "file_outline",
+        json!({ "path": "src/many.ts", "token_budget": 200 }),
+    );
+    assert_eq!(v["imported_by"].as_array().unwrap().len(), 120);
+    assert!(v["symbols"][1]["signature"].is_string(), "{v:#}");
 }
 
 #[test]
@@ -5118,8 +5642,11 @@ fn an_id_with_several_namesakes_resolves_to_the_one_the_file_uses() {
         .chain([("find_paths", paths)])
     {
         let v = json_in(&repo, tool, args);
+        // tests_for adds that no test was found.
+        let note = v["note"].as_str().unwrap_or_default();
         assert_eq!(
-            v["note"], "resolved to src/a.ts::createStyle (not in src/c.ts)",
+            note.split("; ").next(),
+            Some("resolved to src/a.ts::createStyle (not in src/c.ts)"),
             "{tool}: {v}"
         );
     }
