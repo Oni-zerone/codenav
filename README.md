@@ -318,13 +318,25 @@ edges weigh half; `get_community` counts them separately (`ambiguous_edges`).
 Wherever an id is expected you can also pass a unique name (`Graph::load`, `UserService`) or a
 path: when it is ambiguous the tool answers with the list of candidate ids.
 
+Tools with a single target (`get_symbol`, `get_neighbors`, `get_community`, `impact_analysis`,
+`tests_for`, `file_outline`, `read_code`) take it as `id`, `path`, `file`, `symbol` or `name`,
+whichever of these they document. The documented one wins, with a note when another differs; without
+it, two different values are an error.
+
+An argument a tool does not know is ignored, and the answer starts with
+``note: unknown and ignored: `dept` ``; the error about a missing argument names it too.
+
 An id that names the wrong file (`src/types.ts::isFixed` when `isFixed` is in `src/use.ts`) does
 not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths` (both ends),
 `impact_analysis`, `tests_for` and `get_community`:
 
 - answer for the only symbol with that name, starting with
-  `note: resolved to src/use.ts::isFixed (not in src/types.ts)`;
-- with several symbols of that name, fail with `did you mean:` and their ids, nearest file first;
+  `note: resolved to src/use.ts::isFixed (not in src/types.ts)`; the case given wins over another
+  one (but a symbol of the named file in another case wins over those elsewhere that the file does
+  not use), and the note says when the name found differs in case;
+- with several symbols of that name, answer the same way for the only one the named file calls,
+  references, imports, inherits, reads or writes (`ambiguous` edges do not count), else fail with
+  `did you mean:` and their ids, nearest file first;
 - when the file exists and the name is defined nowhere, fail with the closest names in that file.
 
 Only a file is replaced: when the first segment is the owner of a member (`Client::run` when the
@@ -387,6 +399,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/live.rs` | The served graph kept up to date in the background |
+| `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
 | `src/lib.rs` | The library: the graph format always, everything else with the default `indexer` feature |
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |

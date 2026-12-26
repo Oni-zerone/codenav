@@ -4382,6 +4382,194 @@ fn mcp_session(requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Text of a tool called through `codenav serve`, and whether it succeeded.
+fn mcp_tool(name: &str, args: &Value) -> (bool, String) {
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": name, "arguments": args } });
+    let result = mcp_session(&[call])[0]["result"].clone();
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    (result["isError"] == false, text)
+}
+
+const SERVICE: &str = "web/src/lib/api.ts";
+
+#[test]
+fn a_target_is_accepted_under_the_names_other_tools_give_it() {
+    let file = |key: &str| json!({ key: SERVICE });
+    let lines = |key: &str| json!({ key: SERVICE, "start_line": 1, "end_line": 2 });
+    for (tool, given, documented) in [
+        ("impact_analysis", file("path"), file("id")),
+        ("tests_for", file("path"), file("id")),
+        (
+            "get_symbol",
+            json!({ "name": "UserService" }),
+            json!({ "id": "UserService" }),
+        ),
+        ("get_neighbors", file("file"), file("id")),
+        ("get_community", file("symbol"), file("id")),
+        ("read_code", lines("path"), lines("file")),
+        ("file_outline", file("file"), file("path")),
+    ] {
+        let expected = tool_text(tool, documented);
+        assert!(expected.0, "{tool}: {}", expected.1);
+        assert_eq!(tool_text(tool, given.clone()), expected, "{tool}");
+        let (ok, text) = mcp_tool(tool, &given);
+        assert_eq!(
+            (ok, text.trim_end()),
+            (true, expected.1.trim_end()),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn a_target_given_twice_is_the_documented_one_or_an_error() {
+    let lines = json!({ "file": SERVICE, "end_line": 2 });
+    let mut both = lines.clone();
+    both["path"] = json!("other.ts");
+    let (ok, text) = tool_text("read_code", both);
+    assert!(ok, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "note: `path` ignored: `file` is given\n{}",
+            tool_text("read_code", lines).1
+        )
+    );
+
+    let args = json!({ "path": SERVICE, "symbol": "UserService" });
+    for (ok, text) in [
+        tool_text("get_symbol", args.clone()),
+        mcp_tool("get_symbol", &args),
+    ] {
+        assert!(
+            !ok && text.contains("`path`") && text.contains("`symbol`"),
+            "{text}"
+        );
+        assert!(text.contains("pass only `id`"), "{text}");
+    }
+}
+
+#[test]
+fn a_missing_target_names_the_unknown_arguments_received() {
+    for (tool, args, message) in [
+        (
+            "get_symbol",
+            json!({ "target": "x", "depth": 1 }),
+            "missing required argument `id` (got `target`, `depth`)",
+        ),
+        (
+            "impact_analysis",
+            json!({ "depth": 1 }),
+            "missing required argument `id`",
+        ),
+        (
+            "explore",
+            json!({ "query": "helper", "seeds": [] }),
+            "missing required argument `question` (got `query`)",
+        ),
+        ("explore", json!({}), "missing required argument `question`"),
+        (
+            "find_paths",
+            json!({ "source": "a", "to": "b" }),
+            "missing required argument `from` (got `source`)",
+        ),
+        (
+            "find_usages",
+            json!({ "symbol": "x" }),
+            "pass `name`, or a field as `of` (got `symbol`)",
+        ),
+        (
+            "get_community",
+            json!({ "number": 1 }),
+            "pass `id` (a node in the community) or `community` (its number) (got `number`)",
+        ),
+    ] {
+        assert_eq!(mcp_tool(tool, &args), (false, message.to_string()));
+        let (ok, text) = tool_text(tool, args);
+        assert!(!ok && text.contains(message), "{tool}: {text}");
+    }
+}
+
+/// A valid call of every tool.
+fn tool_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("graph_overview", json!({ "top": 3 })),
+        ("module_graph", json!({ "depth": 2 })),
+        ("get_community", json!({ "path": SERVICE })),
+        ("explore", json!({ "seeds": ["UserService"] })),
+        ("search_symbols", json!({ "query": "UserService" })),
+        ("find_usages", json!({ "name": "id" })),
+        ("get_symbol", json!({ "symbol": "UserService" })),
+        ("get_neighbors", json!({ "id": "UserService" })),
+        (
+            "find_paths",
+            json!({ "from": "UserService", "to": SERVICE }),
+        ),
+        ("file_outline", json!({ "file": SERVICE })),
+        ("list_projects", json!({})),
+        ("diff_impact", json!({ "path": "web" })),
+        ("insights", json!({ "top": 2 })),
+        (
+            "tests_for",
+            json!({ "id": SERVICE, "min_confidence": "exact" }),
+        ),
+        ("find_cycles", json!({ "level": "file" })),
+        ("audit_edges", json!({ "path": "web" })),
+        (
+            "impact_analysis",
+            json!({ "id": SERVICE, "min_confidence": "exact" }),
+        ),
+        ("read_code", json!({ "file": SERVICE, "end_line": 3 })),
+        ("reindex", json!({})),
+    ]
+}
+
+#[test]
+fn unknown_arguments_are_noted_first_by_every_tool() {
+    let request = |id: usize, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let mut requests = vec![request(0, "tools/list", json!({}))];
+    let calls = tool_calls();
+    for (tool, args) in &calls {
+        let mut plain = args.clone();
+        plain["token_budget"] = json!(4000);
+        let mut noted = plain.clone();
+        noted["dept"] = json!(3);
+        noted["kind"] = json!("x");
+        let mut as_json = noted.clone();
+        as_json["format"] = json!("json");
+        for args in [plain, noted, as_json] {
+            let params = json!({ "name": tool, "arguments": args });
+            requests.push(request(requests.len(), "tools/call", params));
+        }
+    }
+    let answers = mcp_session(&requests);
+    let listed = answers[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), calls.len(), "a tool is not tried");
+
+    let note = "unknown and ignored: `dept`, `kind`";
+    for (answers, (tool, _)) in answers[1..].chunks(3).zip(&calls) {
+        let text = |i: usize| answers[i]["result"]["content"][0]["text"].as_str().unwrap();
+        let ok = |i: usize| answers[i]["result"]["isError"] == false;
+        assert!(ok(0) && ok(1), "{tool}: {} {}", text(0), text(1));
+        assert!(!text(0).contains("unknown and"), "{tool}: {}", text(0));
+        let first = format!("note: {note}\n");
+        assert!(text(1).starts_with(&first), "{tool}: {}", text(1));
+        if !matches!(*tool, "explore" | "read_code") {
+            let v: Value = serde_json::from_str(text(2)).unwrap();
+            let noted = v["note"].as_str().unwrap_or_default();
+            assert!(noted.starts_with(note), "{tool}: {v}");
+        }
+    }
+
+    // The same from the command line, after where the symbol was found.
+    let args = json!({ "id": "web/src/gone.ts::UserService", "dept": 1 });
+    let (ok, text) = tool_text("get_symbol", args);
+    let first = text.lines().next().unwrap();
+    assert!(ok && first.starts_with("note: resolved to "), "{text}");
+    assert!(first.ends_with("; unknown and ignored: `dept`"), "{text}");
+}
+
 #[test]
 fn mcp_resources_and_prompts() {
     let lines = mcp_session(&[
@@ -4702,6 +4890,91 @@ fn an_owner_that_is_not_a_file_is_suggested_not_resolved() {
     assert_eq!(v["id"], "src/server.ts::Server::run", "{v}");
 }
 
+/// `Which` is a type of `src/a.ts`; `src/c.ts` uses it for a field called `which`.
+#[test]
+fn an_id_in_the_case_given_is_not_a_field_in_another_case() {
+    let repo = TempRepo::new(
+        "relocated-case",
+        &[
+            (
+                "src/a.ts",
+                "export type Which = \"missing\" | \"fix\" | \"all\";\n".into(),
+            ),
+            (
+                "src/c.ts",
+                "import { type Which } from \"./a\";\n\n\
+                 export type Options = { which: Which; note?: string };\n"
+                    .into(),
+            ),
+        ],
+    );
+    for (id, node, note) in [
+        (
+            "src/c.ts::Which",
+            "src/a.ts::Which",
+            "resolved to src/a.ts::Which (not in src/c.ts)",
+        ),
+        (
+            "src/c.ts::which",
+            "src/c.ts::Options::which",
+            "resolved to src/c.ts::Options::which",
+        ),
+        (
+            "src/c.ts::WHICH",
+            "src/a.ts::Which",
+            "resolved to src/a.ts::Which (not in src/c.ts; its name differs in case)",
+        ),
+    ] {
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!((&v["id"], &v["note"]), (&json!(node), &json!(note)), "{v}");
+    }
+}
+
+#[test]
+fn fields_of_other_files_do_not_hide_a_symbol_in_another_case() {
+    let field = |ty: &str, name: &str| format!("export type {ty} = {{ {name}: number }};\n");
+    let config = "export class Config { x = 1; }\n".to_string();
+    let user = "import { Config } from \"./a\";\n\
+                export function run(c: Config) { return c; }\n"
+        .to_string();
+    let own = (
+        "hidden-own",
+        vec![
+            ("src/c.ts", "export function Load() { return 1; }\n".into()),
+            ("src/d.ts", field("Opts", "load")),
+        ],
+        "src/c.ts::load",
+        "resolved to src/c.ts::Load (its name differs in case)",
+    );
+    let elsewhere = "resolved to src/a.ts::Config (not in src/d.ts; its name differs in case)";
+    let one_field = (
+        "hidden-by-one",
+        vec![
+            ("src/a.ts", config.clone()),
+            ("src/b.ts", field("B", "config")),
+            ("src/d.ts", user.clone()),
+        ],
+        "src/d.ts::config",
+        elsewhere,
+    );
+    let two_fields = (
+        "hidden-by-two",
+        vec![
+            ("src/a.ts", config),
+            ("src/b.ts", field("B", "config")),
+            ("src/c.ts", field("C", "config")),
+            ("src/d.ts", user),
+        ],
+        "src/d.ts::config",
+        elsewhere,
+    );
+    for (name, files, id, note) in [own, one_field, two_fields] {
+        let repo = TempRepo::new(name, &files);
+        let v = json_in(&repo, "get_symbol", json!({ "id": id }));
+        assert_eq!(v["note"], note, "{name}: {v}");
+    }
+}
+
 #[test]
 fn notes_do_not_deny_the_file_the_symbol_is_in() {
     let repo = relocation_repo("relocated-tail");
@@ -4755,6 +5028,46 @@ fn an_id_with_several_namesakes_lists_them_nearest_first() {
             "{tool}: {text}"
         );
     }
+}
+
+#[test]
+fn an_id_with_several_namesakes_resolves_to_the_one_the_file_uses() {
+    let create = |arg: &str| format!("export function createStyle({arg}) {{ return 1 }}\n");
+    let repo = TempRepo::new(
+        "namesake-used",
+        &[
+            ("src/a.ts", create("name: string")),
+            ("src/b.ts", create("id: number")),
+            (
+                "src/c.ts",
+                "import { createStyle } from \"./a\";\n\n\
+                 export function run() {\n  return createStyle(\"x\");\n}\n"
+                    .into(),
+            ),
+            ("src/d.ts", "export const other = 1;\n".into()),
+        ],
+    );
+    let paths = json!({ "from": "src/c.ts::run", "to": "src/c.ts::createStyle" });
+    let others = id_tools("src/c.ts::createStyle").into_iter();
+    for (tool, args) in others
+        .filter(|(tool, _)| *tool != "find_paths")
+        .chain([("find_paths", paths)])
+    {
+        let v = json_in(&repo, tool, args);
+        assert_eq!(
+            v["note"], "resolved to src/a.ts::createStyle (not in src/c.ts)",
+            "{tool}: {v}"
+        );
+    }
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/d.ts::createStyle" }),
+    );
+    assert!(
+        !ok && text.contains("did you mean:\nsrc/a.ts::createStyle\nsrc/b.ts::createStyle"),
+        "{text}"
+    );
 }
 
 #[test]
