@@ -350,6 +350,7 @@ fn short(sha: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_git;
 
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
@@ -357,6 +358,7 @@ mod tests {
     struct Dir(PathBuf);
     impl Dir {
         fn new(name: &str) -> Dir {
+            test_git::detach_process();
             let d = std::env::temp_dir().join(format!("codenav-vcs-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
@@ -415,14 +417,24 @@ mod tests {
 
     /// Commits everything under `d`, a new repository.
     fn commit(d: &Dir) {
-        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
-        let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"];
         for args in [
             &["init", "-q"][..],
             &["-c", "core.autocrlf=false", "add", "-A"],
-            &[&identity[..], &commit[..]].concat(),
+            &["commit", "-q", "-m", "x"],
         ] {
-            assert!(git(&d.0, args).is_some(), "git {args:?}");
+            let out = test_git::run(&d.0, args).unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+    }
+
+    #[test]
+    fn tests_run_from_a_hook_leave_its_repository_alone() {
+        let d = Dir::new("hook");
+        for test in [
+            "reads_old_files_exactly_and_in_order",
+            "reads_branch_packed_and_detached_heads",
+        ] {
+            test_git::check_from_a_hook(&d.0, &format!("vcs::tests::{test}"));
         }
     }
 

@@ -2276,6 +2276,7 @@ pub(crate) mod tests {
 
     impl TempRepo {
         pub(crate) fn new(name: &str, files: &[(&str, &str)]) -> TempRepo {
+            crate::test_git::detach_process();
             let dir =
                 std::env::temp_dir().join(format!("codenav-unit-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);

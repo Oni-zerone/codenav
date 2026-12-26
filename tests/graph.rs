@@ -6,8 +6,11 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "../src/test_git.rs"]
+mod test_git;
+
 fn codenav() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_codenav"))
+    test_git::detached(Command::new(env!("CARGO_BIN_EXE_codenav")))
 }
 
 fn fixture() -> &'static Path {
@@ -1671,28 +1674,7 @@ fn overview_reports_the_indexed_commit() {
         "{index}"
     );
 
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&repo.0)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    let git = |args: &[&str]| git_in(&repo.0, args);
     git(&["init", "-q", "-b", "main"]);
     std::fs::write(repo.0.join(".gitignore"), ".codenav/\n").unwrap();
     git(&["add", "."]);
@@ -1902,11 +1884,15 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
     let tests_for = |args: Value| json_in(&repo, "tests_for", args);
     let meaning = "no test uses this code, directly or through other code, within depth 4; \
                    tests that launch the program or read files as text are not seen";
+    let paths = format!(
+        "tests are recognised by path: {}",
+        codenav::tests_for::CONVENTIONS
+    );
 
     let v = tests_for(json!({ "id": "lib/alone.py::alone" }));
     assert_eq!(v["test_files"], 0, "{v:#}");
     assert_eq!(v["direct"], json!([]), "{v:#}");
-    assert_eq!(v["note"], meaning);
+    assert_eq!(v["note"], format!("{meaning}; {paths}"));
 
     // The dependents left out are counted, and the suggestion finds them.
     let v = tests_for(json!({ "id": "lib/a.py::reload" }));
@@ -1915,7 +1901,7 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
         v["note"],
         format!(
             "{meaning}; 2 dependents left out, reached only through relations below \
-             min_confidence=inferred: min_confidence=ambiguous follows them"
+             min_confidence=inferred: min_confidence=ambiguous follows them; {paths}"
         )
     );
     let v = tests_for(json!({ "id": "lib/a.py::reload", "min_confidence": "ambiguous" }));
@@ -1928,7 +1914,7 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
     // In text it comes before the empty lists.
     let (_, text) = tool_text_in(&repo.0, "tests_for", json!({ "id": "lib/alone.py" }));
     assert!(
-        text.contains(&format!("\nnote: {meaning}\ndirect: []")),
+        text.contains(&format!("\nnote: {meaning}; {paths}\ndirect: []")),
         "{text}"
     );
 }
@@ -2538,26 +2524,19 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// Runs git in `root` with a throwaway identity and returns its trimmed stdout.
 fn git_in(root: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
+    let out = test_git::run(root, args).unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn tests_run_from_a_hook_leave_its_repository_alone() {
+    let repo = TempRepo::new("hook", &[("a.py", "x = 1\n".into())]);
+    test_git::check_from_a_hook(&repo.0, "overview_reports_the_indexed_commit");
 }
 
 #[test]
@@ -4921,7 +4900,9 @@ fn tool_takes_the_path_positionally_or_as_a_flag() {
         )
     };
     let f = fixture().as_os_str();
-    let name: &std::ffi::OsStr = "graph_overview".as_ref();
+    // Not `graph_overview`: it says when the index was built, and another test may build the
+    // one of the shared fixture again between two runs.
+    let name: &std::ffi::OsStr = "module_graph".as_ref();
     let empty: &std::ffi::OsStr = "{}".as_ref();
     let flag: &std::ffi::OsStr = "--path".as_ref();
     let positional = run(&[name, empty, f]);

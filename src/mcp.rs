@@ -27,23 +27,19 @@ use std::sync::Arc;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "codenav exposes a pre-built graph of this repository. \
-Nodes are files, symbols (classes, structs, interfaces/traits/protocols, functions, methods, ...) \
-with their fields (of types, and keys of constants: `<file>::<Owner>::<field>`), \
-external packages and JS/TS runtime globals (global:localStorage, global:fetch, ...: who uses them); \
-edges are contains, imports, calls, inherits, references, and reads and writes of a field. \
-Start with graph_overview or module_graph for the big picture (get_community for structural clusters); for a question about specific code \
-call explore first, which returns the relevant subgraph in one call. Use search_symbols to get node ids, \
-then get_symbol, get_neighbors, find_paths and impact_analysis to explore relations. \
-For who uses a field, key or string call find_usages: with `of` (its owner) the uses linked to that field, then \
-as `unattributed` those with no known owner in the files that reference it; without, every use of the name. \
-An id naming the wrong file (`<file>::<name>`) still resolves when one symbol has that name, with a `note` \
-saying where it is; otherwise the error lists the candidate ids. \
-Call resolution is name-based, so each edge has a confidence: exact (same file, resolved import, \
-self/type qualifier), inferred (found by proximity or unique in the repository) or ambiguous (one of \
-several same-named candidates: may be a false positive, verify with read_code). Only non-exact edges \
-are labelled. Pass min_confidence to get_neighbors, find_paths, impact_analysis or explore to follow \
-only surer edges; audit_edges lists the guesses. \
+const INSTRUCTIONS: &str = "codenav exposes a graph of this repository. \
+Nodes are files, symbols and their fields (`<file>::<Owner>::<field>`), external packages and \
+JS/TS runtime globals (`global:fetch`); edges are contains, imports, calls, inherits, references, \
+reads and writes. \
+Start with graph_overview or module_graph for the big picture, with explore for a question about \
+specific code: it often answers in one call. Then follow the ids it returns, or those \
+search_symbols finds, with get_symbol, get_neighbors, find_paths and impact_analysis. For who uses \
+a name (field, key, string or symbol) call find_usages instead of grep. \
+Where a tool takes an id, a unique name or a file path works too; a `note` says when a symbol was \
+found in another file than the one named. \
+Calls are resolved by name, so edges that are not sure are labelled: inferred (found by proximity \
+or unique in the repository) or ambiguous (one of several same-named candidates: may be a false \
+positive, verify with read_code). Pass min_confidence to follow only surer edges. \
 When several repositories are served, pass `project` (a name from list_projects) to any tool; \
 without it, tools answer about the first one.";
 
@@ -1293,10 +1289,10 @@ fn edge_kinds(a: &Value) -> Result<Vec<EdgeKind>> {
 
 fn tool_definitions() -> Value {
     let mut tools = base_tool_definitions();
-    let budget = json!({ "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000. Output up to 25% over it is returned whole; a longer one is cut, with a notice at the top that names the sections left out." });
-    let format = json!({ "type": "string", "enum": ["text", "json"], "description": "text (default): compact, cut to token_budget. json: the full structured result, no budget." });
-    let project = json!({ "type": "string", "description": "Repository to answer about, by name (see list_projects) or path; default: the first served." });
-    let min_confidence = json!({ "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Follow only edges at least this sure: exact, inferred (exact + inferred) or ambiguous (all, default)." });
+    let budget = json!({ "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000." });
+    let format = json!({ "type": "string", "enum": ["text", "json"], "description": "text (default): compact, cut to token_budget; json: the full result, no budget." });
+    let project = json!({ "type": "string", "description": "Repository, by name (see list_projects) or path; default: the first served." });
+    let min_confidence = json!({ "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Follow only edges at least this sure (default ambiguous: all)." });
     for tool in tools.as_array_mut().into_iter().flatten() {
         let name = tool["name"].as_str().unwrap_or("").to_string();
         let Some(props) = tool["inputSchema"]["properties"].as_object_mut() else {
@@ -1322,17 +1318,6 @@ fn tool_definitions() -> Value {
     tools
 }
 
-fn tests_for_description() -> String {
-    format!(
-        "Tests to run after changing a symbol or file: tests that depend on it (or on its \
-         members, or on the interface methods they implement), split into direct (the test \
-         calls, references or imports it) and indirect (through other code, with distance and \
-         the shortest path), closest first. Tests are recognised by path only: {}. No matching \
-         by name similarity; edges at least inferred by default.",
-        tests_for::CONVENTIONS
-    )
-}
-
 fn base_tool_definitions() -> Value {
     let edge_kinds = json!({
         "type": "array",
@@ -1342,14 +1327,14 @@ fn base_tool_definitions() -> Value {
     json!([
         {
             "name": "graph_overview",
-            "description": "Summary of the indexed repository: languages, counts, the most depended-on symbols and files, top external dependencies. Good first call.",
+            "description": "Summary of the indexed repository: languages, counts, most depended-on symbols and files, top external dependencies, state of the index. Good first call.",
             "inputSchema": { "type": "object", "properties": {
                 "top": { "type": "integer", "description": "Entries per ranking (default 15)." }
             } }
         },
         {
             "name": "module_graph",
-            "description": "Component-level architecture: dependencies (calls/imports/inherits/references) aggregated between directories, plus each component's external packages.",
+            "description": "Architecture by directory: dependencies (calls/imports/inherits/references) aggregated between directories, plus each one's external packages.",
             "inputSchema": { "type": "object", "properties": {
                 "depth": { "type": "integer", "description": "Directory depth defining a component (default 2)." },
                 "min_weight": { "type": "integer", "description": "Hide dependencies weaker than this (default 1)." }
@@ -1357,7 +1342,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "get_community",
-            "description": "Structural community (cluster of files and symbols that depend on each other more than on the rest, found by Louvain at index time) of a node, or by number: label, size, files, most connected members, and the communities it depends on / is used by. Shows real components when the directory layout doesn't.",
+            "description": "The cluster of files and symbols a node belongs to, which depend on each other more than on the rest: files, most connected members, communities it depends on or is used by. Shows the real components when the directories of module_graph don't.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string", "description": "A node in the community (id, unique name or file path)." },
                 "community": { "type": "integer", "description": "Community number instead of id (0 is the largest; see graph_overview)." },
@@ -1366,20 +1351,19 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "explore",
-            "description": "Answer a question about the code in one call: picks the most relevant symbols for the question (or the given seeds), expands their neighborhood and returns the subgraph as text, cut to a token budget. Use mode=dfs to follow a dependency chain, bfs (default) for broad context. Fields are shown when the question names them and no symbol matches as well (else pass the field's id in seeds), or with edge_kinds. When no symbol matches but a word of the question is used as a member or key, the error points to find_usages.",
+            "description": "Answer a question about the code in one call: picks the symbols most relevant to it (or the given seeds) and returns the subgraph around them. Try it before chaining search_symbols, get_symbol and get_neighbors. mode=dfs follows a dependency chain, bfs (default) gives broad context.",
             "inputSchema": { "type": "object", "properties": {
                 "question": { "type": "string", "description": "Natural-language question or keywords, e.g. `how does UserService create users`." },
-                "seeds": { "type": "array", "items": { "type": "string" }, "description": "Explicit start nodes (ids, unique names or file paths) instead of matching the question." },
+                "seeds": { "type": "array", "items": { "type": "string" }, "description": "Start nodes (ids, unique names or file paths) instead of matching the question." },
                 "mode": { "type": "string", "enum": ["bfs", "dfs"], "description": "Default bfs." },
                 "depth": { "type": "integer", "description": "1-6, default 2." },
                 "direction": { "type": "string", "enum": ["out", "in", "both"], "description": "Default both (bfs) / out (dfs)." },
-                "edge_kinds": edge_kinds.clone(),
-                "token_budget": { "type": "integer", "description": "Approximate max output tokens, 200-100000, default 2000. Output up to 25% over it is returned whole; a longer one is cut with a notice at the top." }
+                "edge_kinds": edge_kinds.clone()
             }, "required": ["question"] }
         },
         {
             "name": "search_symbols",
-            "description": "Find files, symbols or external packages by name, qualified id fragment or doc text. Returns node ids for the other tools; each result says how it matched (exact: the name or the full/qualified id or path; prefix; fragment of the name; id: only the qualified id or path; doc), and a note warns when no symbol has the name searched. Fields come after the symbols matching as well and take at most half of the results when enough symbols match, unless kinds=[field] asks for them.",
+            "description": "Find files, symbols, fields or external packages by name, id fragment or doc text, and get the node ids the other tools take. For where a name is used, call find_usages.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Name or fragment, e.g. `UserService`, `auth login`, `Graph::load`." },
                 "kinds": { "type": "array", "items": { "type": "string", "enum": ["file", "external", "module", "class", "struct", "enum", "interface", "type", "function", "method", "constant", "macro", "field"] } },
@@ -1389,24 +1373,24 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_usages",
-            "description": "Who reads or writes a field, or where a key or string is used, by enclosing symbol with kind and lines; then declared_in lists what declares it. Use it instead of grep. With `of` (the type or constant declaring the field): the uses the graph links to that field, read or write, with their confidence when not exact; then, as unattributed, the uses with no known owner in the files that reference it (before renaming or removing the field, check them and call without `of` too). Without: every use of the name in JS/TS, Python and Rust files, whatever declares it (accesses `x.name` and `x[\"name\"]`, object, dict and struct literal keys, destructuring, keyword arguments, JSX attributes, strings equal to it), with `of` when the graph knows the owner. For what breaks if a field changes, see impact_analysis.",
+            "description": "Who uses a name, by enclosing symbol with lines, instead of grep: reads and writes of a field, uses of a key or string and, apart in `symbols`, those of the functions, types and constants called so. With `of` (the type or constant declaring the field): the uses linked to that field, then as `unattributed` those with no known owner in the files that reference it. Without: every use as a member, key or string in JS/TS, Python and Rust files. For what breaks if a field changes, see impact_analysis.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "The member, key or string, exactly (case-sensitive), e.g. `still`. Not needed when `of` is a field." },
-                "of": { "type": "string", "description": "Owner (id or unique name), e.g. `Machine`, or the field itself, `src/types.ts::Machine::still`. If the name is not one of its fields, the uses in the files that reference it are listed, with a note." },
-                "limit": { "type": "integer", "description": "Usage groups, declaring symbols and unattributed groups listed, each (default 100)." }
+                "name": { "type": "string", "description": "The member, key, string or symbol name, exactly (case-sensitive). Not needed when `of` is a field." },
+                "of": { "type": "string", "description": "Owner (id or unique name), e.g. `Machine`, or the field itself, `src/types.ts::Machine::still`." },
+                "limit": { "type": "integer", "description": "Entries of each list (default 100)." }
             } }
         },
         {
             "name": "get_symbol",
-            "description": "Details of one node: signature, doc, parent, names of its fields, all incoming/outgoing relations grouped by kind, and its source code.",
+            "description": "One node in detail: signature, doc, parent, names of its fields, all its relations by kind, and its source code. For one kind of relation, or more than one hop, use get_neighbors.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string", "description": "Node id (or unique name / file path). `<file>::<name>` with the wrong file resolves to the only symbol with that name, with a note." },
+                "id": { "type": "string", "description": "Node id, unique name or file path." },
                 "include_code": { "type": "boolean", "description": "Include source (default true)." }
             }, "required": ["id"] }
         },
         {
             "name": "get_neighbors",
-            "description": "Breadth-first exploration around a node, e.g. callers (direction=in, edge_kinds=[calls]) or everything a class depends on (direction=out, depth=2).",
+            "description": "Nodes around a node, breadth first, e.g. its callers (direction=in, edge_kinds=[calls]) or everything a class depends on (direction=out, depth=2). For what a change may break, use impact_analysis.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string" },
                 "direction": { "type": "string", "enum": ["out", "in", "both"], "description": "Default both." },
@@ -1417,7 +1401,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "find_paths",
-            "description": "Shortest relation chains between two nodes, explaining how two components are connected.",
+            "description": "How two nodes are connected: the shortest chains of relations between them.",
             "inputSchema": { "type": "object", "properties": {
                 "from": { "type": "string" },
                 "to": { "type": "string" },
@@ -1429,60 +1413,60 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "file_outline",
-            "description": "Symbols defined in a file (nested), its imports, importers, and the other files it interacts with most (calls, types, inheritance). Symbols are named relative to the file: the id of `name` is `<file>::<name>` (the `symbol_ids` line). When the outline would be larger than the file, a `note` says read_code is cheaper and, with the default detail, only what fits within the file's size is kept: the importers, then the symbol names.",
+            "description": "Symbols defined in a file (nested, named relative to it: the id of `name` is `<file>::<name>`), its imports, importers, and the other files it interacts with most. Cheaper than reading the file, unless a `note` says otherwise.",
             "inputSchema": { "type": "object", "properties": {
                 "path": { "type": "string", "description": "Repo-relative file path." },
-                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also the signature, without the body of one-line definitions, and the fields of a type or constant by name, on one line; full: the whole signature, the doc comment, every field with its signature, and in related_files the imported and importing files too (otherwise left out, as already listed)." }
+                "detail": { "type": "string", "enum": ["names", "signatures", "full"], "description": "names: name, kind and lines; signatures (default): also signatures and field names; full: also doc comments and every field with its signature." }
             }, "required": ["path"] }
         },
         {
             "name": "list_projects",
-            "description": "Repositories this server answers about: name (pass it as `project` to any tool), root, which is the default, active and loaded.",
+            "description": "Repositories this server answers about: name (pass it as `project` to any tool), root, and which is the default.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "diff_impact",
-            "description": "Impact of a change set from git: the symbols whose lines changed (innermost symbol around each changed line; the file for top-level code; a changed field is listed alone, but what depends on its type or constant counts as affected too; an added or removed field is listed as a change to its type or constant), new/deleted files, everything that depends on them (as impact_analysis, including callers through overridden interface methods), and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for the commits since the branch left it (`base...HEAD`). When the text answer exceeds token_budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols come last, where the cut falls; the notice names the sections cut, and `path` narrows a second call to one directory. format=json is always the full answer.",
+            "description": "Impact of a set of git changes: changed symbols, new/deleted files, everything that depends on them, tests included, and the communities and modules touched. Default: all uncommitted changes vs HEAD; `staged` for the index only; `base` for a branch. For a change not made yet, use impact_analysis.",
             "inputSchema": { "type": "object", "properties": {
-                "base": { "type": "string", "description": "Branch, tag or commit: analyse `base...HEAD` instead of uncommitted changes." },
+                "base": { "type": "string", "description": "Branch, tag or commit: analyse the commits since the branch left it (`base...HEAD`) instead." },
                 "staged": { "type": "boolean", "description": "Only staged changes (default false)." },
-                "path": { "type": "string", "description": "Repo-relative directory: only the changed and the affected files under it, plus the tests depending on them wherever they are." },
+                "path": { "type": "string", "description": "Repo-relative directory: only the changed and affected files under it, plus the tests depending on them wherever they are." },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
                 "limit": { "type": "integer", "description": "Affected nodes listed (default 200)." }
             } }
         },
         {
             "name": "insights",
-            "description": "What deserves a closer look: surprising cross-file connections (low confidence, crossing communities with few links, peripheral code reaching a hub), bridge nodes joining communities (approximate betweenness), and suggested questions to investigate. Deterministic.",
+            "description": "What deserves a closer look: surprising cross-file connections, bridge nodes joining communities, and suggested questions to investigate.",
             "inputSchema": { "type": "object", "properties": {
                 "top": { "type": "integer", "description": "Entries per section (1-50, default 10)." }
             } }
         },
         {
             "name": "tests_for",
-            "description": tests_for_description(),
+            "description": "Tests to run after changing a symbol or file: those that depend on it, direct (calling, referencing or importing it) and indirect (through other code), closest first. Test files are recognised by path, not by similar names.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string", "description": "Symbol or file (id, unique name or path)." },
-                "depth": { "type": "integer", "description": "Max dependency hops from a test to the target (1-8, default 4)." },
-                "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Least confidence of the edges followed (default inferred; ambiguous adds tests reached through name guesses)." },
+                "depth": { "type": "integer", "description": "Max hops from a test to the target (1-8, default 4)." },
+                "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Follow only edges at least this sure (default inferred)." },
                 "limit": { "type": "integer", "description": "Test files detailed (default 50)." }
             }, "required": ["id"] }
         },
         {
             "name": "find_cycles",
-            "description": "Dependency cycles between files or modules (directories, as in module_graph): strongly connected components, largest first, each with its members and short cycles (for each member searched, one shortest cycle through it: `a --imports--> b --imports--> a`). By default import cycles only, over edges at least inferred.",
+            "description": "Dependency cycles between files or modules (directories, as in module_graph): strongly connected components, largest first, with their members and shortest cycles. Imports only by default.",
             "inputSchema": { "type": "object", "properties": {
-                "level": { "type": "string", "enum": ["file", "module"], "description": "Units to find cycles between (default file)." },
-                "depth": { "type": "integer", "description": "module level: directory depth of a module (default 2)." },
+                "level": { "type": "string", "enum": ["file", "module"], "description": "Default file." },
+                "depth": { "type": "integer", "description": "Directory depth of a module (default 2)." },
                 "edge_kinds": { "type": "array", "items": { "type": "string", "enum": ["imports", "calls", "inherits", "references", "reads", "writes"] }, "description": "Dependencies to follow (default imports)." },
-                "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Least confidence of the edges followed (default inferred: guesses would add spurious cycles)." },
-                "max_length": { "type": "integer", "description": "Longest cycle reported, in units (2-20, default 6)." },
+                "min_confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Follow only edges at least this sure (default inferred)." },
+                "max_length": { "type": "integer", "description": "Longest cycle reported (2-20, default 6)." },
                 "limit": { "type": "integer", "description": "Components listed (default 20)." }
             } }
         },
         {
             "name": "audit_edges",
-            "description": "Check the name-based resolver: edge counts per kind and confidence (exact / inferred / ambiguous), then the edges at one confidence level grouped by source file with their line, to verify with read_code.",
+            "description": "Check the links guessed by name: edge counts per kind and confidence, then the edges of one confidence level by source file with their line, to verify with read_code.",
             "inputSchema": { "type": "object", "properties": {
                 "confidence": { "type": "string", "enum": ["exact", "inferred", "ambiguous"], "description": "Level to list (default ambiguous)." },
                 "path": { "type": "string", "description": "Only edges whose source file starts with this path." },
@@ -1492,7 +1476,7 @@ fn base_tool_definitions() -> Value {
         },
         {
             "name": "impact_analysis",
-            "description": "Everything that transitively depends on a symbol or file (and its members): what may break if it changes. Grouped by file. A type includes who reads or writes its fields, except ambiguous uses, followed only from the field itself. Methods also count callers of the interface/base-class methods they override (listed in overridden_members). When the text answer exceeds token_budget it starts with a summary (counts per directory, test files, every direct dependent) and only the per-file detail of indirect dependents is cut; format=json is always the full list.",
+            "description": "What may break if a symbol, field or file changes: everything that transitively depends on it, grouped by file. Ambiguous uses of a type's fields count only when `id` is the field. For changes already made, use diff_impact; for the tests alone, tests_for.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": "string" },
                 "depth": { "type": "integer", "description": "1-8, default 3." },
@@ -1632,6 +1616,24 @@ mod tests {
             let kinds = allowed(tool, "edge_kinds");
             assert!(kinds.ends_with(&["reads", "writes"]), "{tool}: {kinds:?}");
             assert!(kinds.iter().all(|k| EdgeKind::parse(k).is_some()));
+        }
+    }
+
+    /// Every MCP session pays for these texts before its first call.
+    #[test]
+    fn what_every_session_loads_stays_small() {
+        for (what, text, max) in [
+            ("tools/list", tool_definitions().to_string(), 18_600),
+            ("INSTRUCTIONS", INSTRUCTIONS.to_string(), 1_200),
+        ] {
+            let size = text.chars().count();
+            assert!(
+                size <= max,
+                "{what} is {size} characters, over {max}. Every session pays for them, whichever \
+                 tools it uses: say there what a tool is for and when to prefer it, and put the \
+                 details in the answer, the README or the skill. Raising the limit is a decision, \
+                 not a fix for this test."
+            );
         }
     }
 

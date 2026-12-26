@@ -228,7 +228,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `module_graph` | Architecture: dependencies aggregated between directories/components |
 | `insights` | What deserves a look: surprising connections between files (low confidence, few links between communities, peripheral code reaching a hub), bridge nodes between communities (approximate betweenness) and suggested questions |
 | `diff_impact` | Impact of a set of Git changes (uncommitted, staged, or `base...HEAD`): changed symbols, new/deleted files, everything that depends on them, communities and modules touched. A changed field is listed alone, but what depends on its owner (the type, the constant, or the file of a constant without a node) is affected as well as who uses the field; an added or removed one counts as a change to its owner, and the removed ones are listed. `path` limits both sides to a directory, but keeps the tests depending on it wherever they are. When the text exceeds the budget it starts with a summary (changed files per directory, test files to run, direct first, affected symbols per directory) and the per-file lists of affected and then changed symbols are cut first |
-| `tests_for` | Tests to run after a change: test files (by path convention, never by name similarity) that depend on the symbol or file, direct and indirect, with distance and path. `limit` (default 50) cuts only that detail: when it does, `tests_by_directory` names every test file and `beyond_limit` says how many have no detail and which `limit` gives it. A text over the budget starts with `tests_by_directory` too, and the detail is what gets cut. With no test found, a `note` says what is not seen (tests that launch the program or read files as text) and how many dependents `min_confidence` left out |
+| `tests_for` | Tests to run after a change: test files (by path convention, never by name similarity) that depend on the symbol or file, direct and indirect, with distance and path. `limit` (default 50) cuts only that detail: when it does, `tests_by_directory` names every test file and `beyond_limit` says how many have no detail and which `limit` gives it. A text over the budget starts with `tests_by_directory` too, and the detail is what gets cut. With no test found, a `note` says what is not seen (tests that launch the program or read files as text), how many dependents `min_confidence` left out, and which paths count as tests |
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
 | `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string). Fields take at most half of the results when other things match too, unless `kinds` asks for them |
@@ -251,6 +251,22 @@ line says so and gives the `token_budget` needed to see everything, plus a hint 
 request. A cut drops whole trailing sections of the result where it can, and the notice names what
 was left out (`; cut: indirect, tests`). With `format: "json"` you get the full JSON result
 instead, with no budget.
+
+More about some of them:
+
+- `diff_impact` gives a changed line to the innermost symbol around it, or to the file for top-level
+  code, and follows the dependents as `impact_analysis` does, callers through overridden methods
+  included.
+- `tests_for` also counts the tests depending on the members of the target, or on the interface
+  methods they implement. Tests are `*.test.*`, `*.spec.*`, the files under `tests/`, `test/`,
+  `__tests__/` or `Tests/`, `tests.*` and `test.*` (Rust `mod tests;` in `tests.rs`, Django
+  `tests.py`), `test_*.py`, `*_test.py`, `*_test.go`, `*Tests.swift`, and the symbols inside a Rust
+  `mod tests`; `fixtures`, `testdata`, `__mocks__` and `conftest.py` are support, not tests.
+  `min_confidence: "ambiguous"` adds the tests reached through name guesses.
+- `find_cycles` gives, for each member it searches, one shortest cycle through it
+  (`a --imports--> b --imports--> a`). Guessed edges are left out by default because they would add
+  spurious cycles.
+- `insights` is deterministic: the same code gives the same answer.
 
 ### Member usages (`find_usages`)
 
@@ -466,6 +482,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
+| `src/test_git.rs` | Git for the tests, unit and integration: ignores the repository of a hook they run from |
 | `src/lib.rs` | The library: the graph format always, everything else with the default `indexer` feature |
 | `wasm/` | `graph.cnav` decoder in WebAssembly, built from the same code (for the VS Code extension) |
 

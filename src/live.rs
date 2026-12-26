@@ -288,6 +288,7 @@ fn lock_facts(facts: &Mutex<FactsCache>) -> MutexGuard<'_, FactsCache> {
 mod tests {
     use super::*;
     use crate::indexer::tests::TempRepo;
+    use crate::test_git;
     use std::fs;
 
     fn live(repo: &TempRepo) -> Live {
@@ -327,22 +328,7 @@ mod tests {
     #[test]
     fn a_new_commit_only_updates_the_git_state() {
         let repo = TempRepo::new("live-commit", &[("a.py", "def one():\n    pass\n")]);
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo.0)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
+        let git = |args: &[&str]| test_git::run(&repo.0, args).is_ok_and(|o| o.status.success());
         if !git(&["init", "-q"]) || !git(&["add", "."]) || !git(&["commit", "-qm", "one"]) {
             return; // no git here
         }
@@ -360,22 +346,7 @@ mod tests {
     #[test]
     fn a_commit_changing_code_publishes_code_and_commit_together() {
         let repo = TempRepo::new("live-commit-code", &[("a.py", "def one():\n    pass\n")]);
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo.0)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
+        let git = |args: &[&str]| test_git::run(&repo.0, args).is_ok_and(|o| o.status.success());
         if !git(&["init", "-q"]) || !git(&["add", "."]) || !git(&["commit", "-qm", "one"]) {
             return; // no git here
         }
