@@ -118,6 +118,7 @@ To build from a clone, use `cargo install --path .`.
 codenav index [PATH]              # create/update PATH/.codenav/graph.cnav
 codenav serve [PATH]...           # MCP server on stdio (several repositories: the first is the default)
 codenav tool <name> '<json>' [PATH]  # call an MCP tool from the terminal (also --path PATH)
+codenav uses <name>... [--path PATH]  # where symbols or fields are used, one line per use
 codenav export [PATH]             # print the saved graph as JSON (PATH: a repository or a .cnav file)
 codenav ast <file>                # tree-sitter syntax tree (to write new queries)
 ```
@@ -132,6 +133,47 @@ codenav tool module_graph '{"depth":2}'
 codenav tool graph_overview ../other-repo   # positional path, as for index and serve
 codenav tool get_community '{"id":"UserService"}'
 ```
+
+### Where names are used: `codenav uses`
+
+`codenav uses` answers "where is this used" for one or more names, in place of
+`grep -rn "a\|b"`: a block per name, with the line of the definition first, then one line per use
+with its code.
+
+```
+codenav uses isFixed SHEETS::bench nowhere
+
+src/use.ts::isFixed: 2 uses in 1 file
+src/use.ts:2: export function isFixed(m: Machine) { return m.still === true; }  [definition]
+src/list.ts:1: import { isFixed } from "./use";
+src/list.ts:4: return machines.filter((m) => isFixed(m) || m.name === "bench");
+
+src/types.ts::SHEETS::bench: 1 use in 1 file
+src/types.ts:2: export const SHEETS = { pullup_bar: "bar.png", bench: "bench.png" };  [definition]
+src/list.ts:9: return SHEETS.bench;
+note: 1 use of "bench" with no known owner, maybe of this field: codenav tool find_usages '{"of":"src/types.ts::SHEETS::bench"}'
+
+no node matches `nowhere`; use search_symbols to find valid ids
+```
+
+- A name is what `get_symbol` accepts: a name, a `<file>::<name>` id, a field (`Machine::still`), a
+  file or a package. An ambiguous name lists the ids to choose from, an unknown one is said, and the
+  others are answered anyway. The exit code is 0 when at least one name was resolved, 1 when none was.
+- The uses are the calls, references, inheritance and imports of a symbol, or the reads and writes of
+  a field, from the graph: comments, re-exports and symbols of other files with the same name are not
+  among them. Those that are not certain end with `[inferred]` or `[ambiguous]`. A name in an import
+  is listed also through the files that re-export it; an import in a Python `__init__.py` counts as a
+  re-export. For a field, a note counts the uses of its name whose owner is not known.
+- What the graph does not link is missing, as in every other answer (see
+  [Known limits](#known-limits-and-roadmap)): before deleting code, check with grep too. With no
+  uses at all, a note says so.
+- In a chain of calls over several lines, each call with the name has its line. The graph only knows
+  where the chain starts: when methods of different types with the same name are in one chain, the
+  lines of all of them are listed for each.
+- `--no-tests` leaves out the uses in tests, and counts them. At most 50 uses per name are listed, and
+  the last line says how many more there are and in how many files: `--limit N` raises it.
+- Several uses on one line are one line, and long lines are shortened around the name. The index is
+  updated first if the sources changed.
 
 ### Excluding paths: `.codenavignore`
 
@@ -418,6 +460,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
+| `src/uses.rs` | `codenav uses`: the lines using some symbols or fields, with their code |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/import_uses.rs` | Where a symbol is imported by name, read from the statements behind the import edges |
 | `src/live.rs` | The served graph kept up to date in the background |
@@ -448,14 +491,15 @@ import resolution in `indexer.rs`.
   around does not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only
   those in files that reference the owner, which these often do not.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
-  the `symbols` of `find_usages` miss them: a function passed as a value (`list.map(far)`), anything
-  inside a Rust macro (`vec![far()]`), constants and statics outside JavaScript/TypeScript, and
-  calls through another name: an alias in Python or Rust (`from s import far as f`,
-  `use s::far as f`), a module (`ns.far()` after `import * as ns`), a default import with a name of
-  its own when the module exports an expression (`export default memo(Card)`). The imports in
-  `symbols` are those naming the symbol, or the name a re-export gives it: `export … from`,
-  `export { far as f }` of an imported `far`, `pub use` and `__init__.py`, not `module.exports` or
-  other Python modules.
+  the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
+  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), Rust method calls
+  with a turbofish (`x.far::<T>()`), constants and statics outside
+  JavaScript/TypeScript, and calls through another name: an alias in Python or Rust
+  (`from s import far as f`, `use s::far as f`), a module (`ns.far()` after `import * as ns`), a
+  default import with a name of its own when the module exports an expression
+  (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
+  re-export gives it: `export … from`, `export { far as f }` of an imported `far`, `pub use` and
+  `__init__.py`, not `module.exports` or other Python modules.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.

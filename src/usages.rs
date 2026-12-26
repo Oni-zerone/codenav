@@ -324,6 +324,19 @@ pub(crate) struct Group {
     pub lines: Vec<u32>,
 }
 
+impl Group {
+    pub fn confidence(&self) -> Confidence {
+        self.link
+            .as_ref()
+            .map_or(Confidence::Exact, |l| l.confidence)
+    }
+
+    /// Whether the uses are calls, whose lines are those the calls start at.
+    pub fn is_call(&self) -> bool {
+        self.kind == edge_label(EdgeKind::Calls)
+    }
+}
+
 /// Groups in the order of their first use.
 #[derive(Default)]
 struct Groups {
@@ -525,6 +538,13 @@ fn linked_note(owner: &str, unattributed: bool, others: usize, scan: &Scan) -> S
         notes.push(format!("{others} {uses} of other owners left out"));
     }
     notes.join("; ")
+}
+
+/// How many uses of the name of `field` have no known owner, in the files that reference
+/// its own (the `unattributed` ones of `find_usages`).
+pub(crate) fn unattributed(g: &Graph, root: &Path, field: usize) -> usize {
+    let found = linked(g, root, &g.nodes[field].name, field, &[field]);
+    found.unattributed.iter().map(|u| u.lines.len()).sum()
 }
 
 /// The uses and declarations of `fields`, from the graph alone.

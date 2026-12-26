@@ -65,6 +65,8 @@ pub(crate) struct ImportUse {
     pub file: usize,
     /// The line of the name, not of the statement.
     pub line: u32,
+    /// What the file calls it, when known.
+    pub local: Option<String>,
     pub confidence: Confidence,
 }
 
@@ -121,6 +123,7 @@ pub(crate) fn imports_of(g: &Graph, files: &ImportingFiles, symbol: usize) -> Ve
             found.push(ImportUse {
                 file: edge.from,
                 line: mention.line,
+                local: mention.given,
                 confidence: if namesake {
                     Confidence::Ambiguous
                 } else {

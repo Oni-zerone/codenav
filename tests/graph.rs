@@ -6067,6 +6067,301 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
     );
 }
 
+/// `codenav uses` with `args` in `root`: its exit code and output.
+fn uses_in(root: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = codenav()
+        .arg("uses")
+        .args(args)
+        .arg("--path")
+        .arg(root)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code(), text)
+}
+
+const FAR: &str = "s/sel.ts::far";
+
+#[test]
+fn uses_lists_the_lines_using_each_name() {
+    let repo = far_repo("uses");
+    // One line for two calls; no comment, re-export or namesake; a name not found does not
+    // stop the others.
+    let (code, text) = uses_in(&repo.0, &[FAR, "nowhere", "b"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        "s/sel.ts::far: 6 uses in 3 files\n\
+         s/sel.ts:1: export function far(a) { return a; }  [definition]\n\
+         s/a.ts:1: import { far } from \"./sel\";\n\
+         s/a.ts:3: export function a() { return far(3) + far(4); }\n\
+         s/b.ts:2: far,\n\
+         s/b.ts:6: .concat(far(1));\n\
+         s/sel.test.ts:1: import far from \"./sel\";  [inferred]\n\
+         s/sel.test.ts:2: test(\"far\", () => { far(1); });\n\
+         \n\
+         no node matches `nowhere`; use search_symbols to find valid ids\n\
+         \n\
+         s/b.ts::b: no uses found\n\
+         s/b.ts:4: export function b(list) {  [definition]\n\
+         note: the graph does not link every use (functions passed as values, constants outside \
+         JS/TS, uses in Rust macros): check with grep\n"
+    );
+    let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with("s/sel.ts::far: 4 uses in 2 files (2 in tests left out)\n")
+            && !text.contains("sel.test.ts"),
+        "{text}"
+    );
+}
+
+#[test]
+fn uses_says_what_the_limit_leaves_out() {
+    let repo = far_repo("uses-limit");
+    let (code, text) = uses_in(&repo.0, &[FAR, "--limit", "3"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
+    assert!(
+        text.ends_with("s/b.ts:2: far,\n… 3 more uses in 2 files: --limit 6 shows all\n"),
+        "{text}"
+    );
+    let (_, text) = uses_in(&repo.0, &[FAR, "--limit", "6"]);
+    assert!(!text.contains("--limit"), "{text}");
+}
+
+#[test]
+fn uses_fails_only_when_no_name_is_resolved() {
+    let repo = far_repo("uses-exit");
+    // Two functions called `far`: the candidates to choose from.
+    let (code, text) = uses_in(&repo.0, &["far", "nowhere"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("`far` is ambiguous (2 matches)")
+            && text.contains("\ns/sel.ts::far\n")
+            && text.contains("\nt/other.ts::far\n")
+            && text.contains("\nno node matches `nowhere`"),
+        "{text}"
+    );
+    assert_eq!(uses_in(&repo.0, &["far", "b"]).0, Some(0));
+    // No name at all is a usage error.
+    assert_eq!(uses_in(&repo.0, &[]).0, Some(2));
+}
+
+#[test]
+fn uses_of_a_field_are_its_reads_and_writes() {
+    let repo = usages_repo("uses-field");
+    // The only field that is a node: a name is enough. `calm` has a `still` of its own.
+    let (code, text) = uses_in(&repo.0, &["still", "leg press"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        "src/types.ts::Machine::still: 2 uses in 1 file\n\
+         src/types.ts:1: export interface Machine { name: string; still: boolean }  [definition]\n\
+         src/use.ts:2: export function isFixed(m: Machine) { return m.still === true; }  [inferred]\n\
+         src/use.ts:4: export function build(): Machine { return { name: \"leg press\", still: true }; }  [inferred]\n\
+         \n\
+         no node matches `leg press`; use search_symbols to find valid ids; \
+         \"leg press\" is used as a member, key or string: see find_usages\n"
+    );
+}
+
+#[test]
+fn uses_of_a_field_count_those_with_no_known_owner() {
+    let repo = TempRepo::new(
+        "uses-unattributed",
+        &[(
+            "a.ts",
+            "export interface Machine { still: boolean }\n\
+             export function known(m: Machine) { return m.still; }\n\
+             export function guess(v: any) { return v.still; }\n"
+                .into(),
+        )],
+    );
+    let (code, text) = uses_in(&repo.0, &["Machine::still"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.ends_with(
+            "note: 1 use of \"still\" with no known owner, maybe of this field: \
+             codenav tool find_usages '{\"of\":\"a.ts::Machine::still\"}'\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn uses_shows_the_line_with_the_name_and_shortens_long_ones() {
+    let repo = TempRepo::new(
+        "uses-lines",
+        &[(
+            "a.ts",
+            format!(
+                "export class Box {{\n  farFrom(n: number) {{ return this; }}\n  all() {{\n    \
+                 return this\n      .farFrom(1);\n  }}\n}}\n\
+                 export function long(b: Box) {{ return [{}b.farFrom(2)]; }}\n",
+                "0, ".repeat(300)
+            ),
+        )],
+    );
+    let (code, text) = uses_in(&repo.0, &["Box::farFrom"]);
+    assert_eq!(code, Some(0), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    // The call starts at the line of `this`.
+    assert_eq!(lines[2], "a.ts:5: .farFrom(1);", "{text}");
+    assert!(
+        lines[3].starts_with("a.ts:8: …") && lines[3].contains("b.farFrom(2)]; }"),
+        "{text}"
+    );
+    assert!(lines[3].len() < 200, "{text}");
+}
+
+#[test]
+fn uses_left_out_are_not_missing_ones() {
+    let repo = TempRepo::new(
+        "uses-only-tests",
+        &[
+            ("a.ts", "export function far() {}\n".into()),
+            (
+                "a.test.ts",
+                "import { far } from \"./a\";\ntest(\"x\", () => { far(); });\n".into(),
+            ),
+        ],
+    );
+    let (_, text) = uses_in(&repo.0, &["far", "--no-tests"]);
+    assert_eq!(
+        text,
+        "a.ts::far: no uses found (2 in tests left out)\n\
+         a.ts:1: export function far() {}  [definition]\n"
+    );
+}
+
+#[test]
+fn uses_lists_every_call_of_a_chain() {
+    let repo = TempRepo::new(
+        "uses-chain",
+        &[(
+            "a.ts",
+            "export class Sum {\n  @log(\"add\")\n  add(n: number): Sum { return this; }\n}\n\
+             export function u(q: Sum) {\n  q\n    // add the first\n    .add(1)\n    \
+             .add(2)\n    .add(3);\n}\n"
+                .into(),
+        )],
+    );
+    let (_, text) = uses_in(&repo.0, &["Sum::add"]);
+    assert_eq!(
+        text,
+        "a.ts::Sum::add: 3 uses in 1 file\n\
+         a.ts:3: add(n: number): Sum { return this; }  [definition]\n\
+         a.ts:8: .add(1)  [inferred]\n\
+         a.ts:9: .add(2)  [inferred]\n\
+         a.ts:10: .add(3);  [inferred]\n"
+    );
+    // The limit counts the lines listed.
+    let (_, text) = uses_in(&repo.0, &["Sum::add", "--limit", "2"]);
+    assert!(
+        text.ends_with(
+            "a.ts:9: .add(2)  [inferred]\n… 1 more use in 1 file: --limit 3 shows all\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn uses_shows_the_calls_of_an_alias() {
+    let filler = "x".repeat(200);
+    let long = format!("export const text = (s = '{filler}') => runA(s);\n");
+    let repo = indexed(
+        "uses-alias",
+        &[
+            ("a.ts", "export function run(s?: string): any {}\n"),
+            ("b.ts", "export class Job { run() {} }\n"),
+            (
+                "p.ts",
+                "import { run as runA } from './a';\nexport function page() {\n  runA()\n    .run();\n}\n",
+            ),
+            (
+                "q.ts",
+                &format!("import {{ run as runA }} from './a';\n{long}"),
+            ),
+        ],
+    );
+    let (_, text) = uses_in(&repo.0, &["a.ts::run"]);
+    assert!(text.starts_with("a.ts::run: 5 uses in 2 files\n"), "{text}");
+    assert!(text.contains("\np.ts:3: runA()\n"), "{text}");
+    assert!(
+        text.contains("\nq.ts:2: …") && text.contains("x') => runA(s);\n"),
+        "{text}"
+    );
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "run" }));
+    assert!(
+        ok && text.contains("page") && text.contains("text"),
+        "{text}"
+    );
+}
+
+#[test]
+fn uses_shows_the_calls_by_the_name_of_a_reexport_or_a_default_import() {
+    let repo = indexed(
+        "uses-renamed",
+        &[
+            ("a.ts", "export function run(): any {}\n"),
+            ("b.ts", "export default function start(): any {}\n"),
+            ("index.ts", "export { run as go } from './a';\n"),
+            (
+                "q.ts",
+                "import { go } from './index';\nexport function q() {\n  go()\n    .then()\n    .run();\n}\n",
+            ),
+            (
+                "d.ts",
+                "import begin from './b';\nexport function d() {\n  begin()\n    .start();\n}\n",
+            ),
+        ],
+    );
+    let (_, text) = uses_in(&repo.0, &["a.ts::run", "b.ts::start"]);
+    assert!(text.contains("\nq.ts:3: go()"), "{text}");
+    assert!(text.contains("\nd.ts:3: begin()"), "{text}");
+}
+
+#[test]
+fn uses_reads_the_files_as_they_are_now() {
+    let repo = far_repo("uses-edit");
+    assert_eq!(uses_in(&repo.0, &[FAR]).0, Some(0));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(
+        repo.0.join("s/a.ts"),
+        "\n\nimport { far } from \"./sel\";\nexport function a() {\n  return far(5);\n}\n",
+    )
+    .unwrap();
+    let (_, text) = uses_in(&repo.0, &[FAR]);
+    assert!(
+        text.contains("\ns/a.ts:3: import { far } from \"./sel\";\ns/a.ts:5: return far(5);\n")
+            && !text.contains("far(3)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error_for_uses() {
+    let src: String = (0..3000)
+        .map(|i| format!("export function user{i}() {{ return target(); }}\n"))
+        .collect();
+    let repo = TempRepo::new(
+        "uses-early",
+        &[("a.ts", format!("export function target() {{}}\n{src}"))],
+    );
+    let mut child = codenav()
+        .args(["uses", "target", "--limit", "3000", "--path"])
+        .arg(&repo.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !errors.contains("pipe"), "{errors}");
+}
+
 #[test]
 fn an_empty_find_usages_points_to_the_symbol_with_the_name() {
     let repo = far_repo("usages-symbols-empty");
@@ -6828,6 +7123,24 @@ fn find_usages_reads_the_files_as_they_are_now() {
         text.contains("usages:\n  - in: src/sheet.ts::benchSheet; kind: read; lines: 3"),
         "{text}"
     );
+}
+
+#[test]
+fn an_empty_search_for_alternatives_suggests_one_name_at_a_time() {
+    let repo = usages_repo("search-alternatives");
+    for query in ["isFixed|build", "isFixed\\|build", "isFixed | build"] {
+        let v = json_in(&repo, "search_symbols", json!({ "query": query }));
+        assert_eq!(v["results"], json!([]), "{v}");
+        assert!(
+            v["note"].as_str().unwrap().ends_with(
+                "`|` does not separate names: search for one at a time, or list the uses of all \
+                 with `codenav uses isFixed build` in a shell"
+            ),
+            "{v}"
+        );
+    }
+    let v = json_in(&repo, "search_symbols", json!({ "query": "gravel" }));
+    assert!(!v["note"].as_str().unwrap().contains('|'), "{v}");
 }
 
 #[test]

@@ -65,6 +65,17 @@ in `.codenav/`, which ignores itself in Git, so there is nothing to commit.
 codenav tool explore '{"question":"how are users created"}' /path/to/repo
 ```
 
+**From the shell, instead of `grep -rn "a\|b"`** for the uses of symbols and fields:
+
+```sh
+codenav uses UserService createUser Machine::still --no-tests
+```
+
+One line per use (`file:line: code`), grouped by name with the definition first; `[inferred]` and
+`[ambiguous]` mark the uses that are not certain. It takes names, ids and fields; an ambiguous name
+lists its ids. `--path` is the repository, `--limit N` lists more than 50 uses per name. It fails
+only when no name was resolved. `no uses found` is not proof: see "no result" below.
+
 ## Which tool to use
 
 | Question | Tool |
