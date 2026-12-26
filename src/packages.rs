@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Manifest files package discovery reads (and whose changes make an index stale).
-pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pnpm-workspace.yaml"];
+pub const MANIFESTS: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "pnpm-workspace.yaml",
+    "go.mod",
+];
 
 /// Directories whose packages are samples or test data unless a workspace lists them.
 const NON_WORKSPACE_DIRS: &[&str] = &[
@@ -116,6 +121,21 @@ pub fn from_manifests(root: &Path, manifests: &[PathBuf]) -> Vec<Package> {
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir).then(a.name.cmp(&b.name)));
     out
+}
+
+/// The import path of each Go module declared by a `go.mod` in `manifests`, and its
+/// repo-relative directory.
+pub(crate) fn go_modules(root: &Path, manifests: &[PathBuf]) -> Vec<(String, String)> {
+    let files = manifests.iter().filter(|p| p.ends_with("go.mod"));
+    let modules = files.filter_map(|path| {
+        let dir = path.parent()?.strip_prefix(root).ok()?;
+        let text = fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        let name = lines.find_map(|l| l.trim_start().strip_prefix("module "))?;
+        let name = name.split("//").next()?.trim().trim_matches(['"', '`']);
+        Some((name.to_string(), dir.to_string_lossy().replace('\\', "/")))
+    });
+    modules.collect()
 }
 
 /// `packages/*`, `apps/**`, `crates/core`: `*` matches within one path segment, `**` any

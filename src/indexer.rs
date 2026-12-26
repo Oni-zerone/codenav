@@ -29,9 +29,11 @@ use crate::vcs;
 
 mod aliases;
 mod fields;
+mod go_packages;
 mod origins;
 mod python_names;
 mod rust_paths;
+mod values;
 
 pub(crate) use fields::access_kind;
 
@@ -154,7 +156,7 @@ pub fn walk_files(root: &Path) -> impl Iterator<Item = ignore::DirEntry> {
 /// What one walk of the repository finds: source files to index and package manifests.
 pub struct Tree {
     pub sources: Vec<SourceFile>,
-    /// package.json, Cargo.toml, pnpm-workspace.yaml (absolute paths, sorted).
+    /// package.json, Cargo.toml, pnpm-workspace.yaml, go.mod (absolute paths, sorted).
     pub manifests: Vec<PathBuf>,
 }
 
@@ -679,6 +681,8 @@ struct Builder<'a> {
     /// local crates: name -> (module root directory, lib file)
     crates: HashMap<String, (String, usize)>,
     packages: Vec<packages::Package>,
+    /// import path of each Go module -> its directory
+    go_modules: Vec<(String, String)>,
     /// path without extension -> file node (also `dir` for mod.rs / __init__.py / index.ts)
     stems: HashMap<String, usize>,
     /// every path suffix of a stem (by component) -> file nodes
@@ -707,6 +711,7 @@ struct Builder<'a> {
     fields: fields::Fields<'a>,
     rust: rust_paths::RustModules<'a>,
     python: python_names::PythonModules<'a>,
+    go: go_packages::GoPackages<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -752,12 +757,14 @@ impl<'a> Builder<'a> {
             npm_packages: HashMap::new(),
             crates: HashMap::new(),
             packages: packages::from_manifests(root, manifests),
+            go_modules: packages::go_modules(root, manifests),
             script_files: HashSet::new(),
             reexports: HashMap::new(),
             origins: Vec::new(),
             fields: fields::Fields::default(),
             rust: rust_paths::RustModules::default(),
             python: python_names::PythonModules::default(),
+            go: go_packages::GoPackages::default(),
         }
     }
 
@@ -769,6 +776,7 @@ impl<'a> Builder<'a> {
         self.find_origins();
         self.find_rust_modules();
         self.find_python_modules();
+        self.find_go_packages();
         self.add_alias_origins();
         self.resolve_owners();
         self.assign_ids();
@@ -776,6 +784,7 @@ impl<'a> Builder<'a> {
         self.resolve_imports();
         self.resolve_impls();
         self.resolve_refs();
+        self.resolve_values();
         self.resolve_field_uses();
         self.graph.packages = self
             .packages

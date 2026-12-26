@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::LocalNames;
+use crate::extract::{LocalNames, ValueUse};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RustNames {
@@ -16,6 +16,8 @@ pub(crate) struct RustNames {
     /// Where the last name of a path starts (`Item` in `m::Item`): what it means depends on
     /// the names before it, not on those in scope.
     pub path_tails: HashSet<usize>,
+    /// The names and paths used as values, which may be constants; not those of variables.
+    pub values: Vec<ValueUse>,
 }
 
 /// A name brought in scope by a `use`, or every name of a module or enum.
@@ -46,6 +48,7 @@ pub(crate) fn rust_names(tree: &Tree, source: &[u8]) -> (RustNames, LocalNames) 
         around: Vec::new(),
         names: RustNames::default(),
         locals: LocalNames::default(),
+        bound: HashSet::new(),
     };
     let mut cursor = tree.walk();
     loop {
@@ -56,7 +59,7 @@ pub(crate) fn rust_names(tree: &Tree, source: &[u8]) -> (RustNames, LocalNames) 
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return (reader.names, reader.locals);
+                return reader.finish();
             }
             reader.around.pop();
         }
@@ -93,11 +96,28 @@ struct Reader<'t, 's> {
     around: Vec<Node<'t>>,
     names: RustNames,
     locals: LocalNames,
+    /// Where the names bound by a pattern are.
+    bound: HashSet<usize>,
 }
 
 impl<'t> Reader<'t, '_> {
+    fn finish(mut self) -> (RustNames, LocalNames) {
+        let (bound, locals) = (&self.bound, &self.locals);
+        self.names.values.retain(|v| {
+            // A variable does not hide a module: `limits::MAX` is not of a `limits` around.
+            let may_be_local = v.path.len() == 1 || v.path[0].starts_with(char::is_uppercase);
+            !bound.contains(&v.byte) && !(may_be_local && locals.bound_at(&v.path[0], v.byte))
+        });
+        (self.names, self.locals)
+    }
+
     /// Reads `node`; whether to read what is inside it.
     fn enter(&mut self, node: Node<'t>) -> bool {
+        if self.is_value(node)
+            && let Some(path) = path_of(node, self.source)
+        {
+            self.names.values.push(ValueUse::new(path, node));
+        }
         match node.kind() {
             "use_declaration" | "extern_crate_declaration" => {
                 self.read_use(node);
@@ -107,7 +127,9 @@ impl<'t> Reader<'t, '_> {
             | "inner_attribute_item"
             | "visibility_modifier"
             | "macro_definition"
-            | "token_tree" => return false,
+            | "token_tree"
+            | "label"
+            | "lifetime" => return false,
             "mod_item" if node.child_by_field_name("body").is_none() => {
                 let path = path_attribute(node, self.source);
                 self.names.mod_files.insert(node.start_byte(), path);
@@ -137,6 +159,27 @@ impl<'t> Reader<'t, '_> {
             _ => {}
         }
         true
+    }
+
+    /// Whether `node` is a whole name or path that may be a constant.
+    fn is_value(&self, node: Node) -> bool {
+        let Some(parent) = self.parent() else {
+            return false;
+        };
+        let is_field = |field| parent.child_by_field_name(field) == Some(node);
+        match node.kind() {
+            "identifier" | "scoped_identifier" => {
+                // A part of a longer path, the name of what is declared.
+                !matches!(
+                    parent.kind(),
+                    "scoped_identifier" | "scoped_type_identifier" | "generic_type"
+                ) && !is_field("name")
+                    && !is_field("macro")
+            }
+            // In `[u8; N]` it is an identifier, in `Buffer<N>` a type.
+            "type_identifier" | "scoped_type_identifier" => parent.kind() == "type_arguments",
+            _ => false,
+        }
     }
 
     fn parent(&self) -> Option<Node<'t>> {
@@ -196,6 +239,7 @@ impl<'t> Reader<'t, '_> {
             "identifier" | "shorthand_field_identifier" => {
                 let name = text(pattern, self.source);
                 if !(is_refutable && name.starts_with(char::is_uppercase)) {
+                    self.bound.insert(pattern.start_byte());
                     self.locals.insert(name, scope.clone());
                 }
             }
@@ -441,6 +485,50 @@ mod tests {
             ("type F = fn(max: u8) -> u8; fn f() { max!() }", vec![false]),
         ] {
             assert_eq!(local_uses(source), local, "{source}");
+        }
+    }
+
+    /// The values used in `source`.
+    fn values(source: &str) -> Vec<String> {
+        let values = read(source).0.values.into_iter();
+        values.map(|v| v.path.join("::")).collect()
+    }
+
+    #[test]
+    fn names_and_paths_of_values_are_read() {
+        for (source, expected) in [
+            ("fn f() -> [u8; N] { a::MAX }", vec!["N", "a::MAX"]),
+            (
+                "fn f(x: u8) { let y = x; g(y, S::NEW) }",
+                vec!["g", "S::NEW"],
+            ),
+            (
+                "fn f() { match a { MAX | b::C => 1, 0..=TOP => 2, x => x } }",
+                vec!["a", "MAX", "b::C", "TOP"],
+            ),
+            (
+                "fn f() { S { max: MAX, low, ..BASE } }",
+                vec!["MAX", "low", "BASE"],
+            ),
+            (
+                "fn f() -> B<N, { M }> { s.max.min(MAX) }",
+                vec!["N", "M", "s", "MAX"],
+            ),
+            ("const A: u8 = b::B; static C: u8 = A;", vec!["b::B", "A"]),
+            // Not values: declared names, labels, macros, attributes, imports, other paths.
+            (
+                "#[a(MAX)]\nmod m;\nuse b::MAX;\nfn f() { 'l: loop { break 'l } m!(MAX); }",
+                vec![],
+            ),
+            ("fn f<const N: usize>() { N } enum E { A }", vec![]),
+            // A variable named as a module is not the module.
+            (
+                "fn f(limits: u8) { limits::MAX; limits }",
+                vec!["limits::MAX"],
+            ),
+            ("fn f<T: L>() { T::MAX }", vec![]),
+        ] {
+            assert_eq!(values(source), expected, "{source}");
         }
     }
 

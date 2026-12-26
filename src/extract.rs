@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, anyhow};
 use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
+use crate::go_names::GoNames;
 use crate::graph::SymKind;
 use crate::js_modules::{JsModule, js_module};
 use crate::lang::Lang;
@@ -111,6 +112,26 @@ pub struct FileFacts {
     pub members: Members,
 }
 
+/// A name or path used as a value, which may be a constant (Rust, Go).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValueUse {
+    /// `["limits", "MAX"]`
+    pub path: Vec<String>,
+    /// Where the path starts.
+    pub byte: usize,
+    pub line: u32,
+}
+
+impl ValueUse {
+    pub fn new(path: Vec<String>, node: Node) -> Self {
+        ValueUse {
+            path,
+            byte: node.start_byte(),
+            line: node.start_position().row as u32 + 1,
+        }
+    }
+}
+
 /// The facts of a file with those only the indexer uses, kept apart because every field
 /// of `FileFacts` is public.
 pub(crate) struct IndexFacts {
@@ -119,6 +140,7 @@ pub(crate) struct IndexFacts {
     pub js_module: JsModule,
     pub rust_names: RustNames,
     pub python_names: PythonNames,
+    pub go_names: GoNames,
     /// Rust: where the macro calls (`name!(…)`) among `refs` start.
     macro_calls: HashSet<usize>,
 }
@@ -582,18 +604,21 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
             let Some(name_node) = caps.get("name") else {
                 continue;
             };
-            facts.defs.push(Def {
-                kind,
-                name: text(*name_node),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                start_line: node.start_position().row as u32 + 1,
-                end_line: node.end_position().row as u32 + 1,
-                signature: signature_of(node, lang, node.start_byte(), source),
-                doc: doc_of(node, source),
-                owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
-                exported: lang.family() == Lang::JavaScript.family() && has_export_ancestor(node),
-            });
+            for (name, range) in declared_names(node, *name_node, source) {
+                facts.defs.push(Def {
+                    kind,
+                    name,
+                    start_byte: range.start,
+                    end_byte: range.end,
+                    start_line: node.start_position().row as u32 + 1,
+                    end_line: node.end_position().row as u32 + 1,
+                    signature: signature_of(node, lang, node.start_byte(), source),
+                    doc: doc_of(node, source),
+                    owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
+                    exported: lang.family() == Lang::JavaScript.family()
+                        && has_export_ancestor(node),
+                });
+            }
         } else if let Some(node) = caps.get("impl") {
             let Some(ty) = caps.get("impl.type") else {
                 continue;
@@ -698,6 +723,10 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     if lang == Lang::Rust {
         (names, locals) = rust_names(&tree, source);
     }
+    let mut go_names = GoNames::default();
+    if lang == Lang::Go {
+        go_names = GoNames::new(&tree, source);
+    }
     for r in &mut facts.refs {
         r.local_root = locals.bound_at(r.root(&['.', '?', ':']), r.byte);
     }
@@ -751,6 +780,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         js_module,
         rust_names: names,
         python_names,
+        go_names,
         macro_calls,
     })
 }
@@ -918,6 +948,24 @@ fn has_export_ancestor(node: Node) -> bool {
         }
     }
     false
+}
+
+/// The names that `node`, a declaration matched with `name`, declares, and the bytes of each:
+/// the whole node, unless it is a Go `const A, B = 1, 2` or `var A, B int`. There every name
+/// is its own range, and all are read here, since the query may match only the first.
+fn declared_names(node: Node, name: Node, source: &[u8]) -> Vec<(String, Range<usize>)> {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    if matches!(node.kind(), "const_spec" | "var_spec") {
+        let mut cursor = node.walk();
+        let names = node.children_by_field_name("name", &mut cursor);
+        // The commas have the field too.
+        let names: Vec<Node> = names.filter(|n| n.is_named()).collect();
+        if names.len() > 1 {
+            let names = names.into_iter().map(|n| (text(n), n.byte_range()));
+            return names.filter(|(name, _)| name != "_").collect();
+        }
+    }
+    vec![(text(name), node.byte_range())]
 }
 
 /// The same node can match several definition patterns (e.g. a Go `type_spec`

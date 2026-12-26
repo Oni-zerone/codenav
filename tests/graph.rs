@@ -6563,7 +6563,7 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
         text.trim_end(),
         "name: far\n\
          note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
-         every use (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+         every use (functions passed as values, variables of a Python module, uses in Rust macros): \
          check with grep\n\
          usages:\n  \
            - in: s/sel.test.ts; kind: string; lines: 2\n\
@@ -6626,8 +6626,8 @@ fn uses_lists_the_lines_using_each_name() {
          \n\
          s/b.ts::b: no uses found\n\
          s/b.ts:4: export function b(list) {  [definition]\n\
-         note: the graph does not link every use (functions passed as values, constants outside \
-         JS/TS, uses in Rust macros): check with grep\n"
+         note: the graph does not link every use (functions passed as values, variables of \
+         a Python module, uses in Rust macros): check with grep\n"
     );
     let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
     assert_eq!(code, Some(0), "{text}");
@@ -7086,17 +7086,17 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
         "usages-symbols-unlinked",
         &[(
             "src/lib.rs",
-            "const MAX: u32 = 3;\npub fn f() -> u32 { MAX }\n".into(),
+            "fn far() {}\npub fn f() -> fn() { far }\n".into(),
         )],
     );
-    let (usages, v) = usages_in(&repo.0, json!({ "name": "MAX" }));
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "far" }));
     assert!(usages.is_empty(), "{v}");
     assert_eq!(v["symbols"][0]["uses"], json!([]), "{v}");
     assert_eq!(
         v["note"],
-        "\"MAX\" is not used as a member, key or string in JS/TS, Python and Rust files; \
-         no uses found of the symbol called \"MAX\", but the graph does not link every use \
-         (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+        "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
+         no uses found of the symbol called \"far\", but the graph does not link every use \
+         (functions passed as values, variables of a Python module, uses in Rust macros): \
          check with grep"
     );
 }
@@ -7937,4 +7937,38 @@ fn calls_through_an_alias_are_linked_in_python_and_rust() {
         text.contains("\nsrc/lib.rs:3: pub fn user() -> u8 { f() }\n"),
         "{text}"
     );
+}
+
+#[test]
+fn uses_of_rust_and_go_constants_are_references() {
+    let repo = indexed(
+        "rust-go-constants",
+        &[
+            ("go.mod", "module app\n"),
+            (
+                "src/lib.rs",
+                "pub const LIMIT: usize = 3;\npub fn cap(n: usize) -> usize { n.min(LIMIT) }\n",
+            ),
+            (
+                "a.go",
+                "package a\n\nconst Limit = 3\n\nvar Names = []string{}\n\n\
+                 func Cap(n int) int { return n + Limit }\n",
+            ),
+            (
+                "b/b.go",
+                "package b\n\nimport \"app\"\n\nfunc All() []string { return a.Names }\n",
+            ),
+        ],
+    );
+    for (id, user) in [
+        ("src/lib.rs::LIMIT", "cap"),
+        ("a.go::Limit", "Cap"),
+        ("a.go::Names", "All"),
+    ] {
+        assert_eq!(
+            affected_by(&repo, id),
+            [format!("{user} (function) via referenced_by [depth 1]")],
+            "{id}"
+        );
+    }
 }

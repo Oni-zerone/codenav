@@ -56,6 +56,10 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - an alias in Rust and Python (`use m::far as f`, `from m import far as f`, `import m as n`) stands
   for what it imports, followed through re-exports (`pub use`, `__init__.py`), in calls, types and
   base classes, and never for a symbol of another file called like it;
+- constants and statics of Rust, constants and package variables of Go: their uses are `references`,
+  by name or path (`LIMIT`, `limits::MAX`, `S::TOP`, `limits.Max`), only where the name is that of the
+  constant: not a variable or parameter called so, nor a constant that is not imported. The package
+  of a Go import is found by the module path in `go.mod`; without one the link is `inferred`;
 - monorepos: imports of local packages (npm workspaces with their `package.json`, Cargo crates
   with their `Cargo.toml`) are linked to the package's files (its entry point, or the file of a
   subpath such as `@acme/utils/strings`) instead of staying external packages;
@@ -482,12 +486,15 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
 | `src/js_modules.rs` | The names a JS/TS file imports and exports |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file, and those it imports |
-| `src/rust_names.rs` | The `use` declarations and modules of a Rust file, and the names bound by its functions and patterns |
+| `src/rust_names.rs` | The `use` declarations and modules of a Rust file, the names bound by its functions and patterns, and those used as values |
+| `src/go_names.rs` | The package and imports of a Go file, and the names used as values |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/indexer/aliases.rs` | What the names given by an import alias stand for in Rust and Python |
 | `src/indexer/rust_paths.rs` | What a Rust path means, followed through modules, `use` declarations and re-exports |
 | `src/indexer/python_names.rs` | What an imported name stands for in Python, followed through packages |
+| `src/indexer/go_packages.rs` | The Go packages of the repository, and what imports and names mean in them |
+| `src/indexer/values.rs` | The `references` edges to the constants of Rust and Go |
 | `src/indexer/origins.rs` | The file declaring each name a JS/TS file imports, followed through barrels |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
@@ -526,11 +533,10 @@ import resolution in `indexer.rs`.
   those in files that reference the owner, which these often do not.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
   the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
-  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), constants and statics outside
-  JavaScript/TypeScript, and calls through another name: a Go import alias (`s "app/store"`), a
-  module (`ns.far()` after `import * as ns`), a
-  default import with a name of its own when the module exports an expression
-  (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
+  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), the variables of a Python module,
+  and calls through another name: a Go import alias (`s.Far()` after `s "app/store"`), a module
+  (`ns.far()` after `import * as ns`), a default import with a name of its own when the module
+  exports an expression (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
   re-export gives it: `export … from`, `export { far as f }` of an imported `far`, `pub use` and
   `__init__.py`, not `module.exports` or other Python modules.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
