@@ -66,7 +66,8 @@ const JSON_FORMAT_VERSION: u32 = 3;
 /// 4: imports of local packages (npm workspaces, Cargo crates) resolve to their files.
 /// 5: JS/TS runtime globals (`localStorage`, `fetch`…) are nodes with edges to them.
 /// 6: fields and constant keys are nodes, with `reads` and `writes` edges to them.
-pub const ANALYSIS_VERSION: u32 = 6;
+/// 7: calls without a receiver never go to methods (except in Swift).
+pub const ANALYSIS_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]

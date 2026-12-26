@@ -818,6 +818,124 @@ fn js_resolution_respects_module_scope() {
     );
 }
 
+/// The calls of `id` as `target [lines] confidence`, sorted.
+fn calls_of(repo: &TempRepo, id: &str) -> Vec<String> {
+    let g = exported(&repo.0);
+    let ids = |k: &str, e: &Value| g["nodes"][e[k].as_u64().unwrap() as usize]["id"].clone();
+    let edges = g["edges"].as_array().unwrap().iter();
+    let mut calls: Vec<String> = edges
+        .filter(|e| e["kind"] == "calls" && ids("from", e) == id)
+        .map(|e| {
+            let conf = e["confidence"].as_str().unwrap_or("exact");
+            format!("{} {} {conf}", ids("to", e).as_str().unwrap(), e["lines"])
+        })
+        .collect();
+    calls.sort();
+    calls
+}
+
+/// A temporary repository, indexed.
+fn indexed(name: &str, files: &[(&str, &str)]) -> TempRepo {
+    let files: Vec<_> = files.iter().map(|&(p, s)| (p, s.to_string())).collect();
+    let repo = TempRepo::new(name, &files);
+    index_again(&repo);
+    repo
+}
+
+fn index_again(repo: &TempRepo) {
+    let out = codenav().arg("index").arg(&repo.0).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_call_without_a_receiver_is_not_to_the_method_around() {
+    let repo = indexed(
+        "barecalls",
+        &[
+            ("s/sel.ts", "export function near(ed, at) { return 1; }\n"),
+            (
+                "s/ed.ts",
+                "import { near } from \"./sel.js\";\nfunction far(ed) { return 2; }\n\
+                 export class Ed {\n  near(at: number) {\n    return near(this, at);\n  }\n\
+                 \x20 far() { return far(this); }\n  both() { return this.near(1) + this.far(); }\n\
+                 \x20 lost() { return both(); }\n}\n",
+            ),
+            ("p/sel.py", "def near(ed):\n    return 1\n"),
+            (
+                "p/ed.py",
+                "from p.sel import near\n\ndef far(ed):\n    return 2\n\nclass Ed:\n\
+                 \x20   def near(self):\n        return near(self)\n\
+                 \x20   def far(self):\n        return far(self) + self.near()\n\
+                 \x20   def make():\n        return 1\n\
+                 \x20   made = make()\n",
+            ),
+            ("r/src/sel.rs", "pub fn near(at: u32) -> u32 { at }\n"),
+            (
+                "r/src/lib.rs",
+                "mod sel;\nuse sel::near;\nfn far(at: u32) -> u32 { at }\npub struct Ed;\n\
+                 impl Ed {\n    fn near(&self) -> u32 { near(1) }\n\
+                 \x20   fn far(&self) -> u32 { far(1) + self.near() }\n}\n",
+            ),
+            (
+                "g/sel.go",
+                "package g\n\nfunc near(at int) int { return at }\n",
+            ),
+            (
+                "g/ed.go",
+                "package g\n\ntype Ed struct{}\n\nfunc far(at int) int { return at }\n\
+                 func (e Ed) near() int { return near(1) }\n\
+                 func (e Ed) far() int { return far(1) + e.near() }\n\
+                 func (e Ed) lost() int { return solo() }\n\
+                 func (e Ed) solo() int { return 1 }\n",
+            ),
+            // In Swift `self` is implicit.
+            (
+                "w/Ed.swift",
+                "class Ed {\n  func near() -> Int { return 1 }\n  func far() -> Int { return near() }\n}\n",
+            ),
+        ],
+    );
+    for (id, calls) in [
+        ("s/ed.ts::Ed::near", vec!["s/sel.ts::near [5] exact"]),
+        ("s/ed.ts::Ed::far", vec!["s/ed.ts::far [7] exact"]),
+        (
+            "s/ed.ts::Ed::both",
+            vec!["s/ed.ts::Ed::far [8] exact", "s/ed.ts::Ed::near [8] exact"],
+        ),
+        ("s/ed.ts::Ed::lost", vec![]),
+        ("p/ed.py::Ed::near", vec!["p/sel.py::near [8] exact"]),
+        (
+            "p/ed.py::Ed::far",
+            vec!["p/ed.py::Ed::near [10] exact", "p/ed.py::far [10] exact"],
+        ),
+        // The names of a class are in scope in its body, not in its methods.
+        ("p/ed.py::Ed", vec!["p/ed.py::Ed::make [13] exact"]),
+        (
+            "r/src/lib.rs::Ed::near",
+            vec!["r/src/sel.rs::near [6] exact"],
+        ),
+        (
+            "r/src/lib.rs::Ed::far",
+            vec![
+                "r/src/lib.rs::Ed::near [7] exact",
+                "r/src/lib.rs::far [7] exact",
+            ],
+        ),
+        ("g/ed.go::Ed::near", vec!["g/sel.go::near [6] inferred"]),
+        (
+            "g/ed.go::Ed::far",
+            vec!["g/ed.go::Ed::near [7] inferred", "g/ed.go::far [7] exact"],
+        ),
+        ("g/ed.go::Ed::lost", vec![]),
+        (
+            "w/Ed.swift::Ed::far",
+            vec!["w/Ed.swift::Ed::near [3] exact"],
+        ),
+    ] {
+        assert_eq!(calls_of(&repo, id), calls, "{id}");
+    }
+}
+
 #[test]
 fn js_top_level_constants_are_indexed_and_referenced() {
     let repo = TempRepo::new(
@@ -994,21 +1112,29 @@ fn indexes_from_an_older_analysis_are_rebuilt() {
     let out = codenav().arg("index").arg(&repo.0).output().unwrap();
     assert!(out.status.success());
     let path = repo.0.join(".codenav/graph.cnav");
-    // Written back as JSON (version 3), the format older codenav versions saved.
+    // Written back as JSON (version 3), the format older codenav versions saved: without a
+    // version of the analysis, or with that of 0.2.0.
     let mut g = exported(&repo.0);
     g["version"] = json!(3);
-    assert!(g["analysis"].as_u64().unwrap() >= 1, "{}", g["analysis"]);
+    assert!(g["analysis"].as_u64().unwrap() > 6, "{}", g["analysis"]);
     g.as_object_mut().unwrap().remove("analysis");
-    std::fs::write(&path, g.to_string()).unwrap();
-
-    let out = codenav()
-        .args(["tool", "graph_overview"])
-        .arg("--path")
-        .arg(&repo.0)
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && log.contains("stale"), "{log}");
+    let mut last = g.clone();
+    last["analysis"] = json!(6);
+    for old in [g, last] {
+        // Not looking for changed sources does not keep it either.
+        for flags in [&[][..], &["--no-refresh"]] {
+            std::fs::write(&path, old.to_string()).unwrap();
+            let out = codenav()
+                .args(["tool", "graph_overview"])
+                .args(flags)
+                .arg("--path")
+                .arg(&repo.0)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains("stale"), "{log}");
+        }
+    }
 }
 
 #[test]

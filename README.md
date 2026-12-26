@@ -38,6 +38,8 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - `x.foo()`: can only target methods; very common names (`get`, `len`, `push`…) are not resolved
   globally;
 - `self.foo()` / `this.foo()`: members of the current type come first;
+- `foo()` never goes to a method, even inside a method called `foo`, except in Swift, where
+  `self` is implicit;
 - `store.New()` (Go), `utils.helper()` (Python): the qualifier may be a package/module;
 - JS/TS respect module scope: a symbol from another file is a candidate only if it is top-level
   and exported (`export`, `export { … }`, `export default`) and, for a bare name (`f()`,

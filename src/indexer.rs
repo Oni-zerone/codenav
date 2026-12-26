@@ -1750,6 +1750,9 @@ impl<'a> Builder<'a> {
                 .collect()
         };
         drop(cache);
+        if r.kind == RefKind::Call && r.qualifier.is_none() {
+            cands.retain(|&n| self.bare_call_reaches(scope, n));
+        }
 
         // Receiver/path qualifiers narrow the candidates down. `risky` marks method calls
         // on values whose type we cannot know; `qualified` a match on the qualifier's name.
@@ -1977,6 +1980,19 @@ impl<'a> Builder<'a> {
             && (self.script_files.contains(&file)
                 || (!self.hidden.contains(&n)
                     && (self.imports_file[file] || self.unresolved_imports[fi].contains(name))))
+    }
+
+    /// Whether a call without a receiver (`near()`) in `scope` can be to `n`. A method
+    /// always takes one (`this.near()`, `self.near()`, `Self::near()`), except in Swift and
+    /// in the body of a Python class, where its names are in scope.
+    fn bare_call_reaches(&self, scope: usize, n: usize) -> bool {
+        let node = &self.graph.nodes[n];
+        node.kind != SymKind::Method
+            || match self.lang_of_node[n] {
+                Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Rust | Lang::Go => false,
+                Lang::Python => node.parent == Some(scope),
+                Lang::Swift => true,
+            }
     }
 
     /// `js_visible` for a qualified reference (`x.f()`) from another file than `n`'s.
