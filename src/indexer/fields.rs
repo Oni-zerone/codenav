@@ -371,8 +371,9 @@ impl<'a> Builder<'a> {
         f.lang.family_id() != Lang::JavaScript.family_id()
             || file == self.file_nodes[fi]
             || self.script_files.contains(&file)
-            || (f.import_bindings.iter().any(|(bound, _)| bound == name)
-                && (self.imports_file[file] || self.unresolved_imports[fi].contains(name)))
+            || self.origins[fi]
+                .get(name)
+                .is_some_and(|o| o.are_in(file, name) || o.are_outside(name))
     }
 
     /// The fields called like the one used, of the types named by the code of `scope`: a
@@ -822,7 +823,6 @@ mod tests {
         assert_eq!(
             accesses(&g),
             [
-                "alias.ts::alias reads lib/a.ts::Color::Red inferred",
                 "both.ts::both reads lib/b.ts::Color::Red exact",
                 "both.ts::typed reads lib/b.ts::Color::Red inferred",
                 "ext.py::ext reads conf.py::SHEETS::bench inferred",
@@ -839,15 +839,10 @@ mod tests {
     fn a_name_imported_through_a_barrel_is_never_exact() {
         let legacy = "reads legacy.ts::CONF::a inferred";
         for (barrel, read) in [
-            // `CONF` is that of `legacy.ts` only in the first two.
             ("export { CONF } from \"./legacy\";\n", legacy),
             ("export * from \"./legacy\";\n", legacy),
             (
                 "export { CONF } from \"ext\";\nexport { help } from \"./legacy\";\n",
-                legacy,
-            ),
-            (
-                "export { MODERN as CONF } from \"./modern\";\nexport { help } from \"./legacy\";\n",
                 legacy,
             ),
             (
@@ -872,29 +867,36 @@ mod tests {
             );
             assert_eq!(accesses(&g), [format!("use.ts::f {read}")], "{barrel}");
         }
-        // The keys of its own constant are not known: not those of the other one.
-        let g = graph(
-            "field-barrel-own",
-            &[
-                (
-                    "legacy.ts",
-                    "export const CONF = { a: 1 };\nexport const help = 1;\n",
-                ),
-                (
-                    "barrel.ts",
-                    "export const CONF = make();\nexport { help } from \"./legacy\";\n",
-                ),
-                (
-                    "use.ts",
-                    "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
-                ),
-            ],
-        );
-        assert_eq!(accesses(&g), [""; 0]);
+        // The constant is the barrel's own, with keys we do not know, or another one with an
+        // alias: not that of `legacy.ts`.
+        for own in [
+            "export const CONF = make();\n",
+            "export { MODERN as CONF } from \"./modern\";\n",
+        ] {
+            let g = graph(
+                "field-barrel-own",
+                &[
+                    (
+                        "legacy.ts",
+                        "export const CONF = { a: 1 };\nexport const help = 1;\n",
+                    ),
+                    ("modern.ts", "export const MODERN = { b: 1 };\n"),
+                    (
+                        "barrel.ts",
+                        &format!("{own}export {{ help }} from \"./legacy\";\n"),
+                    ),
+                    (
+                        "use.ts",
+                        "import { CONF } from \"./barrel\";\nexport const f = () => CONF.a;\n",
+                    ),
+                ],
+            );
+            assert_eq!(accesses(&g), [""; 0], "{own}");
+        }
     }
 
     #[test]
-    fn a_default_import_is_never_exact() {
+    fn a_default_import_is_what_the_module_exports_by_default() {
         let g = graph(
             "field-default-import",
             &[
@@ -906,6 +908,15 @@ mod tests {
                     "default.ts",
                     "import CONF from \"./def\";\nexport const f = () => CONF.a;\n",
                 ),
+                // The default export does not tell its name.
+                (
+                    "made.ts",
+                    "export const CONF = { a: 1 };\nexport default freeze(CONF);\n",
+                ),
+                (
+                    "expression.ts",
+                    "import CONF from \"./made\";\nexport const f = () => CONF.a;\n",
+                ),
                 (
                     "named.ts",
                     "import real, { CONF } from \"./def\";\nexport const f = () => CONF.a;\n",
@@ -915,7 +926,7 @@ mod tests {
         assert_eq!(
             accesses(&g),
             [
-                "default.ts::f reads def.ts::CONF::a inferred",
+                "expression.ts::f reads made.ts::CONF::a inferred",
                 "named.ts::f reads def.ts::CONF::a exact",
             ]
         );
@@ -1131,7 +1142,7 @@ mod tests {
                 ("z.ts", "export class HasId { id = 1; }\n"),
                 (
                     "a.ts",
-                    "import { Base } from \"./x\";\nimport \"./y\";\nimport { HasId } from \"./z\";\n\
+                    "import \"./x\";\nimport \"./y\";\nimport { HasId } from \"./z\";\n\
                      class A extends Base { f() { return this.far; } }\n\
                      class B extends Base implements HasId { f() { return this.id; } }\n\
                      class C extends HasId implements Base { f() { return this.id; } }\n",

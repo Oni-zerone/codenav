@@ -20,13 +20,14 @@ use ignore::{Match as IgnoreMatch, WalkBuilder};
 use rayon::prelude::*;
 
 use crate::communities;
-use crate::extract::{self, FileFacts, RefKind};
+use crate::extract::{self, IndexFacts, RefKind};
 use crate::graph::{Confidence, Edge, EdgeKind, Graph, INDEX_DIR, Node, SymKind};
 use crate::lang::Lang;
 use crate::packages::{self, PackageKind};
 use crate::vcs;
 
 mod fields;
+mod origins;
 
 pub(crate) use fields::access_kind;
 
@@ -428,7 +429,7 @@ struct CachedFile {
     len: u64,
     /// when the file was read (taken before reading)
     read_at: SystemTime,
-    facts: Result<FileFacts, String>,
+    facts: Result<IndexFacts, String>,
 }
 
 impl CachedFile {
@@ -450,11 +451,11 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
-fn read_facts(f: &SourceFile) -> Result<FileFacts, String> {
+fn read_facts(f: &SourceFile) -> Result<IndexFacts, String> {
     fs::read(&f.abs)
         .map_err(|e| format!("{}: {e}", f.rel))
         .and_then(|src| {
-            extract::extract(&f.rel, f.lang, &src).map_err(|e| format!("{}: {e:#}", f.rel))
+            extract::index_facts(&f.rel, f.lang, &src).map_err(|e| format!("{}: {e:#}", f.rel))
         })
 }
 
@@ -540,7 +541,7 @@ pub fn index_cached(
         .files
         .retain(|path, _| present.contains(path.as_str()));
 
-    let mut facts: Vec<&FileFacts> = Vec::with_capacity(files.len());
+    let mut facts: Vec<&IndexFacts> = Vec::with_capacity(files.len());
     let mut errors = Vec::new();
     for f in files {
         match &cache.files[&f.rel].facts {
@@ -581,7 +582,7 @@ pub fn index_cached(
 }
 
 struct Builder<'a> {
-    facts: &'a [&'a FileFacts],
+    facts: &'a [&'a IndexFacts],
     graph: Graph,
     /// file index -> file node
     file_nodes: Vec<usize>,
@@ -657,14 +658,13 @@ struct Builder<'a> {
     script_files: HashSet<usize>,
     /// JS/TS file -> files it re-exports (`export … from`).
     reexports: HashMap<usize, HashSet<usize>>,
-    /// JS/TS file index -> names imported from sources we cannot resolve to a repo file
-    /// (workspace packages, tsconfig paths, npm packages).
-    unresolved_imports: Vec<HashSet<String>>,
+    /// JS/TS file index -> name it imports -> where that is declared
+    origins: Vec<FastMap<&'a str, Rc<origins::Origins<'a>>>>,
     fields: fields::Fields<'a>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(root: &Path, facts: &'a [&'a FileFacts], manifests: &[PathBuf]) -> Self {
+    fn new(root: &Path, facts: &'a [&'a IndexFacts], manifests: &[PathBuf]) -> Self {
         Builder {
             facts,
             graph: Graph::new(root),
@@ -707,7 +707,7 @@ impl<'a> Builder<'a> {
             packages: packages::from_manifests(root, manifests),
             script_files: HashSet::new(),
             reexports: HashMap::new(),
-            unresolved_imports: Vec::new(),
+            origins: Vec::new(),
             fields: fields::Fields::default(),
         }
     }
@@ -717,6 +717,7 @@ impl<'a> Builder<'a> {
         self.add_fields();
         self.map_packages();
         self.collect_imported_files();
+        self.find_origins();
         self.resolve_owners();
         self.assign_ids();
         self.add_contains_edges();
@@ -1145,7 +1146,7 @@ impl<'a> Builder<'a> {
 
     /// Import targets of file `fi` (repo files and external packages).
     fn import_targets(&self, fi: usize, imp: &'a extract::Import) -> Rc<[Target]> {
-        let f: &'a FileFacts = self.facts[fi];
+        let f: &'a IndexFacts = self.facts[fi];
         match f.lang {
             Lang::Rust => self.resolve_rust_import(&f.path, imp).into(),
             Lang::Python => self.resolve_python_import(&f.path, imp).into(),
@@ -1161,22 +1162,6 @@ impl<'a> Builder<'a> {
     /// Importing a JS/TS barrel (`export … from`) also counts as importing what it
     /// re-exports, transitively.
     fn collect_imported_files(&mut self) {
-        for f in self.facts {
-            let is_js = f.lang.family() == Lang::JavaScript.family();
-            let unresolved = f
-                .import_bindings
-                .iter()
-                .filter(|_| is_js)
-                .filter(|(_, path)| {
-                    !self
-                        .resolve_js_import(&f.path, path)
-                        .iter()
-                        .any(|t| matches!(t, Target::File(_)))
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            self.unresolved_imports.push(unresolved);
-        }
         for (fi, f) in self.facts.iter().enumerate() {
             let from = self.file_nodes[fi];
             for imp in &f.imports {
@@ -1500,7 +1485,7 @@ impl<'a> Builder<'a> {
         excluded: &'s [(usize, usize)],
     ) -> impl Iterator<Item = &'a str> + 's {
         let all = self.mentions[fi].get_or_init(|| {
-            let f: &'a FileFacts = self.facts[fi];
+            let f: &'a IndexFacts = self.facts[fi];
             let mut v: Vec<(usize, &'a str)> = Vec::new();
             for r in &f.refs {
                 let names = std::iter::once(&r.name).chain(&r.qualifier);
@@ -1864,7 +1849,15 @@ impl<'a> Builder<'a> {
         };
 
         let is_rust = self.facts[fi].lang == Lang::Rust;
-        let tiers: Vec<u8> = cands.iter().map(|&n| self.tier_of(file_node, n)).collect();
+        let bare_js = is_js && r.qualifier.is_none();
+        let origins = bare_js.then(|| self.origins[fi].get(r.name.as_str()));
+        let tiers: Vec<u8> = cands
+            .iter()
+            .map(|&n| match origins.flatten() {
+                Some(origins) => self.tier_of_import(file_node, origins, n),
+                None => self.tier_of(file_node, n),
+            })
+            .collect();
         let nearest = tiers.iter().copied().min().unwrap_or(4);
         if nearest < 4 {
             let hits: Vec<usize> = (0..cands.len())
@@ -1904,7 +1897,27 @@ impl<'a> Builder<'a> {
             0
         } else if file != NONE && self.imports_file[file] {
             1
-        } else if self.node_dir[n] == self.node_dir[file_node] {
+        } else {
+            self.tier_by_place(file_node, n)
+        }
+    }
+
+    /// `tier_of` for a name with these `origins`, where only a file declaring it counts as
+    /// imported: the others a barrel passes on do not.
+    fn tier_of_import(&self, file_node: usize, origins: &origins::Origins, n: usize) -> u8 {
+        let file = self.node_file[n];
+        if file == file_node {
+            0
+        } else if origins.are_in(file, &self.graph.nodes[n].name) {
+            1
+        } else {
+            self.tier_by_place(file_node, n)
+        }
+    }
+
+    /// `tier_of` a definition of a file that is not imported.
+    fn tier_by_place(&self, file_node: usize, n: usize) -> u8 {
+        if self.node_dir[n] == self.node_dir[file_node] {
             2
         } else if self.lang_of_node[file_node] == Lang::Rust
             && self.node_crate[n] == self.node_crate[file_node]
@@ -1954,8 +1967,8 @@ impl<'a> Builder<'a> {
     /// through a reference to `name`, `bare` or qualified (`x.name`)? In its own file
     /// a definition nested in a function is visible only inside that function. From another
     /// file a top-level definition must be exported and, for a bare name (`f()`, `new C()`,
-    /// `x: T`), imported: from its file (or a barrel re-exporting it), or from a source we
-    /// cannot resolve; a plain script's top-level definitions are globals. Members of
+    /// `x: T`), imported: from its file (or through barrels passing that name on), or from a
+    /// source we cannot resolve; a plain script's top-level definitions are globals. Members of
     /// classes and namespaces are reachable through an instance or a qualifier, exported or
     /// not (instances escape).
     fn js_visible(&self, fi: usize, scope: usize, n: usize, name: &str, bare: bool) -> bool {
@@ -1975,11 +1988,14 @@ impl<'a> Builder<'a> {
         // A bare name: a top-level definition of a script, or exported and imported. It
         // never reaches into another file's class or namespace.
         let file = self.node_file[n];
+        let is_script = self.script_files.contains(&file);
         file != NONE
             && parent_kind == SymKind::File
-            && (self.script_files.contains(&file)
-                || (!self.hidden.contains(&n)
-                    && (self.imports_file[file] || self.unresolved_imports[fi].contains(name))))
+            && (is_script || !self.hidden.contains(&n))
+            && match self.origins[fi].get(name) {
+                Some(origins) => origins.are_in(file, name) || origins.are_outside(name),
+                None => is_script || self.imports_file[file],
+            }
     }
 
     /// Whether a call without a receiver (`near()`) in `scope` can be to `n`. A method
@@ -2345,6 +2361,43 @@ pub(crate) mod tests {
             update("use.ts", &uses.replace("m.still", "m.name")),
             ["types.ts::Machine::name", bar]
         );
+    }
+
+    #[test]
+    fn incremental_index_follows_a_barrel_changed_alone() {
+        let repo = TempRepo::new(
+            "incremental-barrel",
+            &[
+                ("legacy.ts", "export function conf() {}\n"),
+                ("new.ts", "export function conf() {}\n"),
+                ("index.ts", ""),
+                ("mid.ts", "export * from './index';\n"),
+                (
+                    "user.ts",
+                    "import { conf } from './mid';\nexport function user() { conf(); }\n",
+                ),
+            ],
+        );
+        let mut cache = FactsCache::default();
+        for (barrel, called) in [
+            (
+                "export { conf } from './legacy';\n",
+                vec!["legacy.ts::conf"],
+            ),
+            ("export * from './new';\n", vec!["new.ts::conf"]),
+            ("export { conf as other } from './new';\n", vec![]),
+            ("export function conf() {}\n", vec!["index.ts::conf"]),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(repo.0.join("index.ts"), barrel).unwrap();
+            let opts = IndexOptions::default();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{barrel}");
+            let calls = full.edges.iter().filter(|e| e.kind == EdgeKind::Calls);
+            let calls: Vec<_> = calls.map(|e| full.nodes[e.to].id.as_str()).collect();
+            assert_eq!(calls, called, "{barrel}");
+        }
     }
 
     #[test]

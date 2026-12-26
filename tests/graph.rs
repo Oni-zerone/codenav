@@ -937,6 +937,147 @@ fn a_call_without_a_receiver_is_not_to_the_method_around() {
 }
 
 #[test]
+fn calls_through_a_barrel_follow_the_name() {
+    let base = [
+        (
+            "src/legacy.ts",
+            "export function helper() { return 1; }\nexport function conf() { return 2; }\n",
+        ),
+        ("src/new.ts", "export function modern() { return 3; }\n"),
+        (
+            "lib/user.ts",
+            "import { conf } from '../src/index';\nexport function user() { return conf(); }\n",
+        ),
+        ("src/chain.ts", "export * from './legacy';\n"),
+        // `loop.ts` and the barrel export each other.
+        (
+            "src/loop.ts",
+            "export * from './index';\nexport { conf as again } from './index';\n",
+        ),
+        (
+            "src/hidden.ts",
+            "function conf() {}\nexport default conf;\nexport function other() {}\n",
+        ),
+        (
+            "src/common.js",
+            "function conf() {}\nmodule.exports = { conf };\n",
+        ),
+    ];
+    let legacy = &["src/legacy.ts::conf [2] exact"][..];
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "export { modern as conf } from './new'; export { helper } from './legacy';\n",
+            &[],
+        ),
+        (
+            "export function conf() {}\nexport { helper } from './legacy';\n",
+            &["src/index.ts::conf [2] exact"],
+        ),
+        ("export { helper } from './legacy';\n", &[]),
+        ("export * as ns from './legacy';\n", &[]),
+        (
+            "export { default } from './hidden'; export { helper } from './legacy';\n",
+            &[],
+        ),
+        (
+            "export { default as conf } from './hidden'; export { helper } from './legacy';\n",
+            &["src/hidden.ts::conf [2] exact"],
+        ),
+        ("export * from './hidden';\n", &[]),
+        // What the barrel names hides what its `export *` pass on.
+        (
+            "export function conf() {}\nexport * from './legacy';\n",
+            &["src/index.ts::conf [2] exact"],
+        ),
+        ("export { conf } from './legacy';\n", legacy),
+        ("export * from './legacy';\n", legacy),
+        ("export * from './legacy'; export * from 'ext';\n", legacy),
+        ("export { conf } from './chain';\n", legacy),
+        ("export * from './chain';\n", legacy),
+        ("export * from './loop'; export * from './chain';\n", legacy),
+        (
+            "export { again as conf } from './loop'; export { helper } from './chain';\n",
+            &[],
+        ),
+        (
+            "import { conf } from './legacy';\nexport { conf };\n",
+            legacy,
+        ),
+        (
+            "import { conf as c } from './legacy';\nexport { c as conf };\n",
+            legacy,
+        ),
+        (
+            "export * from './common';\n",
+            &["src/common.js::conf [2] exact"],
+        ),
+    ];
+    for (barrel, calls) in cases {
+        let files: Vec<_> = base
+            .iter()
+            .copied()
+            .chain([("src/index.ts", *barrel)])
+            .collect();
+        let repo = indexed("barrel", &files);
+        assert_eq!(calls_of(&repo, "lib/user.ts::user"), *calls, "{barrel}");
+    }
+}
+
+#[test]
+fn a_name_a_barrel_takes_from_a_package_is_only_a_guess() {
+    let user = "import { conf } from './index'; export function user() { return conf(); }\n";
+    for source in ["ext", "./generated"] {
+        let index =
+            format!("export {{ conf }} from '{source}'; export {{ helper }} from './legacy';\n");
+        let repo = indexed(
+            "barrelext",
+            &[
+                (
+                    "src/legacy.ts",
+                    "export function helper() { return 1; }\nexport function conf() { return 2; }\n",
+                ),
+                ("src/index.ts", &index),
+                ("src/user.ts", user),
+                // The same as when it is imported from the package directly.
+                ("src/direct.ts", &user.replace("./index", source)),
+            ],
+        );
+        for id in ["src/user.ts::user", "src/direct.ts::user"] {
+            let calls = calls_of(&repo, id);
+            assert_eq!(calls, ["src/legacy.ts::conf [1] inferred"], "{id} {source}");
+        }
+    }
+}
+
+#[test]
+fn an_import_with_an_alias_is_not_another_function_with_that_name() {
+    let repo = indexed(
+        "importalias",
+        &[
+            (
+                "a.ts",
+                "export function helper() {}\nexport function conf() {}\nexport { conf as old };\n",
+            ),
+            (
+                "alias.ts",
+                "import { helper as conf } from './a';\nexport function f() { conf(); }\n",
+            ),
+            (
+                "back.ts",
+                "import { old as conf } from './a';\nexport function f() { conf(); }\n",
+            ),
+            (
+                "ext.ts",
+                "import { helper } from './a';\nimport { conf } from 'ext';\nexport function f() { conf(); }\n",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&repo, "alias.ts::f"), [""; 0]);
+    assert_eq!(calls_of(&repo, "back.ts::f"), ["a.ts::conf [2] exact"]);
+    assert_eq!(calls_of(&repo, "ext.ts::f"), ["a.ts::conf [3] inferred"]);
+}
+
+#[test]
 fn js_top_level_constants_are_indexed_and_referenced() {
     let repo = TempRepo::new(
         "jsconst",

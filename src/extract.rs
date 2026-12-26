@@ -3,12 +3,14 @@
 //! resolution happens here.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
+use crate::js_modules::{JsModule, js_module};
 use crate::lang::Lang;
 use crate::members::{Members, members_of};
 use crate::python_scopes::PythonScopes;
@@ -98,6 +100,22 @@ pub struct FileFacts {
     /// Fields and constant keys declared, and where names are used as members. Empty for
     /// languages without a member query.
     pub members: Members,
+}
+
+/// The facts of a file with those only the indexer uses, kept apart because every field
+/// of `FileFacts` is public.
+pub(crate) struct IndexFacts {
+    file: FileFacts,
+    /// JS/TS: what the file imports and exports, by name.
+    pub js_module: JsModule,
+}
+
+impl Deref for IndexFacts {
+    type Target = FileFacts;
+
+    fn deref(&self) -> &FileFacts {
+        &self.file
+    }
 }
 
 /// How a name is used as a member or key (see the member queries in `lang.rs`). The
@@ -394,6 +412,11 @@ fn declares_constant_key(key: Node) -> bool {
 }
 
 pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
+    index_facts(path, lang, source).map(|facts| facts.file)
+}
+
+/// `extract`, with what only the indexer uses.
+pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<IndexFacts> {
     let tree = parse(path, lang, source)?;
     let query = query_for(lang)?;
     let names = query.capture_names();
@@ -597,7 +620,15 @@ pub fn extract(path: &str, lang: Lang, source: &[u8]) -> Result<FileFacts> {
         None => member_locals.bound_at(name, byte),
     };
     facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
-    Ok(facts)
+    let js_module = if lang.family() == Lang::JavaScript.family() {
+        js_module(&tree, source)
+    } else {
+        JsModule::default()
+    };
+    Ok(IndexFacts {
+        file: facts,
+        js_module,
+    })
 }
 
 pub(crate) const FUNCTION_KINDS: &[&str] = &[
@@ -702,7 +733,7 @@ fn enclosing_function(node: Node) -> Option<Node> {
 }
 
 /// Names bound by a parameter list or destructuring pattern (not default values or types).
-fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
+pub(crate) fn pattern_names(node: Node, source: &[u8], out: &mut Vec<String>) {
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => out.push(text(node)),

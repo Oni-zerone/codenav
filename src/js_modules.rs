@@ -1,0 +1,287 @@
+//! What a JS/TS module exports and imports by name: for an `export … from`, which name of
+//! which file (or package) it passes on.
+
+use tree_sitter::{Node, Tree};
+
+/// The name a module's default export has for those importing it.
+pub(crate) const DEFAULT: &str = "default";
+
+/// The `import` and `export` statements of a file, by name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct JsModule {
+    pub(crate) imports: Vec<ImportedName>,
+    pub(crate) exports: Vec<Export>,
+    /// The paths of `export * from 'path'`.
+    pub(crate) stars: Vec<String>,
+}
+
+/// `import { name as local } from 'path'`; the name of `import local from` is `DEFAULT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportedName {
+    pub local: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// What others can import as `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Export {
+    pub name: String,
+    pub source: ExportSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportSource {
+    /// Something with this name in the module: declared there, imported, or the namespace
+    /// of an `export * as name`. `None`: an expression (`export default memo(Card)`).
+    Own(Option<String>),
+    /// `export { name } from 'path'`.
+    From { name: String, path: String },
+}
+
+/// The names imported and exported by the top-level statements of `tree`.
+pub(crate) fn js_module(tree: &Tree, source: &[u8]) -> JsModule {
+    let mut module = JsModule::default();
+    let root = tree.root_node();
+    for statement in root.named_children(&mut root.walk()) {
+        match statement.kind() {
+            "import_statement" => module.add_import(statement, source),
+            "export_statement" => module.add_export(statement, source),
+            _ => {}
+        }
+    }
+    module
+}
+
+impl JsModule {
+    fn add_import(&mut self, statement: Node, source: &[u8]) {
+        let (Some(path), Some(clause)) = (
+            source_path(statement, source),
+            child(statement, "import_clause"),
+        ) else {
+            return;
+        };
+        let mut bind = |local: Node, name: String| {
+            self.imports.push(ImportedName {
+                local: text(local, source),
+                name,
+                path: path.clone(),
+            });
+        };
+        if let Some(local) = child(clause, "identifier") {
+            bind(local, DEFAULT.to_string());
+        }
+        let Some(names) = child(clause, "named_imports") else {
+            return;
+        };
+        for specifier in children(names, "import_specifier") {
+            if let Some((name, local)) = specifier_names(specifier) {
+                bind(local, text(name, source));
+            }
+        }
+    }
+
+    fn add_export(&mut self, statement: Node, source: &[u8]) {
+        let path = source_path(statement, source);
+        if let Some(clause) = child(statement, "export_clause") {
+            for specifier in children(clause, "export_specifier") {
+                let Some((name, exported)) = specifier_names(specifier) else {
+                    continue;
+                };
+                let name = text(name, source);
+                let from = match &path {
+                    Some(path) => ExportSource::From {
+                        name,
+                        path: path.clone(),
+                    },
+                    None => ExportSource::Own(Some(name)),
+                };
+                self.export(text(exported, source), from);
+            }
+        } else if let Some(namespace) = child(statement, "namespace_export") {
+            if let Some(name) = namespace.named_child(0) {
+                self.export_own(text(name, source));
+            }
+        } else if let Some(path) = path {
+            self.stars.push(path);
+        } else if child(statement, "default").is_some() || child(statement, "=").is_some() {
+            self.export(
+                DEFAULT.to_string(),
+                ExportSource::Own(default_name(statement, source)),
+            );
+        } else if let Some(declaration) = statement.child_by_field_name("declaration") {
+            let mut names = Vec::new();
+            declared_names(declaration, source, &mut names);
+            names.into_iter().for_each(|name| self.export_own(name));
+        }
+    }
+
+    fn export_own(&mut self, name: String) {
+        self.export(name.clone(), ExportSource::Own(Some(name)));
+    }
+
+    fn export(&mut self, name: String, source: ExportSource) {
+        self.exports.push(Export { name, source });
+    }
+}
+
+/// The name of what `export default` (or `export =`) exports, if it is one with a name.
+fn default_name(statement: Node, source: &[u8]) -> Option<String> {
+    if let Some(declaration) = statement.child_by_field_name("declaration") {
+        let name = declaration.child_by_field_name("name")?;
+        return Some(text(name, source));
+    }
+    child(statement, "identifier").map(|name| text(name, source))
+}
+
+/// The names bound by the declaration of an `export`.
+fn declared_names(declaration: Node, source: &[u8], out: &mut Vec<String>) {
+    match declaration.kind() {
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in children(declaration, "variable_declarator") {
+                if let Some(pattern) = declarator.child_by_field_name("name") {
+                    crate::extract::pattern_names(pattern, source, out);
+                }
+            }
+        }
+        "ambient_declaration" => {
+            for inner in declaration.named_children(&mut declaration.walk()) {
+                declared_names(inner, source, out);
+            }
+        }
+        // `export import a = b.c`
+        "import_alias" => out.extend(child(declaration, "identifier").map(|n| text(n, source))),
+        _ => out.extend(
+            declaration
+                .child_by_field_name("name")
+                .map(|n| text(n, source)),
+        ),
+    }
+}
+
+/// The name in the source module and the one given here, of an import or export specifier.
+fn specifier_names(specifier: Node) -> Option<(Node, Node)> {
+    let name = specifier.child_by_field_name("name")?;
+    let alias = specifier.child_by_field_name("alias");
+    Some((name, alias.unwrap_or(name)))
+}
+
+/// The `'path'` of an import or export statement.
+fn source_path(statement: Node, source: &[u8]) -> Option<String> {
+    let path = statement.child_by_field_name("source")?;
+    Some(text(path, source))
+}
+
+fn children<'t>(node: Node<'t>, kind: &'static str) -> impl Iterator<Item = Node<'t>> {
+    let count = node.child_count();
+    (0..count)
+        .filter_map(move |i| node.child(i as _))
+        .filter(move |c| c.kind() == kind)
+}
+
+fn child<'t>(node: Node<'t>, kind: &'static str) -> Option<Node<'t>> {
+    children(node, kind).next()
+}
+
+/// The text of a name, without the quotes when it is a string.
+fn text(node: Node, source: &[u8]) -> String {
+    let text = node.utf8_text(source).unwrap_or("");
+    text.trim_matches(['"', '\'']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::parse;
+    use crate::lang::Lang;
+
+    fn module(source: &str) -> JsModule {
+        let tree = parse("x.ts", Lang::TypeScript, source.as_bytes()).unwrap();
+        js_module(&tree, source.as_bytes())
+    }
+
+    /// `name = source` of each export.
+    fn exports(source: &str) -> Vec<String> {
+        let exports = module(source).exports.into_iter();
+        exports
+            .map(|e| match e.source {
+                ExportSource::Own(own) => {
+                    format!("{} = {}", e.name, own.as_deref().unwrap_or("?"))
+                }
+                ExportSource::From { name, path } => format!("{} = {name} of {path}", e.name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_passed_on_from_other_modules() {
+        let source = "export { a, b as c, default as D, x as default, type T } from './x';\n\
+                      export type { U } from \"./u\";\nexport { \"a name\" as s } from './x';\n\
+                      export * from './y';\nexport type * from './v';\nexport * as ns from './z';\n";
+        assert_eq!(
+            exports(source),
+            [
+                "a = a of ./x",
+                "c = b of ./x",
+                "D = default of ./x",
+                "default = x of ./x",
+                "T = T of ./x",
+                "U = U of ./u",
+                "s = a name of ./x",
+                "ns = ns",
+            ]
+        );
+        assert_eq!(module(source).stars, ["./y", "./v"]);
+    }
+
+    #[test]
+    fn names_of_the_module_itself() {
+        let source = "export { l, m as n };\nexport const { p, q: r } = f(), s = 1;\nexport let t;\n\
+                      export function g(): void {}\nexport async function* h() {}\n\
+                      export abstract class K {}\nexport interface I {}\nexport type Y = 1;\n\
+                      export enum E { A }\nexport declare function d(): void;\n\
+                      export namespace N { export const z = 1; }\nexport import v = B.c;\n\
+                      declare module 'm' { export const w: number; }\n";
+        assert_eq!(
+            exports(source),
+            [
+                "l = l", "n = m", "p = p", "r = r", "s = s", "t = t", "g = g", "h = h", "K = K",
+                "I = I", "Y = Y", "E = E", "d = d", "N = N", "v = v",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_default_export() {
+        for (source, name) in [
+            ("export default foo;", "foo"),
+            ("export default function bar() {}", "bar"),
+            ("export default class Baz {}", "Baz"),
+            ("export = foo;", "foo"),
+            ("export default class {}", "?"),
+            ("export default memo(foo);", "?"),
+            ("export default () => {};", "?"),
+        ] {
+            assert_eq!(exports(source), [format!("default = {name}")], "{source}");
+        }
+    }
+
+    #[test]
+    fn imported_names() {
+        let source = "import def, { a, b as c, type T as U } from './x';\n\
+                      import * as ns from './y';\nimport './z';\n";
+        let imports = module(source).imports.into_iter();
+        let imports: Vec<_> = imports
+            .map(|i| format!("{} = {} of {}", i.local, i.name, i.path))
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                "def = default of ./x",
+                "a = a of ./x",
+                "c = b of ./x",
+                "U = T of ./x"
+            ]
+        );
+    }
+}
