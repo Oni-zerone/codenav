@@ -11,10 +11,10 @@ use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tr
 
 use crate::go_names::GoNames;
 use crate::graph::SymKind;
-use crate::js_modules::{JsModule, js_module};
+use crate::js_modules::{JsModule, split_at_exports};
 use crate::js_scopes::LocalNames;
 use crate::lang::Lang;
-use crate::members::{Members, members_of};
+use crate::members::{Members, add_members};
 use crate::python_scopes::{ImportedName, PythonImport, PythonScopes};
 use crate::rust_names::{RustNames, rust_names};
 
@@ -623,7 +623,7 @@ fn class_ref(class: Node, source: &[u8]) -> Option<Ref> {
 
 /// `extract`, with what only the indexer uses.
 pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<IndexFacts> {
-    let tree = parse(path, lang, source)?;
+    let trees = split_at_exports(parse(path, lang, source)?, lang, source)?;
     let query = query_for(lang)?;
     let names = query.capture_names();
 
@@ -652,149 +652,152 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), source);
-    while let Some(m) = matches.next() {
-        let mut caps: HashMap<&str, Node> = HashMap::new();
-        let mut import_names = Vec::new();
-        for c in m.captures() {
-            let cname = names[c.index as usize];
-            if cname == "import.name" {
-                import_names.push(text(c.node));
-            } else {
-                caps.insert(cname, c.node);
+    for tree in &trees {
+        let mut matches = cursor.matches(query, tree.root_node(), source);
+        while let Some(m) = matches.next() {
+            let mut caps: HashMap<&str, Node> = HashMap::new();
+            let mut import_names = Vec::new();
+            for c in m.captures() {
+                let cname = names[c.index as usize];
+                if cname == "import.name" {
+                    import_names.push(text(c.node));
+                } else {
+                    caps.insert(cname, c.node);
+                }
             }
-        }
 
-        if let Some((kind, node)) = caps
-            .iter()
-            .find_map(|(k, n)| k.strip_prefix("def.").map(|k| (k, *n)))
-        {
-            let Some(kind) = SymKind::parse(kind) else {
-                continue;
-            };
-            let Some(name_node) = caps.get("name") else {
-                continue;
-            };
-            for (name, range) in declared_names(node, *name_node, source) {
-                facts.defs.push(Def {
+            if let Some((kind, node)) = caps
+                .iter()
+                .find_map(|(k, n)| k.strip_prefix("def.").map(|k| (k, *n)))
+            {
+                let Some(kind) = SymKind::parse(kind) else {
+                    continue;
+                };
+                let Some(name_node) = caps.get("name") else {
+                    continue;
+                };
+                for (name, range) in declared_names(node, *name_node, source) {
+                    facts.defs.push(Def {
+                        kind,
+                        name,
+                        start_byte: range.start,
+                        end_byte: range.end,
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1,
+                        signature: signature_of(node, lang, node.start_byte(), source),
+                        doc: doc_of(node, source),
+                        owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
+                        exported: lang.family() == Lang::JavaScript.family()
+                            && has_export_ancestor(node),
+                    });
+                }
+            } else if let Some(node) = caps.get("impl") {
+                let Some(ty) = caps.get("impl.type") else {
+                    continue;
+                };
+                facts.impls.push(ImplBlock {
+                    type_name: simple_type_name(&text(*ty)),
+                    trait_name: caps.get("impl.trait").map(|n| simple_type_name(&text(*n))),
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                    line: node.start_position().row as u32 + 1,
+                });
+            } else if let Some(node) = caps
+                .get("import")
+                .or(caps.get("import.mod"))
+                .or(caps.get("import.reexport"))
+            {
+                let Some(path_node) = caps.get("path") else {
+                    continue;
+                };
+                facts.imports.push(Import {
+                    path: text(*path_node)
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_string(),
+                    names: import_names,
+                    is_mod: caps.contains_key("import.mod"),
+                    reexport: caps.contains_key("import.reexport"),
+                    line: node.start_position().row as u32 + 1,
+                });
+            } else if caps.contains_key("export") {
+                facts.has_exports = true;
+            } else if caps.contains_key("esm") || caps.contains_key("commonjs") {
+                facts.is_module = true;
+            } else if let Some(n) = caps.get("export.name") {
+                export_names.insert(text(*n));
+            } else if let (Some(n), Some(from)) =
+                (caps.get("import.binding"), caps.get("import.from"))
+            {
+                if n.parent().is_some_and(|p| p.kind() == "import_clause") {
+                    facts.unsure_names.insert(text(*n));
+                }
+                facts.import_bindings.push((text(*n), text(*from)));
+            } else if let Some(node) = caps.get("binding.pattern") {
+                local_patterns.push((tree.root_node(), *node));
+            } else if let Some(node) = caps.get("valueref") {
+                if is_only_a_name(*node) {
+                    continue;
+                }
+                value_refs.push(Ref {
+                    kind: RefKind::Value,
+                    name: text(*node),
+                    qualifier: None,
+                    is_static: false,
+                    qualifier_path: None,
+                    byte: node.start_byte(),
+                    line: node.start_position().row as u32 + 1,
+                    local_root: false,
+                });
+            } else if let Some(operator) = caps.get("instanceof") {
+                let class = operator.next_named_sibling();
+                if let Some(class) = class.and_then(|class| class_ref(class, source)) {
+                    tested_classes.insert(class.byte);
+                    value_refs.push(class);
+                }
+            } else if let Some(node) = caps.get("call") {
+                let Some(name_node) = caps.get("name") else {
+                    continue;
+                };
+                if node.kind() == "macro_invocation" {
+                    macro_calls.insert(node.start_byte());
+                }
+                facts.refs.push(Ref {
+                    kind: RefKind::Call,
+                    name: text(*name_node),
+                    qualifier: caps
+                        .get("qualifier")
+                        .or(caps.get("scope"))
+                        .map(|n| last_segment(&text(*n))),
+                    is_static: caps.contains_key("scope"),
+                    qualifier_path: caps
+                        .get("qualifier")
+                        .or(caps.get("scope"))
+                        .map(|n| text(*n)),
+                    byte: node.start_byte(),
+                    line: node.start_position().row as u32 + 1,
+                    local_root: false,
+                });
+            } else if let Some((kind, node)) = caps
+                .get("base")
+                .map(|n| (RefKind::Base, *n))
+                .or(caps.get("typeref").map(|n| (RefKind::TypeRef, *n)))
+            {
+                facts.refs.push(Ref {
                     kind,
-                    name,
-                    start_byte: range.start,
-                    end_byte: range.end,
-                    start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
-                    signature: signature_of(node, lang, node.start_byte(), source),
-                    doc: doc_of(node, source),
-                    owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
-                    exported: lang.family() == Lang::JavaScript.family()
-                        && has_export_ancestor(node),
+                    name: simple_type_name(&text(node)),
+                    qualifier: None,
+                    is_static: false,
+                    qualifier_path: None,
+                    byte: node.start_byte(),
+                    line: node.start_position().row as u32 + 1,
+                    local_root: false,
                 });
             }
-        } else if let Some(node) = caps.get("impl") {
-            let Some(ty) = caps.get("impl.type") else {
-                continue;
-            };
-            facts.impls.push(ImplBlock {
-                type_name: simple_type_name(&text(*ty)),
-                trait_name: caps.get("impl.trait").map(|n| simple_type_name(&text(*n))),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                line: node.start_position().row as u32 + 1,
-            });
-        } else if let Some(node) = caps
-            .get("import")
-            .or(caps.get("import.mod"))
-            .or(caps.get("import.reexport"))
-        {
-            let Some(path_node) = caps.get("path") else {
-                continue;
-            };
-            facts.imports.push(Import {
-                path: text(*path_node)
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .to_string(),
-                names: import_names,
-                is_mod: caps.contains_key("import.mod"),
-                reexport: caps.contains_key("import.reexport"),
-                line: node.start_position().row as u32 + 1,
-            });
-        } else if caps.contains_key("export") {
-            facts.has_exports = true;
-        } else if caps.contains_key("esm") || caps.contains_key("commonjs") {
-            facts.is_module = true;
-        } else if let Some(n) = caps.get("export.name") {
-            export_names.insert(text(*n));
-        } else if let (Some(n), Some(from)) = (caps.get("import.binding"), caps.get("import.from"))
-        {
-            if n.parent().is_some_and(|p| p.kind() == "import_clause") {
-                facts.unsure_names.insert(text(*n));
-            }
-            facts.import_bindings.push((text(*n), text(*from)));
-        } else if let Some(node) = caps.get("binding.pattern") {
-            local_patterns.push((tree.root_node(), *node));
-        } else if let Some(node) = caps.get("valueref") {
-            if is_only_a_name(*node) {
-                continue;
-            }
-            value_refs.push(Ref {
-                kind: RefKind::Value,
-                name: text(*node),
-                qualifier: None,
-                is_static: false,
-                qualifier_path: None,
-                byte: node.start_byte(),
-                line: node.start_position().row as u32 + 1,
-                local_root: false,
-            });
-        } else if let Some(operator) = caps.get("instanceof") {
-            let class = operator.next_named_sibling();
-            if let Some(class) = class.and_then(|class| class_ref(class, source)) {
-                tested_classes.insert(class.byte);
-                value_refs.push(class);
-            }
-        } else if let Some(node) = caps.get("call") {
-            let Some(name_node) = caps.get("name") else {
-                continue;
-            };
-            if node.kind() == "macro_invocation" {
-                macro_calls.insert(node.start_byte());
-            }
-            facts.refs.push(Ref {
-                kind: RefKind::Call,
-                name: text(*name_node),
-                qualifier: caps
-                    .get("qualifier")
-                    .or(caps.get("scope"))
-                    .map(|n| last_segment(&text(*n))),
-                is_static: caps.contains_key("scope"),
-                qualifier_path: caps
-                    .get("qualifier")
-                    .or(caps.get("scope"))
-                    .map(|n| text(*n)),
-                byte: node.start_byte(),
-                line: node.start_position().row as u32 + 1,
-                local_root: false,
-            });
-        } else if let Some((kind, node)) = caps
-            .get("base")
-            .map(|n| (RefKind::Base, *n))
-            .or(caps.get("typeref").map(|n| (RefKind::TypeRef, *n)))
-        {
-            facts.refs.push(Ref {
-                kind,
-                name: simple_type_name(&text(node)),
-                qualifier: None,
-                is_static: false,
-                qualifier_path: None,
-                byte: node.start_byte(),
-                line: node.start_position().row as u32 + 1,
-                local_root: false,
-            });
         }
     }
 
     let (names, locals) = match lang {
-        Lang::Rust => rust_names(&tree, source),
+        Lang::Rust => rust_names(&trees[0], source),
         _ => (
             RustNames::default(),
             LocalNames::new(&local_patterns, source),
@@ -802,7 +805,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     };
     let mut go_names = GoNames::default();
     if lang == Lang::Go {
-        go_names = GoNames::new(&tree, source);
+        go_names = GoNames::new(&trees[0], source);
     }
     for r in &mut facts.refs {
         let root = root_of(r);
@@ -849,7 +852,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     facts
         .refs
         .retain(|r| r.kind != RefKind::TypeRef || !bases.contains(&r.byte));
-    let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&tree, source));
+    let python_scopes = (lang == Lang::Python).then(|| PythonScopes::new(&trees[0], source));
     if let Some(scopes) = &python_scopes {
         let rebound = scopes.rebound_imports();
         facts.unsure_names.extend(rebound.map(str::to_string));
@@ -858,12 +861,14 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         Some(scopes) => scopes.is_local(name, byte),
         None => locals.bound_at(name, byte),
     };
-    facts.members = members_of(&tree, lang, source, &facts.defs, is_local)?;
-    let js_module = if lang.family() == Lang::JavaScript.family() {
-        js_module(&tree, source)
-    } else {
-        JsModule::default()
-    };
+    let mut js_module = JsModule::default();
+    for tree in &trees {
+        let FileFacts { members, defs, .. } = &mut facts;
+        add_members(members, tree, lang, source, defs, is_local)?;
+        if lang.family() == Lang::JavaScript.family() {
+            js_module.add_statements(tree, source);
+        }
+    }
     let python_names = match python_scopes {
         Some(scopes) => PythonNames::new(scopes, &facts.refs, source),
         None => PythonNames::default(),

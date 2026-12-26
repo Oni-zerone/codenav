@@ -1719,6 +1719,54 @@ fn the_classes_of_instanceof_do_not_hide_the_fields_of_the_types_named() {
 }
 
 #[test]
+fn an_export_is_not_inside_the_broken_function_before_it() {
+    let user = "import { far, Opts } from './a';\nimport { near } from './a';\n\
+                export function user(o: Opts) { near(o.deep); return far(); }\n";
+    // Each lacks a brace; the export after it is at line 7.
+    for broken in [
+        "export function broken() {\n  if (true) {\n    return 2;\n}\n\n\n",
+        "export const broken = () => {\n  run(() => {\n    return 2;\n};\n\n\n",
+        "function broken() {\n  const o = { a: 1;\n\n\n\n\n",
+    ] {
+        let source = format!(
+            "{broken}/** Far. */ export function far() {{ return 1; }}\n\
+             // Not exported here.\nfunction near(n) {{ return n; }}\n\
+             export interface Opts {{ deep: number }}\nexport {{ near }};\n"
+        );
+        let repo = indexed("brokenexport", &[("a.ts", &source), ("user.ts", user)]);
+        assert_eq!(
+            calls_of(&repo, "user.ts::user"),
+            ["a.ts::far [3] exact", "a.ts::near [3] exact"],
+            "{broken}"
+        );
+        let reads = edges_of(&repo, "reads", "user.ts::user");
+        assert_eq!(reads, ["a.ts::Opts::deep [3] inferred"], "{broken}");
+        let v = symbol_in(&repo, "a.ts::far");
+        assert_eq!(v["lines"], "7-7", "{v:#}");
+    }
+    for (source, id) in [
+        // Two of them.
+        (
+            "export function a() {\n  if (true) {\n}\nexport function b() {\n  if (true) {\n}\n\
+             export function far() {}\n",
+            "a.ts::far",
+        ),
+        // Neither the `export`s of a namespace nor another error move anything.
+        (
+            "export namespace N {\n  function a() {\n  export function far() {}\n}\n",
+            "a.ts::N::a::far",
+        ),
+        (
+            "export function a() {\n  function far() {}\n  const = ;\n}\nexport const b = 1;\n",
+            "a.ts::a::far",
+        ),
+    ] {
+        let repo = indexed("brokenexport", &[("a.ts", source)]);
+        symbol_in(&repo, id);
+    }
+}
+
+#[test]
 fn a_namespace_exported_under_another_name_is_followed() {
     let util = ("util.ts", "export function conf() {}\n");
     // Not the module of the namespace, but with a function called so.

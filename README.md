@@ -562,6 +562,9 @@ import resolution in `indexer.rs`.
   imports listed are those naming the symbol, or the name a re-export gives it: `export … from`,
   `export { far as f }` of an imported `far`, `pub use` and `__init__.py`, not `module.exports` or
   other Python modules.
+- In a file with a syntax error some definitions can be missing or under the wrong parent. In JS/TS
+  the `export`s after a function without its closing brace stay at the top level, but not those after
+  a class method without it.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - A JS/TS name that a file both imports and takes from a module loaded in a function gets no edge
