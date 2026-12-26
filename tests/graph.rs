@@ -5999,6 +5999,243 @@ fn a_cut_find_usages_drops_declarations_before_usages() {
     );
 }
 
+/// Two functions called `far`: one imported directly, through a barrel and by default, and
+/// called several times on one line; one used by nobody.
+fn far_repo(name: &str) -> TempRepo {
+    TempRepo::new(
+        name,
+        &[
+            (
+                "s/sel.ts",
+                "export function far(a) { return a; }\nexport default far;\n".into(),
+            ),
+            ("s/index.ts", "export * from \"./sel\";\n".into()),
+            (
+                "s/a.ts",
+                "import { far } from \"./sel\";\n// far is not used here\n\
+                 export function a() { return far(3) + far(4); }\n"
+                    .into(),
+            ),
+            (
+                "s/b.ts",
+                "import {\n  far,\n} from \"./index\";\nexport function b(list) {\n  \
+                 return list\n    .concat(far(1));\n}\n"
+                    .into(),
+            ),
+            (
+                "s/sel.test.ts",
+                "import far from \"./sel\";\ntest(\"far\", () => { far(1); });\n".into(),
+            ),
+            ("t/other.ts", "export function far() {}\n".into()),
+        ],
+    )
+}
+
+#[test]
+fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
+    let repo = far_repo("usages-symbols");
+    let (ok, text) = tool_text_in(&repo.0, "find_usages", json!({ "name": "far" }));
+    assert!(ok, "{text}");
+    // The name is a string in the test, and each function is listed with its id.
+    assert_eq!(
+        text.trim_end(),
+        "name: far\n\
+         note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
+         every use (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+         check with grep\n\
+         usages:\n  \
+           - in: s/sel.test.ts; kind: string; lines: 2\n\
+         symbols:\n  \
+           - id: s/sel.ts::far\n    \
+             kind: function\n    \
+             uses:\n      \
+               - in: s/a.ts; kind: import; lines: 1\n      \
+               - in: s/a.ts::a; kind: call; lines: 3\n      \
+               - in: s/b.ts; kind: import; lines: 2\n      \
+               - in: s/b.ts::b; kind: call; lines: 6\n      \
+               - in: s/sel.test.ts; kind: import; lines: 1; confidence: inferred\n      \
+               - in: s/sel.test.ts; kind: call; lines: 2\n  \
+           - id: t/other.ts::far\n    \
+             kind: function\n    \
+             uses: []"
+    );
+    // With `of`, only the symbols in it.
+    let (_, v) = usages_in(&repo.0, json!({ "name": "far", "of": "t/other.ts" }));
+    assert_eq!(
+        v["symbols"],
+        json!([{ "id": "t/other.ts::far", "kind": "function", "uses": [] }])
+    );
+}
+
+#[test]
+fn an_empty_find_usages_points_to_the_symbol_with_the_name() {
+    let repo = far_repo("usages-symbols-empty");
+    std::fs::remove_file(repo.0.join("s/sel.test.ts")).unwrap();
+    std::fs::remove_file(repo.0.join("t/other.ts")).unwrap();
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "far", "limit": 1 }));
+    assert!(usages.is_empty(), "{v}");
+    assert_eq!(
+        v["note"],
+        "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
+         the uses of the symbol called \"far\" are in `symbols`; \
+         showing 1 of 4 groups of symbol uses: raise limit for more, or pass `of` to narrow"
+    );
+    assert_eq!(v["symbols"][0]["uses"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["symbols"][0]["more_uses"], 3, "{v}");
+}
+
+#[test]
+fn find_usages_says_that_an_unused_symbol_may_have_uses() {
+    let repo = TempRepo::new(
+        "usages-symbols-unlinked",
+        &[(
+            "src/lib.rs",
+            "const MAX: u32 = 3;\npub fn f() -> u32 { MAX }\n".into(),
+        )],
+    );
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "MAX" }));
+    assert!(usages.is_empty(), "{v}");
+    assert_eq!(v["symbols"][0]["uses"], json!([]), "{v}");
+    assert_eq!(
+        v["note"],
+        "\"MAX\" is not used as a member, key or string in JS/TS, Python and Rust files; \
+         no uses found of the symbol called \"MAX\", but the graph does not link every use \
+         (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+         check with grep"
+    );
+}
+
+/// The files importing the symbol `id`, with the confidence when it is not exact.
+fn importers(repo: &TempRepo, name: &str, id: &str) -> Vec<String> {
+    let (_, v) = usages_in(&repo.0, json!({ "name": name }));
+    let symbols = v["symbols"].as_array().unwrap();
+    let symbol = symbols.iter().find(|s| s["id"] == id).unwrap();
+    let uses = symbol["uses"].as_array().unwrap();
+    uses.iter()
+        .filter(|u| u["kind"] == "import")
+        .map(|u| {
+            let label = u["confidence"].as_str().unwrap_or("exact");
+            format!("{} {label}", u["in"].as_str().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn imports_are_followed_through_exports_of_an_imported_name() {
+    let repo = TempRepo::new(
+        "usages-symbols-exported",
+        &[
+            ("sel.ts", "export function far() {}\n".into()),
+            (
+                "barrel.ts",
+                "import { far } from \"./sel\";\nexport { far };\n".into(),
+            ),
+            ("use.ts", "import { far } from \"./barrel\";\n".into()),
+        ],
+    );
+    assert_eq!(
+        importers(&repo, "far", "sel.ts::far"),
+        ["barrel.ts exact", "use.ts exact"]
+    );
+}
+
+#[test]
+fn a_barrel_with_its_own_symbol_does_not_pass_on_the_namesake() {
+    let repo = TempRepo::new(
+        "usages-symbols-own",
+        &[
+            ("sel.ts", "export function far() {}\n".into()),
+            (
+                "barrel.ts",
+                "export * from \"./sel\";\nexport function far() {}\n".into(),
+            ),
+            ("use.ts", "import { far } from \"./barrel\";\n".into()),
+        ],
+    );
+    assert!(importers(&repo, "far", "sel.ts::far").is_empty());
+    assert_eq!(importers(&repo, "far", "barrel.ts::far"), ["use.ts exact"]);
+}
+
+#[test]
+fn imports_are_followed_by_the_name_a_reexport_gives() {
+    let repo = indexed(
+        "usages-renamed",
+        &[
+            (
+                "a.ts",
+                "export function run() {}\nexport function x() {}\nexport default function start() {}\n",
+            ),
+            // Two renames in a row, one of them in a cycle.
+            ("one.ts", "export { run as go } from './a';\n"),
+            (
+                "two.ts",
+                "import { go } from './one';\nexport { go as last };\nexport { back as go } from './two';\n",
+            ),
+            ("u1.ts", "import { go } from './one';\ngo();\n"),
+            ("u2.ts", "import { last as l } from './two';\nl();\n"),
+            // `run` is `x` here, whatever `export *` passes on.
+            (
+                "other.ts",
+                "export { x as run } from './a';\nexport * from './a';\n",
+            ),
+            ("u3.ts", "import { run } from './other';\nrun();\n"),
+            (
+                "u4.ts",
+                "import { a } from './none';\nimport begin from './a';\nbegin();\n",
+            ),
+            ("s.rs", "pub fn far() {}\npub fn near() {}\n"),
+            ("lib.rs", "mod s;\nmod p;\nmod t;\nmod u;\n"),
+            (
+                "p.rs",
+                "pub use crate::s::far as f;\npub use crate::s::near as far;\n",
+            ),
+            ("t.rs", "use crate::p::f;\n"),
+            ("u.rs", "use crate::p::far;\n"),
+        ],
+    );
+    assert_eq!(
+        importers(&repo, "run", "a.ts::run"),
+        ["two.ts exact", "u1.ts exact", "u2.ts exact"]
+    );
+    assert_eq!(importers(&repo, "x", "a.ts::x"), ["u3.ts exact"]);
+    assert_eq!(importers(&repo, "start", "a.ts::start"), ["u4.ts inferred"]);
+    assert_eq!(importers(&repo, "far", "s.rs::far"), ["t.rs exact"]);
+    assert_eq!(importers(&repo, "near", "s.rs::near"), ["u.rs exact"]);
+}
+
+#[test]
+fn an_import_from_two_files_with_the_name_is_ambiguous() {
+    let repo = TempRepo::new(
+        "usages-symbols-two-files",
+        &[
+            ("Cargo.toml", "[package]\nname = \"zz\"\n".into()),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n".into()),
+            ("src/a.rs", "pub fn far() {}\npub struct A;\n".into()),
+            ("src/b.rs", "pub fn far() {}\n".into()),
+            ("src/c.rs", "use crate::{a::A, b::far};\n".into()),
+        ],
+    );
+    for id in ["src/a.rs::far", "src/b.rs::far"] {
+        assert_eq!(importers(&repo, "far", id), ["src/c.rs ambiguous"], "{id}");
+    }
+}
+
+#[test]
+fn find_usages_has_no_symbols_for_files_modules_and_other_cases() {
+    let repo = TempRepo::new(
+        "usages-no-symbols",
+        &[
+            ("src/lib.rs", "pub mod still;\npub struct Still;\n".into()),
+            (
+                "src/still.rs",
+                "pub struct Pose { pub still: bool }\n".into(),
+            ),
+        ],
+    );
+    let (_, v) = usages_in(&repo.0, json!({ "name": "still" }));
+    assert!(v.get("symbols").is_none(), "{v}");
+}
+
 #[test]
 fn find_usages_counts_constructor_parameter_properties_as_fields() {
     let repo = TempRepo::new(

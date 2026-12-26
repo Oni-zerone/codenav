@@ -20,6 +20,8 @@ pub mod explore;
 #[cfg(feature = "indexer")]
 pub mod extract;
 #[cfg(feature = "indexer")]
+mod import_uses;
+#[cfg(feature = "indexer")]
 pub mod indexer;
 #[cfg(feature = "indexer")]
 pub mod insights;

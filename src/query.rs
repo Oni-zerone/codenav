@@ -2,8 +2,8 @@
 //! JSON value meant to be read by an LLM: compact, with stable ids it can pass back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 use serde_json::{Value, json};
 
@@ -353,6 +353,15 @@ fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
         end -= 1;
     }
     format!("{} …[+{} bytes]", &line[..end], line.len() - end).into()
+}
+
+/// The text of a file of the repository; an error when its path leads out of `root`.
+pub(crate) fn read_source(root: &Path, file: &str) -> io::Result<String> {
+    let path = root.join(file).canonicalize()?;
+    if !path.starts_with(root.canonicalize()?) {
+        return Err(io::Error::other("path outside repository"));
+    }
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 pub fn read_lines(root: &Path, file: &str, start: u32, end: u32) -> Option<String> {
