@@ -1883,6 +1883,56 @@ fn tests_for_review_cases() {
     assert_eq!(v["direct"][0]["file"], "rs/parser/tests.rs", "{v:#}");
 }
 
+#[test]
+fn an_empty_tests_for_says_what_it_does_not_cover() {
+    let repo = TempRepo::new(
+        "testsfor-empty",
+        &[
+            // Two `reload`s: the call of `use_it`, which has a test, may be to either.
+            ("lib/a.py", "def reload():\n    pass\n".into()),
+            ("lib/b.py", "def reload():\n    pass\n".into()),
+            ("app/use.py", "def use_it():\n    reload()\n".into()),
+            (
+                "app/test_use.py",
+                "from use import use_it\n\ndef test_use():\n    use_it()\n".into(),
+            ),
+            ("lib/alone.py", "def alone():\n    pass\n".into()),
+        ],
+    );
+    let tests_for = |args: Value| json_in(&repo, "tests_for", args);
+    let meaning = "no test uses this code, directly or through other code, within depth 4; \
+                   tests that launch the program or read files as text are not seen";
+
+    let v = tests_for(json!({ "id": "lib/alone.py::alone" }));
+    assert_eq!(v["test_files"], 0, "{v:#}");
+    assert_eq!(v["direct"], json!([]), "{v:#}");
+    assert_eq!(v["note"], meaning);
+
+    // The dependents left out are counted, and the suggestion finds them.
+    let v = tests_for(json!({ "id": "lib/a.py::reload" }));
+    assert_eq!(v["test_files"], 0, "{v:#}");
+    assert_eq!(
+        v["note"],
+        format!(
+            "{meaning}; 2 dependents left out, reached only through relations below \
+             min_confidence=inferred: min_confidence=ambiguous follows them"
+        )
+    );
+    let v = tests_for(json!({ "id": "lib/a.py::reload", "min_confidence": "ambiguous" }));
+    assert_eq!(v["test_files"], 1, "{v:#}");
+    assert!(v.get("note").is_none(), "{v:#}");
+    let v = tests_for(json!({ "id": "app/use.py::use_it" }));
+    assert_eq!(v["test_files"], 1, "{v:#}");
+    assert!(v.get("note").is_none(), "{v:#}");
+
+    // In text it comes before the empty lists.
+    let (_, text) = tool_text_in(&repo.0, "tests_for", json!({ "id": "lib/alone.py" }));
+    assert!(
+        text.contains(&format!("\nnote: {meaning}\ndirect: []")),
+        "{text}"
+    );
+}
+
 /// A module tested directly by 12 files of `src/units` and, through `src/plan/plan.ts`,
 /// by 50 of `src/plan`: more test files than the default limit of `tests_for`.
 fn shared_module_repo(name: &str) -> TempRepo {
@@ -5461,8 +5511,11 @@ fn an_id_with_several_namesakes_resolves_to_the_one_the_file_uses() {
         .chain([("find_paths", paths)])
     {
         let v = json_in(&repo, tool, args);
+        // tests_for adds that no test was found.
+        let note = v["note"].as_str().unwrap_or_default();
         assert_eq!(
-            v["note"], "resolved to src/a.ts::createStyle (not in src/c.ts)",
+            note.split("; ").next(),
+            Some("resolved to src/a.ts::createStyle (not in src/c.ts)"),
             "{tool}: {v}"
         );
     }

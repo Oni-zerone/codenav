@@ -120,6 +120,8 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   what `limit` left out and the `limit` that brings it back; `token_budget` does not. The test
   files are all named anyway in `tests_by_directory`, unless the answer is cut or has no
   `tests_by_directory`: then raise `token_budget`.
+- **No tests found is not "untested".** `tests_for` does not see tests that launch the program or
+  read files as text: with `test_files: 0`, look for those before writing new ones.
 - **Check the confidence.** Calls are resolved by name, without a type checker, so an edge can
   be wrong. Answers label edges that are not `exact`:
   - `inferred`: one candidate, found by proximity or unique in the repository;

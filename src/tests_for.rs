@@ -159,8 +159,42 @@ pub(crate) fn find_tests(g: &Graph, target: usize, depth: u32, min: Confidence) 
                 },
             }
         })
-        .collect();
-    TestsFor { target, tests }
+        .collect::<Vec<_>>();
+    let note = tests.is_empty().then(|| empty_note(g, target, depth, min));
+    TestsFor {
+        target,
+        tests,
+        note,
+    }
+}
+
+/// What an answer without tests means, not to be read as "there are none".
+fn empty_note(g: &Graph, target: usize, depth: u32, min: Confidence) -> String {
+    let mut note = format!(
+        "no test uses this code, directly or through other code, within depth {depth}; tests \
+         that launch the program or read files as text are not seen"
+    );
+    let guessed = guessed_dependents(g, target, depth, min);
+    if guessed > 0 {
+        note.push_str(&format!(
+            "; {guessed} dependent{} left out, reached only through relations below \
+             min_confidence={}: min_confidence=ambiguous follows them",
+            if guessed == 1 { "" } else { "s" },
+            min.as_str(),
+        ));
+    }
+    note
+}
+
+/// The dependents of `target` within `depth` hops reached only over edges less than `min`
+/// sure.
+fn guessed_dependents(g: &Graph, target: usize, depth: u32, min: Confidence) -> usize {
+    let any = Confidence::Ambiguous;
+    let (mut seeds, overridden) = query::change_seeds(g, target, any);
+    seeds.extend(overridden);
+    let follow = query::Follow::from_start(g, target, any);
+    let dependents = query::dependents(g, &seeds, depth, follow);
+    dependents.iter().filter(|d| d.3 < min).count()
 }
 
 /// A test file reached from the target: how far, by which test symbols, along which path.
@@ -193,6 +227,8 @@ impl TestFile<'_> {
 pub(crate) struct TestsFor<'a> {
     target: usize,
     tests: Vec<TestFile<'a>>,
+    /// When there are none.
+    note: Option<String>,
 }
 
 impl TestsFor<'_> {
@@ -215,6 +251,9 @@ impl TestsFor<'_> {
             "test_files": total,
             "truncated": total > limit,
         });
+        if let Some(note) = &self.note {
+            out["note"] = json!(note);
+        }
         if total > limit {
             out["beyond_limit"] = json!(format!(
                 "{} of {total} test files only named, without symbols and path; limit={total} \
