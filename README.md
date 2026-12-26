@@ -323,6 +323,9 @@ Tools with a single target (`get_symbol`, `get_neighbors`, `get_community`, `imp
 whichever of these they document. The documented one wins, with a note when another differs; without
 it, two different values are an error.
 
+An argument a tool does not know is ignored, and the answer starts with
+``note: unknown and ignored: `dept` ``; the error about a missing argument names it too.
+
 An id that names the wrong file (`src/types.ts::isFixed` when `isFixed` is in `src/use.ts`) does
 not need a search and a second call. `get_symbol`, `get_neighbors`, `find_paths` (both ends),
 `impact_analysis`, `tests_for` and `get_community`:

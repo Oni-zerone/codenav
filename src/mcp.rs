@@ -473,11 +473,18 @@ impl Server {
         let (a, ignored) = arguments::with_target(name, a)?;
         self.summary = None;
         self.notes.clear();
+        let unknown = unknown_arguments(name, &a);
         let v = self
             .run_tool(name, &a)
-            .map_err(|e| name_unknown(e, &unknown_arguments(name, &a)))?;
+            .map_err(|e| name_unknown(e, &unknown))?;
         let mut notes = std::mem::take(&mut self.notes);
         notes.extend(ignored);
+        if !unknown.is_empty() {
+            notes.push(format!(
+                "unknown and ignored: {}",
+                arguments::quoted(&unknown)
+            ));
+        }
         let summary = self.summary.take();
         Ok(match v {
             Value::String(text) => noted_text(text, &notes),
@@ -585,11 +592,18 @@ impl Server {
                     None => Direction::Both,
                 };
                 let kinds = edge_kinds(a)?;
-                let question = opt_str(a, "question")?.unwrap_or("");
+                let seeds = list(a, "seeds")?;
+                let question = match opt_str(a, "question")? {
+                    Some(question) => question,
+                    None if seeds.is_empty() => {
+                        anyhow::bail!(Missing::required("question"))
+                    }
+                    None => "",
+                };
                 let text = explore::explore(
                     g,
                     question,
-                    &list(a, "seeds")?,
+                    &seeds,
                     &explore::Options {
                         mode,
                         depth: uint(a, "depth", 2)?.clamp(1, 6) as u32,

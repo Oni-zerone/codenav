@@ -4464,6 +4464,12 @@ fn a_missing_target_names_the_unknown_arguments_received() {
             "missing required argument `id`",
         ),
         (
+            "explore",
+            json!({ "query": "helper", "seeds": [] }),
+            "missing required argument `question` (got `query`)",
+        ),
+        ("explore", json!({}), "missing required argument `question`"),
+        (
             "find_paths",
             json!({ "source": "a", "to": "b" }),
             "missing required argument `from` (got `source`)",
@@ -4483,6 +4489,85 @@ fn a_missing_target_names_the_unknown_arguments_received() {
         let (ok, text) = tool_text(tool, args);
         assert!(!ok && text.contains(message), "{tool}: {text}");
     }
+}
+
+/// A valid call of every tool.
+fn tool_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("graph_overview", json!({ "top": 3 })),
+        ("module_graph", json!({ "depth": 2 })),
+        ("get_community", json!({ "path": SERVICE })),
+        ("explore", json!({ "seeds": ["UserService"] })),
+        ("search_symbols", json!({ "query": "UserService" })),
+        ("find_usages", json!({ "name": "id" })),
+        ("get_symbol", json!({ "symbol": "UserService" })),
+        ("get_neighbors", json!({ "id": "UserService" })),
+        (
+            "find_paths",
+            json!({ "from": "UserService", "to": SERVICE }),
+        ),
+        ("file_outline", json!({ "file": SERVICE })),
+        ("list_projects", json!({})),
+        ("diff_impact", json!({ "path": "web" })),
+        ("insights", json!({ "top": 2 })),
+        (
+            "tests_for",
+            json!({ "id": SERVICE, "min_confidence": "exact" }),
+        ),
+        ("find_cycles", json!({ "level": "file" })),
+        ("audit_edges", json!({ "path": "web" })),
+        (
+            "impact_analysis",
+            json!({ "id": SERVICE, "min_confidence": "exact" }),
+        ),
+        ("read_code", json!({ "file": SERVICE, "end_line": 3 })),
+        ("reindex", json!({})),
+    ]
+}
+
+#[test]
+fn unknown_arguments_are_noted_first_by_every_tool() {
+    let request = |id: usize, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let mut requests = vec![request(0, "tools/list", json!({}))];
+    let calls = tool_calls();
+    for (tool, args) in &calls {
+        let mut plain = args.clone();
+        plain["token_budget"] = json!(4000);
+        let mut noted = plain.clone();
+        noted["dept"] = json!(3);
+        noted["kind"] = json!("x");
+        let mut as_json = noted.clone();
+        as_json["format"] = json!("json");
+        for args in [plain, noted, as_json] {
+            let params = json!({ "name": tool, "arguments": args });
+            requests.push(request(requests.len(), "tools/call", params));
+        }
+    }
+    let answers = mcp_session(&requests);
+    let listed = answers[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), calls.len(), "a tool is not tried");
+
+    let note = "unknown and ignored: `dept`, `kind`";
+    for (answers, (tool, _)) in answers[1..].chunks(3).zip(&calls) {
+        let text = |i: usize| answers[i]["result"]["content"][0]["text"].as_str().unwrap();
+        let ok = |i: usize| answers[i]["result"]["isError"] == false;
+        assert!(ok(0) && ok(1), "{tool}: {} {}", text(0), text(1));
+        assert!(!text(0).contains("unknown and"), "{tool}: {}", text(0));
+        let first = format!("note: {note}\n");
+        assert!(text(1).starts_with(&first), "{tool}: {}", text(1));
+        if !matches!(*tool, "explore" | "read_code") {
+            let v: Value = serde_json::from_str(text(2)).unwrap();
+            let noted = v["note"].as_str().unwrap_or_default();
+            assert!(noted.starts_with(note), "{tool}: {v}");
+        }
+    }
+
+    // The same from the command line, after where the symbol was found.
+    let args = json!({ "id": "web/src/gone.ts::UserService", "dept": 1 });
+    let (ok, text) = tool_text("get_symbol", args);
+    let first = text.lines().next().unwrap();
+    assert!(ok && first.starts_with("note: resolved to "), "{text}");
+    assert!(first.ends_with("; unknown and ignored: `dept`"), "{text}");
 }
 
 #[test]

@@ -93,7 +93,8 @@ symbols relative to the file: the id of `name` is `<file>::<name>`. When it says
 cheaper`, the file is smaller than its outline: read it instead.
 
 Tools about one symbol or file take it as `id`, `path`, `file`, `symbol` or `name` alike; elsewhere
-these names mean what the tool documents (`path` is a filter in `search_symbols`).
+these names mean what the tool documents (`path` is a filter in `search_symbols`). An answer starting
+with ``note: unknown and ignored: `x` `` did not use the argument `x`: check its name and call again.
 
 A `<file>::<name>` with the wrong file still answers when one symbol has that name, or that file
 uses only one of those that do: the result starts with `note: resolved to <id> (not in <file>)`,
