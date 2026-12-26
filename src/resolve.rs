@@ -20,9 +20,9 @@ pub struct Resolved {
 }
 
 /// Accepts an exact id, a file path, a qualified suffix (`Graph::load`) or a bare name.
-/// A `<file>::<name>` that matches nothing resolves to the only symbol with that name,
-/// with a note; with several, or none, or when the first segment is not a file, the
-/// error lists what to pass.
+/// A `<file>::<name>` that matches nothing resolves to the only symbol with that name, or to
+/// the only one of them the file uses, with a note; with several, or none, or when the first
+/// segment is not a file, the error lists what to pass.
 pub fn resolve(g: &Graph, query: &str) -> Result<Resolved> {
     let query = query.trim();
     if query.is_empty() {
@@ -132,9 +132,9 @@ fn relocated(g: &Graph, query: &str) -> Result<Resolved> {
 /// owner: `<file>::run` for `<file>::Server::run`. From the likeliest:
 ///
 /// 1. what `place` defines, when some of it has that very name (`likeliest`);
-/// 2. the one node with that very name that `place` uses, when it defines another case of it;
+/// 2. the one node with that very name that `place` uses;
 /// 3. the symbols of `place` in another case;
-/// 4. the symbols elsewhere (`likeliest`).
+/// 4. the symbols elsewhere (`likeliest`), or the only one of them that `place` uses.
 ///
 /// A field of `place` in another case may have the name by chance: it comes after a symbol
 /// that `place` uses and after that very name anywhere.
@@ -150,7 +150,7 @@ fn candidates(g: &Graph, place: &str, name: &str) -> Vec<usize> {
         return inside;
     }
     let used = used_by(g, place, outside.iter().copied().filter(|&i| same_case(i)));
-    if !inside.is_empty() && used.len() == 1 {
+    if used.len() == 1 {
         return used;
     }
     if inside.iter().any(|&i| !g.is_field(i)) {
@@ -159,8 +159,7 @@ fn candidates(g: &Graph, place: &str, name: &str) -> Vec<usize> {
     let outside = likeliest(g, last, outside);
     let used = used_by(g, place, outside.iter().copied());
     if let [node] = used[..]
-        && !inside.is_empty()
-        && !g.is_field(node)
+        && (inside.is_empty() || !g.is_field(node))
     {
         return used;
     }
@@ -671,6 +670,71 @@ mod tests {
         // A symbol of the file itself stays first.
         g.nodes[3].kind = SymKind::Method;
         assert_eq!(note(&g, "c.ts::WHICH"), field);
+    }
+
+    #[test]
+    fn among_namesakes_the_one_the_file_uses_is_meant() {
+        let mut g = graph(&[
+            "src/a.ts::load",
+            "src/b.ts::load",
+            "src/c.ts",
+            "src/c.ts::run",
+            "src/d.ts::Box::load",
+        ]);
+        g.nodes[4].kind = SymKind::Field;
+        let suggested = "no node matches `src/c.ts::load`; did you mean:\n\
+                         src/a.ts::load\nsrc/b.ts::load";
+        assert_eq!(error(&g, "src/c.ts::load"), suggested);
+        let mut use_from_c = |to: &str, kind, confidence| {
+            link(&mut g, "src/c.ts::run", kind, to, confidence);
+            (
+                resolve(&g, "src/c.ts::load").map(|found| found.note.unwrap()),
+                resolve(&g, "c.ts::load").map(|found| found.node),
+            )
+        };
+        // A guess decides nothing, alone or against a surer link.
+        let (full, _) = use_from_c("src/b.ts::load", EdgeKind::Calls, Confidence::Ambiguous);
+        assert_eq!(full.unwrap_err().to_string(), suggested);
+        let (full, tail) = use_from_c("src/a.ts::load", EdgeKind::Calls, Confidence::Inferred);
+        assert_eq!(
+            full.unwrap(),
+            "resolved to src/a.ts::load (not in src/c.ts)"
+        );
+        assert_eq!(tail.unwrap(), 0, "the file by the end of its path");
+        // A field used too does not compete with the symbol.
+        let (full, _) = use_from_c("src/d.ts::Box::load", EdgeKind::Reads, Confidence::Exact);
+        assert!(full.unwrap().contains("src/a.ts::load"));
+        // Two of them used: which one is not known.
+        let (full, _) = use_from_c("src/b.ts::load", EdgeKind::References, Confidence::Exact);
+        assert_eq!(full.unwrap_err().to_string(), suggested);
+    }
+
+    #[test]
+    fn a_field_the_file_reads_is_meant_when_it_uses_no_symbol_called_so() {
+        let mut g = graph(&["a.ts::Box::total", "b.ts::total", "c.ts"]);
+        g.nodes[0].kind = SymKind::Field;
+        assert_eq!(resolve(&g, "c.ts::total").unwrap().node, 1);
+        link(
+            &mut g,
+            "c.ts",
+            EdgeKind::Reads,
+            "a.ts::Box::total",
+            Confidence::Exact,
+        );
+        assert_eq!(resolve(&g, "c.ts::total").unwrap().node, 0);
+    }
+
+    #[test]
+    fn a_file_using_one_of_its_own_namesakes_does_not_choose_it() {
+        let mut g = graph(&["b.rs", "b.rs::Client::run", "b.rs::Proxy::run"]);
+        link(
+            &mut g,
+            "b.rs",
+            EdgeKind::Calls,
+            "b.rs::Client::run",
+            Confidence::Exact,
+        );
+        assert!(error(&g, "b.rs::run").contains("did you mean:"));
     }
 
     #[test]

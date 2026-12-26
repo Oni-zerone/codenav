@@ -4843,6 +4843,46 @@ fn an_id_with_several_namesakes_lists_them_nearest_first() {
 }
 
 #[test]
+fn an_id_with_several_namesakes_resolves_to_the_one_the_file_uses() {
+    let create = |arg: &str| format!("export function createStyle({arg}) {{ return 1 }}\n");
+    let repo = TempRepo::new(
+        "namesake-used",
+        &[
+            ("src/a.ts", create("name: string")),
+            ("src/b.ts", create("id: number")),
+            (
+                "src/c.ts",
+                "import { createStyle } from \"./a\";\n\n\
+                 export function run() {\n  return createStyle(\"x\");\n}\n"
+                    .into(),
+            ),
+            ("src/d.ts", "export const other = 1;\n".into()),
+        ],
+    );
+    let paths = json!({ "from": "src/c.ts::run", "to": "src/c.ts::createStyle" });
+    let others = id_tools("src/c.ts::createStyle").into_iter();
+    for (tool, args) in others
+        .filter(|(tool, _)| *tool != "find_paths")
+        .chain([("find_paths", paths)])
+    {
+        let v = json_in(&repo, tool, args);
+        assert_eq!(
+            v["note"], "resolved to src/a.ts::createStyle (not in src/c.ts)",
+            "{tool}: {v}"
+        );
+    }
+    let (ok, text) = tool_text_in(
+        &repo.0,
+        "get_symbol",
+        json!({ "id": "src/d.ts::createStyle" }),
+    );
+    assert!(
+        !ok && text.contains("did you mean:\nsrc/a.ts::createStyle\nsrc/b.ts::createStyle"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_id_missing_from_its_file_lists_the_closest_names() {
     let repo = relocation_repo("closest");
     for (tool, args) in id_tools("src/use.ts::isFixd") {
