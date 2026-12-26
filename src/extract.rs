@@ -108,6 +108,16 @@ pub(crate) struct IndexFacts {
     file: FileFacts,
     /// JS/TS: what the file imports and exports, by name.
     pub js_module: JsModule,
+    /// Rust: where the macro calls (`name!(…)`) among `refs` start.
+    macro_calls: HashSet<usize>,
+}
+
+impl IndexFacts {
+    /// Whether `r`, one of `refs`, calls a macro. In `name!(…).f()` the call of `f` starts
+    /// at the same byte, but has a qualifier.
+    pub fn is_macro_call(&self, r: &Ref) -> bool {
+        r.kind == RefKind::Call && r.qualifier.is_none() && self.macro_calls.contains(&r.byte)
+    }
 }
 
 impl Deref for IndexFacts {
@@ -435,6 +445,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         unsure_names: HashSet::new(),
         members: Members::default(),
     };
+    let mut macro_calls: HashSet<usize> = HashSet::new();
     let mut export_names: HashSet<String> = HashSet::new();
     // Calls and values take a name as bound in the whole function around its binding;
     // members in its own scope, also outside functions.
@@ -543,6 +554,9 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
             let Some(name_node) = caps.get("name") else {
                 continue;
             };
+            if node.kind() == "macro_invocation" {
+                macro_calls.insert(node.start_byte());
+            }
             facts.refs.push(Ref {
                 kind: RefKind::Call,
                 name: text(*name_node),
@@ -628,6 +642,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     Ok(IndexFacts {
         file: facts,
         js_module,
+        macro_calls,
     })
 }
 

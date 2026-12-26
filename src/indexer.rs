@@ -1610,6 +1610,9 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 let (kind, accept): (EdgeKind, fn(SymKind) -> bool) = match r.kind {
+                    RefKind::Call if f.is_macro_call(r) => {
+                        (EdgeKind::Calls, |k| k == SymKind::Macro)
+                    }
                     RefKind::Call => (EdgeKind::Calls, SymKind::is_callable),
                     RefKind::Base => (EdgeKind::Inherits, SymKind::is_type),
                     RefKind::TypeRef => (EdgeKind::References, SymKind::is_type),
@@ -1696,6 +1699,7 @@ impl<'a> Builder<'a> {
         };
         // The same for every reference with that name, kind and language: computed once.
         let ref_kind = match r.kind {
+            RefKind::Call if self.facts[fi].is_macro_call(r) => 4,
             RefKind::Call => 0,
             RefKind::Base => 1,
             RefKind::TypeRef => 2,

@@ -937,6 +937,48 @@ fn a_call_without_a_receiver_is_not_to_the_method_around() {
 }
 
 #[test]
+fn a_rust_macro_call_only_goes_to_a_macro() {
+    let repo = indexed(
+        "macrocalls",
+        &[(
+            "src/lib.rs",
+            "macro_rules! shout {\n    ($a:expr) => { $a };\n}\n\
+             fn json(x: u32) -> u32 { x }\n\
+             struct Cache { kind: char }\n\
+             impl Cache {\n    fn matches(&self) -> bool { true }\n\
+             \x20   fn shout(&self) -> bool { shout!(self.kind == 'a') }\n}\n\
+             fn is_digit(c: &Cache) -> bool { matches!(c.kind, '0'..='9') }\n\
+             fn run(c: &Cache) -> u32 { json!({}); c.matches(); json(1) }\n\
+             fn twice(c: Cache) -> bool { shout!(c).shout() }\n",
+        )],
+    );
+    assert_eq!(
+        calls_of(&repo, "src/lib.rs::twice"),
+        [
+            "src/lib.rs::Cache::shout [12] inferred",
+            "src/lib.rs::shout [12] exact"
+        ]
+    );
+    assert_eq!(calls_of(&repo, "src/lib.rs::is_digit"), [""; 0]);
+    assert_eq!(
+        calls_of(&repo, "src/lib.rs::Cache::shout"),
+        ["src/lib.rs::shout [8] exact"]
+    );
+    assert_eq!(
+        calls_of(&repo, "src/lib.rs::run"),
+        [
+            "src/lib.rs::Cache::matches [11] inferred",
+            "src/lib.rs::json [11] exact"
+        ]
+    );
+    // What a macro takes is still read.
+    let kind = symbol_in(&repo, "src/lib.rs::Cache::kind");
+    let readers = kind["incoming"]["read_by"].to_string();
+    assert!(readers.contains("is_digit"), "{kind:#}");
+    assert!(readers.contains("Cache::shout"), "{kind:#}");
+}
+
+#[test]
 fn calls_through_a_barrel_follow_the_name() {
     let base = [
         (

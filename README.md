@@ -40,6 +40,7 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - `self.foo()` / `this.foo()`: members of the current type come first;
 - `foo()` never goes to a method, even inside a method called `foo`, except in Swift, where
   `self` is implicit;
+- `foo!(…)` (Rust) only goes to a `macro_rules! foo`;
 - `store.New()` (Go), `utils.helper()` (Python): the qualifier may be a package/module;
 - JS/TS respect module scope: a symbol from another file is a candidate only if it is top-level
   and exported (`export`, `export { … }`, `export default`) and, for a bare name (`f()`,
