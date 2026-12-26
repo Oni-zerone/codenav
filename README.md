@@ -519,8 +519,7 @@ import resolution in `indexer.rs`.
   those in files that reference the owner, which these often do not.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
   the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
-  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), Rust method calls
-  with a turbofish (`x.far::<T>()`), constants and statics outside
+  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), constants and statics outside
   JavaScript/TypeScript, and calls through another name: an alias in Python or Rust
   (`from s import far as f`, `use s::far as f`), a module (`ns.far()` after `import * as ns`), a
   default import with a name of its own when the module exports an expression

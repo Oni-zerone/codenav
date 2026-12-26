@@ -7870,3 +7870,39 @@ fn search_symbols_points_to_find_usages_for_members() {
         "{text}"
     );
 }
+
+/// What `impact_analysis` says depends on `id`, sorted: `user (function) via called_by [depth 1]`.
+fn affected_by(repo: &TempRepo, id: &str) -> Vec<String> {
+    let v = json_in(repo, "impact_analysis", json!({ "id": id }));
+    let files = v["by_file"].as_object().unwrap().values();
+    let mut affected: Vec<String> = files
+        .flat_map(|symbols| symbols.as_array().unwrap())
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    affected.sort();
+    affected
+}
+
+#[test]
+fn a_rust_method_called_with_a_turbofish_is_linked() {
+    let repo = indexed(
+        "rust-turbofish",
+        &[(
+            "src/lib.rs",
+            "pub struct S;\nimpl S {\n    pub fn pick<T: Default>(&self) -> T { T::default() }\n}\n\
+             pub fn turbo(s: &S) -> u8 { s.pick::<u8>() }\npub fn plain(s: &S) -> u8 { s.pick() }\n\
+             pub fn chain(s: &S) -> u8 {\n    s\n        .pick::<u8>()\n}\n",
+        )],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/lib.rs::S::pick"),
+        [
+            "chain (function) via called_by [depth 1, inferred]",
+            "plain (function) via called_by [depth 1, inferred]",
+            "turbo (function) via called_by [depth 1, inferred]",
+        ]
+    );
+    // The line of the name, not the one where the chain starts.
+    let (_, text) = uses_in(&repo.0, &["S::pick"]);
+    assert!(text.contains("\nsrc/lib.rs:9: .pick::<u8>()  "), "{text}");
+}

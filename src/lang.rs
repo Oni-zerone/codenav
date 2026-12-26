@@ -149,6 +149,7 @@ const RUST_QUERY: &str = r#"
 (call_expression function: (field_expression value: (_) @qualifier field: (field_identifier) @name)) @call
 (call_expression function: (scoped_identifier path: (_) @scope name: (identifier) @name)) @call
 (call_expression function: (generic_function function: (identifier) @name)) @call
+(call_expression function: (generic_function function: (field_expression value: (_) @qualifier field: (field_identifier) @name))) @call
 (call_expression function: (generic_function function: (scoped_identifier path: (_) @scope name: (identifier) @name))) @call
 (macro_invocation macro: (identifier) @name) @call
 (struct_expression name: (type_identifier) @name) @call
