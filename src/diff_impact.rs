@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::extract::{self, Def, FileFacts, MemberUseKind};
-use crate::git::Git;
+use crate::git::{self, Git};
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::lang::Lang;
 use crate::members::{MemberDecl, MemberOwner};
@@ -276,6 +276,25 @@ fn normalize_dir(dir: &str) -> &str {
     if dir == "." { "" } else { dir }
 }
 
+/// Gives the files of `diff` the paths they have in the graph, and returns those git has for
+/// the ones that change, by the new path.
+fn name_as_on_disk(root: &Path, diff: &mut BTreeMap<String, FileDiff>) -> HashMap<String, String> {
+    let renamed = diff
+        .keys()
+        .filter_map(|p| Some((git::path_on_disk(root, p)?, p.clone())));
+    let mut git_names: HashMap<String, String> = renamed.collect();
+    git_names.retain(|on_disk, in_git| {
+        let file = diff.remove(in_git);
+        // Git may have both names for the one file: that of the disk says what changed.
+        let is_new = !diff.contains_key(on_disk);
+        if let Some(file) = file.filter(|_| is_new) {
+            diff.insert(on_disk.clone(), file);
+        }
+        is_new
+    });
+    git_names
+}
+
 pub fn diff_impact(
     g: &Graph,
     root: &Path,
@@ -307,12 +326,21 @@ pub fn diff_impact(
             entry.ranges = vec![Range::Lines(1, u32::MAX)];
         }
     }
+    let git_names = name_as_on_disk(root, &mut diff);
+    let path = opts.path.map(normalize_dir);
+    let path_on_disk = path.and_then(|path| git::path_on_disk(root, path));
+    let opts = &Options {
+        path: path_on_disk.as_deref().or(opts.path),
+        ..*opts
+    };
     let old_paths: Vec<&str> = diff
         .iter()
         .filter(|(p, _)| within(p, opts.path))
         .filter_map(|(p, fd)| old_path(p, fd))
         .collect();
-    let old_files = vcs::files_at(git, &old_rev, &old_paths);
+    let in_git = old_paths.iter();
+    let in_git = in_git.map(|&p| git_names.get(p).map_or(p, String::as_str));
+    let old_files = vcs::files_at(git, &old_rev, &in_git.collect::<Vec<_>>());
     let old_files: HashMap<&str, Option<String>> = old_paths.into_iter().zip(old_files).collect();
     let sources = Sources {
         old: &|path| old_files.get(path).cloned().flatten(),
@@ -322,9 +350,10 @@ pub fn diff_impact(
 
     if let DiffSource::Base(_) = source {
         // The graph reflects the working tree: uncommitted edits shift its lines.
-        let overlap: Vec<&str> = uncommitted
+        let overlap: Vec<String> = uncommitted
             .lines()
-            .filter(|p| impact.changed_files.contains(*p))
+            .map(|p| git::path_on_disk(root, p).unwrap_or_else(|| p.to_string()))
+            .filter(|p| impact.changed_files.contains(p))
             .collect();
         if !overlap.is_empty() {
             let dirty = format!(

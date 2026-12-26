@@ -11,7 +11,7 @@ use std::thread;
 
 use rayon::prelude::*;
 
-use crate::git::Git;
+use crate::git::{self, Git};
 use crate::graph::Graph;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +220,8 @@ fn uncommitted_changes(root: &Path, indexed: &dyn Fn(&str) -> bool) -> Option<bo
         untracked
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
-            .any(|p| indexed(&String::from_utf8_lossy(p))),
+            .map(String::from_utf8_lossy)
+            .any(|p| indexed(&git::path_on_disk(root, &p).unwrap_or_else(|| p.into_owned()))),
     )
 }
 

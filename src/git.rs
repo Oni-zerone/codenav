@@ -216,6 +216,31 @@ fn callers_git(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// The path the disk, and so the graph, has for the `path` git reports, relative to `root`;
+/// None when it is the same. On macOS git composes the accents (`core.precomposeUnicode`)
+/// of names that may be saved otherwise, and both forms reach the same file. Elsewhere they
+/// are different files.
+pub(crate) fn path_on_disk(root: &Path, path: &str) -> Option<String> {
+    if path.is_ascii() || !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut parent = root.to_path_buf();
+    let names = path.split('/').map(|name| {
+        let found = (!name.is_ascii()).then(|| name_on_disk(&parent.join(name)));
+        parent.push(name);
+        found.flatten().unwrap_or_else(|| name.to_string())
+    });
+    let on_disk = names.collect::<Vec<_>>().join("/");
+    (on_disk != path).then_some(on_disk)
+}
+
+/// The name of a file as it is saved; None if there is no such file, or if it is a link.
+fn name_on_disk(file: &Path) -> Option<String> {
+    let is_link = file.symlink_metadata().ok()?.is_symlink();
+    let saved = file.canonicalize().ok().filter(|_| !is_link)?;
+    Some(saved.file_name()?.to_str()?.to_string())
+}
+
 struct Repository {
     git_dir: PathBuf,
     work_tree: PathBuf,

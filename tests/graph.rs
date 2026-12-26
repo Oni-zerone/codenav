@@ -2826,6 +2826,87 @@ fn diff_impact_tells_a_work_tree_from_the_repository_around_it() {
     assert!(staged(&home.0, &site, here).contains("changed_files: 0"));
 }
 
+/// `caffè` and `perché`, with the accents as characters of their own and not.
+const DECOMPOSED: [&str; 2] = ["caffe\u{300}", "perche\u{301}"];
+const COMPOSED: [&str; 2] = ["caff\u{e8}", "perch\u{e9}"];
+
+#[test]
+#[cfg(target_os = "macos")]
+fn diff_impact_matches_accented_names_whatever_their_form() {
+    let [file, dir] = DECOMPOSED;
+    let (file, dir) = (format!("{file}.ts"), format!("{dir}/a \u{e8}.ts"));
+    let [composed, composed_dir] = COMPOSED;
+    let repo = TempRepo::new("accents", &[(".gitignore", ".codenav\n".into())]);
+    git_in(&repo.0, &["init", "-q", "-b", "main"]);
+    git_in(&repo.0, &["config", "core.precomposeUnicode", "true"]);
+    let write = |path: &str, content: String| {
+        let path = repo.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(&file, ts_function("f", 1) + &ts_function("gone", 1));
+    write(&dir, ts_function("g", 1));
+    git_in(&repo.0, &["add", "."]);
+    git_in(&repo.0, &["commit", "-q", "-m", "one"]);
+    let tracked = git_in(&repo.0, &["-c", "core.quotePath=false", "ls-files"]);
+    assert!(tracked.contains(composed), "git composes: {tracked}");
+
+    write(&file, ts_function("f", 2));
+    write(&dir, ts_function("g", 2));
+    let diff = |mut args: Value| -> Value {
+        args["format"] = json!("json");
+        let (ok, text) = tool_text_in(&repo.0, "diff_impact", args);
+        assert!(ok, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let check = |v: &Value| {
+        assert_eq!(v["changed"][&file], json!(["f (function) L1-3"]), "{v:#}");
+        assert_eq!(v["changed"][&dir], json!(["g (function) L1-3"]), "{v:#}");
+        let gone = format!("{file}::gone (function)");
+        assert_eq!(v["removed_symbols"], json!([gone]), "{v:#}");
+        assert!(v.get("not_indexed").is_none(), "{v:#}");
+    };
+    check(&diff(json!({})));
+    // `path` in either form.
+    for path in [DECOMPOSED[1], composed_dir] {
+        let v = diff(json!({ "path": path }));
+        assert_eq!(v["changed_files"], 1, "{v:#}");
+        assert_eq!(v["changed"][&dir], json!(["g (function) L1-3"]), "{v:#}");
+        assert!(v.get("warning").is_none(), "{v:#}");
+    }
+
+    git_in(&repo.0, &["checkout", "-q", "-b", "feature"]);
+    git_in(&repo.0, &["commit", "-qam", "two"]);
+    check(&diff(json!({ "base": "main" })));
+    write(&file, ts_function("f", 3));
+    let v = diff(json!({ "base": "main" }));
+    assert!(v["warning"].as_str().unwrap().contains(&file), "{v:#}");
+
+    // An untracked file is new, and counts as a change of the indexed code.
+    git_in(&repo.0, &["checkout", "-q", "."]);
+    let new = format!("{}.ts", DECOMPOSED[1]);
+    write(&new, ts_function("h", 1));
+    let v = diff(json!({}));
+    assert_eq!(v["changed"][&new], json!(["h (function) L1-3"]), "{v:#}");
+    assert!(tool_text_in(&repo.0, "reindex", json!({})).0);
+    let (_, text) = tool_text_in(&repo.0, "graph_overview", json!({}));
+    assert!(text.contains("uncommitted_changes: true"), "{text}");
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn diff_impact_keeps_apart_files_whose_accents_differ_in_form() {
+    let [decomposed, composed] = [DECOMPOSED[0], COMPOSED[0]].map(|f| format!("{f}.ts"));
+    let files = [&decomposed, &composed].map(|f| (f.as_str(), ts_function("f", 1)));
+    let repo = committed("accents", &files);
+    std::fs::write(repo.0.join(&decomposed), ts_function("f", 2)).unwrap();
+    let (ok, text) = tool_text_in(&repo.0, "diff_impact", json!({ "format": "json" }));
+    assert!(ok, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let changed: Vec<&String> = v["changed"].as_object().unwrap().keys().collect();
+    assert_eq!(changed, [&decomposed], "{v:#}");
+}
+
 /// Makes `command` the pre-commit hook of `repo`.
 fn set_pre_commit(repo: &Path, command: &str) {
     let hook = repo.join(".git/hooks/pre-commit");
