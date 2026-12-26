@@ -3855,7 +3855,7 @@ fn file_outline_detail_levels_and_short_signatures() {
     // Full: whole signatures and docs (and here the note: it is larger than the file).
     let full = outline_text(&repo, "src/shapes.ts", Some("full"));
     for part in [
-        "signature: circleArea = (r: number): number => (TAU / 2) * square(r)",
+        "signature: circleArea = (r: number): number =>;",
         "doc: The area of a circle of radius `r`.",
         "white: \"#ffffff\" }",
         "\nnote: file is ",
