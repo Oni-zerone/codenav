@@ -118,6 +118,7 @@ To build from a clone, use `cargo install --path .`.
 codenav index [PATH]              # create/update PATH/.codenav/graph.cnav
 codenav serve [PATH]...           # MCP server on stdio (several repositories: the first is the default)
 codenav tool <name> '<json>' [PATH]  # call an MCP tool from the terminal (also --path PATH)
+codenav uses <name>... [--path PATH]  # where symbols or fields are used, one line per use
 codenav export [PATH]             # print the saved graph as JSON (PATH: a repository or a .cnav file)
 codenav ast <file>                # tree-sitter syntax tree (to write new queries)
 ```
@@ -132,6 +133,47 @@ codenav tool module_graph '{"depth":2}'
 codenav tool graph_overview ../other-repo   # positional path, as for index and serve
 codenav tool get_community '{"id":"UserService"}'
 ```
+
+### Where names are used: `codenav uses`
+
+`codenav uses` answers "where is this used" for one or more names, in place of
+`grep -rn "a\|b"`: a block per name, with the line of the definition first, then one line per use
+with its code.
+
+```
+codenav uses isFixed SHEETS::bench nowhere
+
+src/use.ts::isFixed: 2 uses in 1 file
+src/use.ts:2: export function isFixed(m: Machine) { return m.still === true; }  [definition]
+src/list.ts:1: import { isFixed } from "./use";
+src/list.ts:4: return machines.filter((m) => isFixed(m) || m.name === "bench");
+
+src/types.ts::SHEETS::bench: 1 use in 1 file
+src/types.ts:2: export const SHEETS = { pullup_bar: "bar.png", bench: "bench.png" };  [definition]
+src/list.ts:9: return SHEETS.bench;
+note: 1 use of "bench" with no known owner, maybe of this field: codenav tool find_usages '{"of":"src/types.ts::SHEETS::bench"}'
+
+no node matches `nowhere`; use search_symbols to find valid ids
+```
+
+- A name is what `get_symbol` accepts: a name, a `<file>::<name>` id, a field (`Machine::still`), a
+  file or a package. An ambiguous name lists the ids to choose from, an unknown one is said, and the
+  others are answered anyway. The exit code is 0 when at least one name was resolved, 1 when none was.
+- The uses are the calls, references, inheritance and imports of a symbol, or the reads and writes of
+  a field, from the graph: comments, re-exports and symbols of other files with the same name are not
+  among them. Those that are not certain end with `[inferred]` or `[ambiguous]`. A name in an import
+  is listed also through the files that re-export it; an import in a Python `__init__.py` counts as a
+  re-export. For a field, a note counts the uses of its name whose owner is not known.
+- What the graph does not link is missing, as in every other answer (see
+  [Known limits](#known-limits-and-roadmap)): before deleting code, check with grep too. With no
+  uses at all, a note says so.
+- In a chain of calls over several lines, each call with the name has its line. The graph only knows
+  where the chain starts: when methods of different types with the same name are in one chain, the
+  lines of all of them are listed for each.
+- `--no-tests` leaves out the uses in tests, and counts them. At most 50 uses per name are listed, and
+  the last line says how many more there are and in how many files: `--limit N` raises it.
+- Several uses on one line are one line, and long lines are shortened around the name. The index is
+  updated first if the sources changed.
 
 ### Excluding paths: `.codenavignore`
 
@@ -190,7 +232,7 @@ code, compiled to WebAssembly (the `wasm/` crate).
 | `find_cycles` | Dependency cycles between files or modules: strongly connected components and shortest cycles (default: imports, edges at least `inferred`) |
 | `get_community` | The structural community of a node (or by number): files, most connected members, communities it depends on and that use it |
 | `search_symbols` | Search by name, id fragment or doc text; filters by kind and path. Each result says how it matched (`exact`, `prefix`, `fragment`, `id`, `doc`), and a note warns when no symbol has the name searched for (and points to `find_usages` when the name is used as a member, key or string). Fields take at most half of the results when other things match too, unless `kinds` asks for them |
-| `find_usages` | Who reads or writes a field, where a key or string is used: the uses by enclosing symbol, with kind and lines, then what declares the name (`declared_in`). With `of` (the owner, or the field itself) the uses linked to that field in the graph, then apart (`unattributed`) those with no known owner in the files that reference it; without, every use of the name in the files. See [Member usages](#member-usages-find_usages) |
+| `find_usages` | Who reads or writes a field, where a key or string is used: the uses by enclosing symbol, with kind and lines, then what declares the name (`declared_in`). With `of` (the owner, or the field itself) the uses linked to that field in the graph, then apart (`unattributed`) those with no known owner in the files that reference it; without, every use of the name in the files. Functions, types and constants with the name are listed apart (`symbols`), each with its uses. See [Member usages](#member-usages-find_usages) |
 | `get_symbol` | Details of a node: signature, doc, names of its `fields`, incoming/outgoing relations by kind, source code |
 | `get_neighbors` | BFS around a node (e.g. who calls X: `direction=in`, `edge_kinds=[calls]`) |
 | `find_paths` | Shortest chains of relations between two nodes ("how are A and B connected?") |
@@ -256,6 +298,26 @@ usages:
 …
 ```
 
+When functions, classes, types or constants have the name too, `symbols` lists each of them (only
+those inside `of`, when given) with its own uses: the calls, references, inheritance and imports
+linked to it, labelled when not `exact`. Without such symbols the section is not there. An empty
+`uses` does not prove that nobody uses the symbol, and the note says so: see the
+[known limits](#known-limits-and-roadmap).
+
+```
+codenav tool find_usages '{"name":"isFixed"}'
+
+name: isFixed
+note: "isFixed" is not used as a member, key or string in JS/TS, Python and Rust files; the uses of the symbol called "isFixed" are in `symbols`
+usages: []
+symbols:
+  - id: src/use.ts::isFixed
+    kind: function
+    uses:
+      - in: src/list.ts; kind: import; lines: 1
+      - in: src/list.ts::fixedOnes; kind: call; lines: 4
+```
+
 When the name is not a field of `of` in the graph, a note says so and the uses are searched the
 same way, only in the file of `of` and those that reference it.
 
@@ -264,7 +326,8 @@ constructor parameter properties, interface and type-literal properties, enum me
 attributes, strings), Python (attributes, dict keys and `d["key"]`, keyword arguments, class
 attributes, strings) and Rust (fields, `.field` also inside macro arguments, struct literals and
 patterns, strings); Go and Swift files are not searched. A string literal counts only when it is
-exactly the name. `limit` caps each list. A cut answer loses `unattributed` first, then
+exactly the name. `limit` caps each list, and the uses of all the `symbols` together (`more_uses`
+says how many of one are missing). A cut answer loses `unattributed` first, then
 `declared_in`, so a name many types declare (`id`) still shows its usages. When `search_symbols` or
 `explore` find no node for a name used as a member or key, they point to `find_usages`.
 
@@ -397,7 +460,9 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
+| `src/uses.rs` | `codenav uses`: the lines using some symbols or fields, with their code |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
+| `src/import_uses.rs` | Where a symbol is imported by name, read from the statements behind the import edges |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |
@@ -425,6 +490,16 @@ import resolution in `indexer.rs`.
   attributes (`<Card title="…">` does not write `Props.title`), and values whose type the code
   around does not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only
   those in files that reference the owner, which these often do not.
+- Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
+  the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
+  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), Rust method calls
+  with a turbofish (`x.far::<T>()`), constants and statics outside
+  JavaScript/TypeScript, and calls through another name: an alias in Python or Rust
+  (`from s import far as f`, `use s::far as f`), a module (`ns.far()` after `import * as ns`), a
+  default import with a name of its own when the module exports an expression
+  (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
+  re-export gives it: `export … from`, `export { far as f }` of an imported `far`, `pub use` and
+  `__init__.py`, not `module.exports` or other Python modules.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.

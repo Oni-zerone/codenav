@@ -681,6 +681,12 @@ impl Server {
                 {
                     v["note"] = json!(format!("{note}; {pointer}"));
                 }
+                if v["results"] == json!([])
+                    && let Some(hint) = alternatives_hint(q)
+                {
+                    let note = v["note"].as_str().map(|n| format!("{n}; "));
+                    v["note"] = json!(note.unwrap_or_default() + &hint);
+                }
                 Ok(v)
             }
             "find_usages" => {
@@ -911,6 +917,22 @@ fn node_arg(g: &Graph, a: &Value, key: &str, notes: &mut Vec<String>) -> Result<
     let found = resolve::resolve(g, &string(a, key)?)?;
     notes.extend(found.note);
     Ok(found.node)
+}
+
+/// For a search that found nothing: how to look for each name of a `a|b` query, written as
+/// for grep.
+fn alternatives_hint(query: &str) -> Option<String> {
+    let names: Vec<&str> = query
+        .split('|')
+        .map(|n| n.trim_end_matches('\\').trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    (query.contains('|') && !names.is_empty()).then(|| {
+        format!(
+            "`|` does not separate names: search for one at a time, or list the uses of all with `codenav uses {}` in a shell",
+            names.join(" ")
+        )
+    })
 }
 
 /// The arguments of a call that the schema of the tool does not have.

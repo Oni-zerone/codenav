@@ -1,10 +1,12 @@
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 
 use codenav::lang::Lang;
-use codenav::{embeddings, graph::Graph, indexer, mcp};
+use codenav::{embeddings, graph::Graph, indexer, mcp, uses};
 
 /// Index a repository into a code graph and serve it to LLMs over MCP.
 #[derive(Parser)]
@@ -72,6 +74,28 @@ enum Command {
         #[arg(long)]
         no_refresh: bool,
     },
+    /// List where some symbols or fields are used, one line per use with its code.
+    ///
+    /// Calls, references and imports for a symbol, reads and writes for a field, grouped by
+    /// name with the definition first. Uses that are not certain end with `[inferred]` or
+    /// `[ambiguous]`. The index is updated first if the sources changed.
+    ///
+    /// Exits with 0 if at least one name was resolved, 1 if none was (unknown or ambiguous).
+    Uses {
+        /// Names, `<file>::<name>` ids or fields (`Owner::field`).
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+        /// Repository.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Leave out the uses in tests (they are only counted).
+        #[arg(long)]
+        no_tests: bool,
+        /// Uses listed for each name.
+        #[arg(long, default_value_t = uses::DEFAULT_LIMIT as u32,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+    },
     /// Print a saved graph (`.codenav/graph.cnav` of PATH, or a .cnav file) as JSON.
     Export {
         #[arg(default_value = ".")]
@@ -99,7 +123,7 @@ fn parse_percentile(s: &str) -> Result<f64, String> {
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     match Cli::parse().command {
         Command::Index { path, opts } => {
             let root = canonical_root(&path)?;
@@ -182,6 +206,25 @@ fn main() -> Result<()> {
             let result = server.call_tool(&name, &args)?;
             println!("{result}");
         }
+        Command::Uses {
+            names,
+            path,
+            no_tests,
+            limit,
+        } => {
+            let root = canonical_root(&path)?;
+            // Always checked, as for find_usages: the code shown is that of the files now.
+            let (graph, _) = indexer::load_or_index(&root, false, None, true)?;
+            let options = uses::Options {
+                tests: !no_tests,
+                limit: limit as usize,
+            };
+            let answer = uses::uses(&graph, &root, &names, &options);
+            print_piped(|out| out.write_all(answer.text.as_bytes()))?;
+            if !answer.resolved {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Export { path } => {
             let file = if path.is_dir() {
                 Graph::index_path(&path)
@@ -191,17 +234,10 @@ fn main() -> Result<()> {
             let data =
                 std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
             let graph = Graph::from_bytes(&data)?;
-            use std::io::Write;
-            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-            let written = serde_json::to_writer(&mut out, &graph)
-                .map_err(std::io::Error::from)
-                .and_then(|()| writeln!(out))
-                .and_then(|()| out.flush());
-            // A reader that stops early (`| head`) is not an error.
-            match written {
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                written => written?,
-            }
+            print_piped(|out| {
+                serde_json::to_writer(&mut *out, &graph)?;
+                writeln!(out)
+            })?;
         }
         Command::Ast { file } => {
             let lang = Lang::from_path(&file).ok_or_else(|| anyhow!("unsupported file type"))?;
@@ -214,7 +250,17 @@ fn main() -> Result<()> {
             println!("{}", tree.root_node().to_sexp());
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Writes to the standard output, where a reader that stops early (`| head`) is not an
+/// error.
+fn print_piped(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => Ok(written?),
+    }
 }
 
 /// `codenav tool NAME [ARGS] [PATH]`: with one extra argument, JSON (starting with `{`)

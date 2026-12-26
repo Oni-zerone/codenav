@@ -65,6 +65,17 @@ in `.codenav/`, which ignores itself in Git, so there is nothing to commit.
 codenav tool explore '{"question":"how are users created"}' /path/to/repo
 ```
 
+**From the shell, instead of `grep -rn "a\|b"`** for the uses of symbols and fields:
+
+```sh
+codenav uses UserService createUser Machine::still --no-tests
+```
+
+One line per use (`file:line: code`), grouped by name with the definition first; `[inferred]` and
+`[ambiguous]` mark the uses that are not certain. It takes names, ids and fields; an ambiguous name
+lists its ids. `--path` is the repository, `--limit N` lists more than 50 uses per name. It fails
+only when no name was resolved. `no uses found` is not proof: see "no result" below.
+
 ## Which tool to use
 
 | Question | Tool |
@@ -139,6 +150,9 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
     (a cut answer loses them first: raise `token_budget`).
   - Without `of`: every use of the name, whatever declares it, strings included; `of` in a use says
     whose field it is, when known. For a common name (`id`, `status`) start with `of`.
+  - `symbols`, when present: the functions, types and constants with that name, each with its id and
+    its own uses (calls, references, imports). An empty `usages` does not mean they are unused, nor
+    does `uses: []`: see "no result" below.
   - Before renaming or removing a field, check the `unattributed` uses with `read_code`, then call
     again without `of` and check the uses with no `of`: only there are those in other files through
     a Python or Rust import alias, `module.SHEETS.x`, a JSX attribute or a value of unknown type.
@@ -147,7 +161,9 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;
   `file_outline` with `detail: "full"` gives all of them with their signatures).
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
-  callers. Before you delete code on the strength of an empty answer, confirm with grep.
+  callers. The graph does not link functions passed as values (`list.map(far)`), uses inside Rust
+  macros, constants outside JS/TS, and calls through a Python or Rust alias or `ns.far()`.
+  Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass
   `project` to any tool. Without it, tools answer about the first repository.
 - **Stale results.** The graph refreshes by itself. `graph_overview` shows the state of the

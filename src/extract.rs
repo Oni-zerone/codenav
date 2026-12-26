@@ -7,7 +7,7 @@ use std::ops::{Deref, Range};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::graph::SymKind;
 use crate::js_modules::{JsModule, js_module};
@@ -222,6 +222,57 @@ pub fn parse(path: &str, lang: Lang, source: &[u8]) -> Result<Tree> {
     parser
         .parse(source, None)
         .with_context(|| format!("failed to parse {path}"))
+}
+
+/// What has a name in `name_lines`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Named {
+    Definition,
+    Call,
+}
+
+/// The lines of `name` in the definitions or calls (`what`) of it starting at the line
+/// `start` of a file (`tree`, parsed from `source`). The facts only keep that line, which
+/// in a chain of calls or after an attribute is not the one of the name.
+pub(crate) fn name_lines(
+    tree: &Tree,
+    lang: Lang,
+    source: &[u8],
+    name: &str,
+    start: u32,
+    what: Named,
+) -> Result<Vec<u32>> {
+    let query = query_for(lang)?;
+    let captures = query.capture_names();
+    let line = |n: Node| n.start_position().row as u32 + 1;
+    let mut found = Vec::new();
+    let mut cursor = QueryCursor::new();
+    // Only what is on that line, at least in part.
+    let row = start as usize - 1;
+    cursor.set_point_range(Point::new(row, 0)..Point::new(row + 1, 0));
+    let mut matches = cursor.matches(query, tree.root_node(), source);
+    while let Some(m) = matches.next() {
+        let (mut whole, mut named) = (None, None);
+        for c in m.captures() {
+            match captures[c.index as usize] {
+                "name" => named = Some(c.node),
+                "call" => whole = Some((c.node, Named::Call)),
+                capture if capture.starts_with("def.") => {
+                    whole = Some((c.node, Named::Definition));
+                }
+                _ => {}
+            }
+        }
+        if let (Some((node, kind)), Some(named)) = (whole, named)
+            && (kind, line(node)) == (what, start)
+            && named.utf8_text(source) == Ok(name)
+        {
+            found.push(line(named));
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// Where a name is used as a member or key in a file (`tree`, parsed from `source`), in
@@ -1301,6 +1352,53 @@ mod tests {
         let long = format!("function f({}) {{}}", "abc: string, ".repeat(30));
         let long = &signatures(&long)[0];
         assert!(long.len() < 210 && long.ends_with('…'), "{long}");
+    }
+
+    #[test]
+    fn names_of_calls_in_a_chain_and_of_definitions_have_their_line() {
+        let cases = [
+            (
+                "a.ts",
+                "class Q {\n  @log(\"add\")\n  add() {}\n}\nq\n  // add\n  .add(1)\n  .add(2);\n",
+                (3, 3),
+                (5, [7, 8]),
+            ),
+            (
+                "a.py",
+                "# add\ndef add(): pass\n(q\n  .add(1)\n  # add\n  .add(2))\n",
+                (2, 2),
+                (3, [4, 6]),
+            ),
+            (
+                "a.rs",
+                "fn add() {}\nfn f() {\n    q\n        // add\n        .add(1)\n        .add(2);\n}\n",
+                (1, 1),
+                (3, [5, 6]),
+            ),
+            (
+                "a.go",
+                "package a\nfunc add() {}\nfunc f() {\n\tq.\n\t\tadd(1).\n\t\tadd(2)\n}\n",
+                (2, 2),
+                (4, [5, 6]),
+            ),
+            (
+                "a.swift",
+                "@objc\nfunc add() {}\nfunc f() {\n  q\n    // add\n    .add(1)\n    .add(2)\n}\n",
+                (1, 2),
+                (4, [6, 7]),
+            ),
+        ];
+        for (file, src, def, calls) in cases {
+            let lang = Lang::from_path(std::path::Path::new(file)).unwrap();
+            let tree = parse(file, lang, src.as_bytes()).unwrap();
+            let lines = |start: u32, what: Named| {
+                name_lines(&tree, lang, src.as_bytes(), "add", start, what).unwrap()
+            };
+            assert_eq!(lines(def.0, Named::Definition), [def.1], "{file}");
+            assert_eq!(lines(calls.0, Named::Call), calls.1, "{file}");
+            // Only what starts at that line.
+            assert_eq!(lines(calls.1[1], Named::Call), [0; 0], "{file}");
+        }
     }
 
     #[test]
