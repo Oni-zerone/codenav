@@ -1884,11 +1884,15 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
     let tests_for = |args: Value| json_in(&repo, "tests_for", args);
     let meaning = "no test uses this code, directly or through other code, within depth 4; \
                    tests that launch the program or read files as text are not seen";
+    let paths = format!(
+        "tests are recognised by path: {}",
+        codenav::tests_for::CONVENTIONS
+    );
 
     let v = tests_for(json!({ "id": "lib/alone.py::alone" }));
     assert_eq!(v["test_files"], 0, "{v:#}");
     assert_eq!(v["direct"], json!([]), "{v:#}");
-    assert_eq!(v["note"], meaning);
+    assert_eq!(v["note"], format!("{meaning}; {paths}"));
 
     // The dependents left out are counted, and the suggestion finds them.
     let v = tests_for(json!({ "id": "lib/a.py::reload" }));
@@ -1897,7 +1901,7 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
         v["note"],
         format!(
             "{meaning}; 2 dependents left out, reached only through relations below \
-             min_confidence=inferred: min_confidence=ambiguous follows them"
+             min_confidence=inferred: min_confidence=ambiguous follows them; {paths}"
         )
     );
     let v = tests_for(json!({ "id": "lib/a.py::reload", "min_confidence": "ambiguous" }));
@@ -1910,7 +1914,7 @@ fn an_empty_tests_for_says_what_it_does_not_cover() {
     // In text it comes before the empty lists.
     let (_, text) = tool_text_in(&repo.0, "tests_for", json!({ "id": "lib/alone.py" }));
     assert!(
-        text.contains(&format!("\nnote: {meaning}\ndirect: []")),
+        text.contains(&format!("\nnote: {meaning}; {paths}\ndirect: []")),
         "{text}"
     );
 }

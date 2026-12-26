@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::graph::{Confidence, Graph, SymKind};
 use crate::query;
 
-/// Conventions recognised, as described to MCP clients.
+/// Conventions recognised, as an answer without tests and the README list them.
 pub const CONVENTIONS: &str = "*.test.*, *.spec.*, files under tests/, test/, __tests__/ or \
 Tests/, tests.* / test.* (e.g. Rust `mod tests;` in tests.rs, Django tests.py), test_*.py, \
 *_test.py, *_test.go, *Tests.swift, and symbols inside a Rust `mod tests`; fixtures, testdata, \
@@ -183,6 +183,7 @@ fn empty_note(g: &Graph, target: usize, depth: u32, min: Confidence) -> String {
             min.as_str(),
         ));
     }
+    note.push_str(&format!("; tests are recognised by path: {CONVENTIONS}"));
     note
 }
 
