@@ -2330,6 +2330,70 @@ fn diff_of_edit(repo: &TempRepo, file: &str, edit: (&str, &str)) -> (Value, Stri
 }
 
 #[test]
+fn diff_impact_reads_the_old_version_of_every_changed_file() {
+    let repo = TempRepo::new("diffold", &[(".gitignore", ".codenav/\n".into())]);
+    let write = |path: &str, content: &str| {
+        let path = repo.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    let git = |args: &[&str]| git_in(&repo.0, args);
+    // The last function of each file goes, with or without a newline after it.
+    write(
+        "a/no newline.py",
+        "def a():\n    pass\ndef gone_a():\n    pass",
+    );
+    write(
+        "a/caffè.py",
+        "def b():\n    pass\ndef gone_b():\n    pass\n\n\n",
+    );
+    write("a/empty.py", "");
+    write("a/notes.txt", "def text():\n");
+    write(
+        "b/moved.py",
+        "def c():\n    return 1 + 2 + 3\n\n\ndef gone_c():\n    pass\n",
+    );
+    write("b/deleted.py", "def gone_d():\n    pass\n");
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+
+    git(&["mv", "b/moved.py", "b/to.py"]);
+    std::fs::remove_file(repo.0.join("b/deleted.py")).unwrap();
+    write("a/no newline.py", "def a():\n    pass\n");
+    write("a/caffè.py", "def b():\n    pass\n");
+    write("a/empty.py", "def new():\n    pass\n");
+    write("a/notes.txt", "");
+    write("b/to.py", "def c():\n    return 1 + 2 + 3\n");
+    write("b/untracked.py", "def u():\n    pass\n");
+    let diff = |args: Value| -> Value {
+        let (ok, text) = tool_text_in(&repo.0, "diff_impact", args);
+        assert!(ok, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let v = diff(json!({ "format": "json" }));
+    assert_eq!(v["renamed_files"], json!(["b/moved.py → b/to.py"]));
+    assert_eq!(v["new_files"], json!(["b/untracked.py"]));
+    assert_eq!(
+        v["removed_symbols"],
+        json!([
+            "a/caffè.py::gone_b (function)",
+            "a/no newline.py::gone_a (function)",
+            "b/deleted.py::gone_d (function)",
+            "b/moved.py::gone_c (function)",
+        ])
+    );
+    let v = diff(json!({ "format": "json", "path": "b" }));
+    assert_eq!(
+        v["removed_symbols"],
+        json!([
+            "b/deleted.py::gone_d (function)",
+            "b/moved.py::gone_c (function)"
+        ])
+    );
+}
+
+#[test]
 fn diff_impact_of_fields() {
     let repo = TempRepo::new(
         "diff-fields",

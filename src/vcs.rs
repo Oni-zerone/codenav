@@ -1,9 +1,15 @@
 //! Which repository state an index was built from: the Git HEAD commit and branch, read
-//! straight from `.git` (no library), and whether there were uncommitted changes.
+//! straight from `.git` (no library), and whether there were uncommitted changes. Also
+//! reads files as they were at a revision.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+
+use rayon::prelude::*;
 
 use crate::graph::Graph;
 
@@ -15,18 +21,108 @@ pub struct Head {
 }
 
 /// A `git` command in `root` that never takes optional locks (`.git/index.lock`), so it
-/// cannot make the user's own git commands fail; None when git is missing or fails.
-fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
+/// cannot make the user's own git commands fail.
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    command
+}
+
+/// The output of a `git` command in `root`; None when git is missing or fails.
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = git_command(root, args).output().ok()?;
     out.status.success().then_some(out.stdout)
+}
+
+/// The files `paths` (relative to `root`) as they were at `rev`, in the same order; None
+/// for those it does not have. One git process reads them all; what it gives no content
+/// for is asked again with a process of its own.
+pub(crate) fn files_at(root: &Path, rev: &str, paths: &[&str]) -> Vec<Option<String>> {
+    let names: Vec<String> = paths.iter().map(|p| format!("{rev}:./{p}")).collect();
+    let batch: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| fits_batch(name))
+        .collect();
+    let blobs = read_blobs(root, &batch);
+    names
+        .par_iter()
+        .map(|name| match blobs.get(name.as_str()) {
+            Some(text) => Some(text.clone()),
+            None => git(root, &["show", name]).map(|b| String::from_utf8_lossy(&b).into_owned()),
+        })
+        .collect()
+}
+
+/// Whether git takes `name` on its standard input as it does in an argument: a line per
+/// name, and on macOS it composes the accents of the arguments only.
+fn fits_batch(name: &str) -> bool {
+    !name.contains('\n') && (name.is_ascii() || !cfg!(target_os = "macos"))
+}
+
+/// The contents of the blobs `names` (`rev:path`), by name, from one `git cat-file`. Those
+/// that are missing or not blobs are left out, and so is what follows a failure.
+fn read_blobs<'a>(root: &Path, names: &[&'a str]) -> HashMap<&'a str, String> {
+    let mut blobs = HashMap::new();
+    if names.is_empty() {
+        return blobs;
+    }
+    let child = git_command(root, &["cat-file", "--batch", "--buffer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        return blobs;
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut answers = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let request = names.join("\n") + "\n";
+    thread::scope(|scope| {
+        // Written while the answers are read: with both pipes full, each side would wait
+        // for the other. If git ends early, reading fails too.
+        scope.spawn(move || stdin.write_all(request.as_bytes()));
+        for &name in names {
+            match read_blob(&mut answers) {
+                Ok(Some(text)) => blobs.insert(name, text),
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+        }
+        // Closed before the writer is waited for: git stops, if it was still answering.
+        drop(answers);
+    });
+    let _ = child.wait();
+    blobs
+}
+
+/// One answer of `git cat-file --batch`: `<id> <type> <size>`, the content and a newline,
+/// or a line such as `<name> missing`. None if it is not a blob.
+fn read_blob(answers: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut header = Vec::new();
+    if answers.read_until(b'\n', &mut header)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let header = String::from_utf8_lossy(&header);
+    let mut fields = header.split_whitespace();
+    // A name has a `:`, so it is not taken for an id.
+    let (Some(id), Some(kind), Some(size), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
+    };
+    let (true, Ok(size)) = (is_sha(id), size.parse()) else {
+        return Ok(None);
+    };
+    let mut content = vec![0; size];
+    answers.read_exact(&mut content)?;
+    answers.read_exact(&mut [0])?;
+    Ok((kind == "blob").then(|| String::from_utf8_lossy(&content).into_owned()))
 }
 
 /// The `.git` directory of the repository `root` belongs to (a worktree's or submodule's
@@ -315,6 +411,83 @@ mod tests {
                 branch: None
             })
         );
+    }
+
+    /// Commits everything under `d`, a new repository.
+    fn commit(d: &Dir) {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"];
+        for args in [
+            &["init", "-q"][..],
+            &["-c", "core.autocrlf=false", "add", "-A"],
+            &[&identity[..], &commit[..]].concat(),
+        ] {
+            assert!(git(&d.0, args).is_some(), "git {args:?}");
+        }
+    }
+
+    #[test]
+    fn reads_old_files_exactly_and_in_order() {
+        let d = Dir::new("old-files");
+        let files = [
+            ("no newline.rs", "fn a() {}"),
+            ("sub/newlines.rs", "fn b() {}\r\n\n\n"),
+            ("sub/empty.rs", ""),
+            ("sub/caffè 日本.rs", "// è\n"),
+            // Content that looks like an answer of git.
+            ("sub/z.rs", "x missing\n1111 blob 3\n"),
+        ];
+        for (path, content) in files {
+            d.write(path, content);
+        }
+        commit(&d);
+        d.write("sub/empty.rs", "changed since");
+        d.write("sub/new.rs", "not committed");
+
+        let mut paths: Vec<&str> = files.iter().map(|f| f.0).collect();
+        paths.insert(1, "sub/new.rs");
+        paths.insert(3, "sub"); // not a file
+        paths.push("sub/z.rs");
+        let old = files_at(&d.0, "HEAD", &paths);
+        for (path, old) in paths.iter().zip(&old).filter(|(p, _)| **p != "sub") {
+            let committed = files.iter().find(|f| f.0 == *path).map(|f| f.1);
+            assert_eq!(old.as_deref(), committed, "{path}");
+        }
+        // Relative to the root, also inside the repository.
+        let old = files_at(&d.0.join("sub"), "HEAD", &["z.rs", "sub/z.rs"]);
+        assert_eq!(old, [Some(files[4].1.to_string()), None]);
+
+        assert_eq!(files_at(&d.0, "nope", &["sub/z.rs"]), [None]);
+        assert!(files_at(&d.0, "HEAD", &[]).is_empty());
+        assert_eq!(files_at(&d.0.join("none"), "HEAD", &["sub/z.rs"]), [None]);
+    }
+
+    #[test]
+    fn reads_more_old_files_than_a_pipe_holds() {
+        let d = Dir::new("many-files");
+        d.write("big.rs", &"// a line of the file\n".repeat(10_000));
+        d.write("small.rs", "fn a() {}\n");
+        commit(&d);
+        // Both the names written and the contents read are over the 64 KB of a pipe.
+        let mut paths = vec!["small.rs"; 10_000];
+        paths[..20].fill("big.rs");
+        let old = files_at(&d.0, "HEAD", &paths);
+        let sizes: Vec<usize> = old.iter().map(|f| f.as_ref().unwrap().len()).collect();
+        assert!(sizes[..20].iter().all(|&n| n == 220_000));
+        assert!(sizes[20..].iter().all(|&n| n == 10));
+    }
+
+    #[test]
+    fn a_failure_of_git_ends_the_answers() {
+        let answer = |text: &str| read_blob(&mut text.as_bytes());
+        assert_eq!(
+            answer(&format!("{A} blob 3\na\nb\n")).unwrap(),
+            Some("a\nb".into())
+        );
+        assert_eq!(answer(&format!("{A} tree 3\nabc\n")).unwrap(), None);
+        assert_eq!(answer("HEAD:./a b.rs missing\n").unwrap(), None);
+        assert!(answer("").is_err());
+        assert!(answer(&format!("{A} blob 3\nab")).is_err());
     }
 
     #[test]
