@@ -14,7 +14,7 @@ pub const MAX_TOKEN_BUDGET: usize = 100_000;
 /// An output up to this much over its budget is returned whole instead of being cut.
 pub const SOFT_MARGIN_PERCENT: usize = 25;
 /// Room kept for the truncation notice when the output has to be cut.
-const NOTICE_RESERVE: usize = 300;
+pub(crate) const NOTICE_RESERVE: usize = 300;
 /// The names of the cut sections take at most this much of the notice.
 const CUT_NAMES_MAX: usize = 100;
 /// Section names longer than this are clipped in the notice.
@@ -152,13 +152,22 @@ pub fn fit_sections(header: &str, sections: &[Section], token_budget: usize, hin
     fit_view(header, sections, None, token_budget, hint)
 }
 
-/// `fit_sections` for the sections of a view written in place of a `whole` answer, given
-/// its length in bytes: the notice suggests the budget that shows that one, whatever the
-/// length of the view.
+/// The whole answer a shorter view stands for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Whole<'a> {
+    /// The length of its text.
+    pub bytes: usize,
+    /// What the view leaves out of it, however long the view is.
+    pub left_out: &'a [&'a str],
+}
+
+/// `fit_sections` for the sections of a view written in place of a `whole` answer: the
+/// notice suggests the budget that shows that one, whatever the length of the view, and
+/// names what the view leaves out before the sections cut.
 pub(crate) fn fit_view(
     header: &str,
     sections: &[Section],
-    whole: Option<usize>,
+    whole: Option<Whole>,
     token_budget: usize,
     hint: &str,
 ) -> String {
@@ -169,13 +178,14 @@ pub(crate) fn fit_view(
         .filter(|(_, text)| !text.is_empty())
         .unzip();
     let all = join(&header, None, "\n", &rendered);
-    if fits_whole(all.len(), token_budget) {
+    let left_out = whole.map_or(&[][..], |w| w.left_out);
+    if left_out.is_empty() && fits_whole(all.len(), token_budget) {
         return all;
     }
 
     let limit = token_budget.saturating_mul(CHARS_PER_TOKEN);
     let total: usize = sections.iter().map(|s| s.lines.len()).sum();
-    let whole = whole.unwrap_or(all.len());
+    let whole = whole.map_or(all.len(), |w| w.bytes);
     // The notice and the newline after it.
     let longest = longest_sections_notice(total, whole, token_budget, hint);
     let reserve = NOTICE_RESERVE.max(longest + 1);
@@ -197,7 +207,7 @@ pub(crate) fn fit_view(
         kept += 1;
     }
 
-    let mut cut: Vec<String> = Vec::new();
+    let mut cut: Vec<String> = left_out.iter().map(|s| s.to_string()).collect();
     if let Some(s) = sections.get(kept) {
         let names = s.name == ALL_TESTS;
         let (mut lines, mut part) = (0, false);

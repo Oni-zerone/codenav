@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::communities;
 use crate::graph::{Confidence, EdgeKind, Graph, SymKind};
 use crate::lang::Lang;
-use crate::output::{ALL_TESTS, listed_name};
+use crate::output::{ALL_TESTS, NOTICE_RESERVE, listed_name};
 
 const MAX_CODE_LINES: usize = 150;
 const MAX_LINE_BYTES: usize = 300;
@@ -695,6 +695,52 @@ fn short_outline(g: &Graph, file: usize, note: &str, bytes: usize) -> Value {
         .map(|(n, i)| short(n, i))
         .find(|v| rendered_len(v) <= bytes)
         .unwrap_or_else(|| short(false, false))
+}
+
+/// The `outline` of `file` (from `file_outline`, asked with `detail`) for a text too long
+/// for its budget of `budget` bytes, and what it leaves out: the importers come first,
+/// which reading the file does not tell, and the symbols, which it does, are where the cut
+/// falls. With the default detail the symbols are only named; a detail asked for is kept.
+pub(crate) fn outline_over_budget(
+    g: &Graph,
+    file: usize,
+    detail: Option<Detail>,
+    outline: &Value,
+    budget: usize,
+) -> (Value, Vec<&'static str>) {
+    let mut rest = outline.as_object().cloned().unwrap_or_default();
+    let mut left_out = Vec::new();
+    let mut out = serde_json::Map::new();
+    for key in ["file", "lines", "language", "note"] {
+        out.extend(rest.shift_remove(key).map(|v| (key.to_string(), v)));
+    }
+    if let Some(list) = rest.shift_remove("imported_by") {
+        let files: BTreeSet<&str> = importers(g, file).into_iter().collect();
+        let names = json!({ "imported_by": list });
+        let counts = json!({
+            "imported_by_count": files.len(),
+            "imported_by_directory": directories(&files, None),
+        });
+        // The names in at most a third of the room, or the symbols would have none.
+        let room = budget.saturating_sub(NOTICE_RESERVE);
+        let few = rendered_len(&names) <= (room / 3).max(rendered_len(&counts));
+        if !few {
+            left_out.push("importer names");
+        }
+        let importers = if few { names } else { counts };
+        out.extend(importers.as_object().cloned().unwrap_or_default());
+    }
+    if detail.is_none()
+        && let Some(symbols) = rest.get_mut("symbols")
+    {
+        let names = json!(outline_symbols(g, file, file, Detail::Names, 0));
+        let detailed = std::mem::replace(symbols, names) != rest["symbols"];
+        if rest.shift_remove("fields").is_some() || detailed {
+            left_out.push("symbol details");
+        }
+    }
+    out.extend(rest);
+    (Value::Object(out), left_out)
 }
 
 /// The files that import `file`, sorted.
@@ -1434,6 +1480,11 @@ pub fn nodes_by_directory(g: &Graph, nodes: impl Iterator<Item = usize> + Clone)
 /// the directories at most `MAX_SUMMARY_DIRS` (`dir/**` when a group holds deeper files
 /// too), largest first: `dir: 3 files, 7 symbols`.
 pub fn files_by_directory(files: &BTreeSet<&str>, symbols: &[&str]) -> Value {
+    directories(files, Some(symbols))
+}
+
+/// `files_by_directory`, or only the count of files (`dir: 3 files`) without `symbols`.
+fn directories(files: &BTreeSet<&str>, symbols: Option<&[&str]>) -> Value {
     let max_depth = files
         .iter()
         .map(|f| f.matches('/').count())
@@ -1457,12 +1508,16 @@ pub fn files_by_directory(files: &BTreeSet<&str>, symbols: &[&str]) -> Value {
         group.0 += 1;
         group.2 |= f.matches('/').count() > level;
     }
-    for f in symbols {
+    for f in symbols.unwrap_or_default() {
         groups.entry(component(f, level)).or_default().1 += 1;
     }
     let mut groups: Vec<(String, (usize, usize, bool))> = groups.into_iter().collect();
     groups.sort_by(|a, b| (b.1).0.cmp(&(a.1).0).then(a.0.cmp(&b.0)));
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let symbol_count = |n: usize| match symbols {
+        Some(_) => format!(", {}", plural(n, "symbol")),
+        None => String::new(),
+    };
     let mut out = serde_json::Map::new();
     let shown = if groups.len() > MAX_SUMMARY_DIRS {
         MAX_SUMMARY_DIRS - 1
@@ -1477,11 +1532,7 @@ pub fn files_by_directory(files: &BTreeSet<&str>, symbols: &[&str]) -> Value {
         };
         out.insert(
             label,
-            json!(format!(
-                "{}, {}",
-                plural(*nf, "file"),
-                plural(*ns, "symbol")
-            )),
+            json!(format!("{}{}", plural(*nf, "file"), symbol_count(*ns))),
         );
     }
     if groups.len() > shown {
@@ -1491,10 +1542,10 @@ pub fn files_by_directory(files: &BTreeSet<&str>, symbols: &[&str]) -> Value {
         out.insert(
             "others".into(),
             json!(format!(
-                "{} in {} directories, {}",
+                "{} in {} directories{}",
                 plural(nf, "file"),
                 rest.len(),
-                plural(ns, "symbol")
+                symbol_count(ns)
             )),
         );
     }
@@ -1981,6 +2032,10 @@ mod tests {
         );
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(keys[0], "lib/pose");
+        assert_eq!(
+            directories(&files, None),
+            json!({ "lib/pose": "2 files", ".": "1 file", "app": "1 file" })
+        );
 
         // Past MAX_SUMMARY_DIRS directories, deeper ones merge into their parents.
         let many: Vec<String> = (0..MAX_SUMMARY_DIRS + 1)

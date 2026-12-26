@@ -4411,9 +4411,9 @@ fn near_miss_results_are_returned_whole() {
         assert!(cut.len() <= budget * 3, "{name}: {} bytes", cut.len());
         let suggested = format!("token_budget={} would show all", full.len().div_ceil(3));
         assert!(notice.contains(&suggested), "{name}: {notice}");
-        // A structured answer names the section the cut fell in.
+        // A structured answer names what was cut: here an outline keeps every name.
         assert_eq!(
-            notice.contains("; cut: symbols ("),
+            notice.contains("; cut: symbol details. "),
             name == "file_outline",
             "{name}: {notice}"
         );
@@ -4667,6 +4667,137 @@ fn file_outline_is_never_larger_than_a_small_file() {
     for path in ["src/render.ts", "src/shapes.ts"] {
         assert!(!outline_text(&repo, path, None).contains("note:"), "{path}");
     }
+}
+
+#[test]
+fn file_outline_over_the_budget_keeps_the_importers() {
+    // Two modules of 90 functions and a type each: one imported by 3 files, the other by
+    // 120 in 6 directories.
+    let module = |name: &str| -> String {
+        let functions: String = (0..90)
+            .map(|i| {
+                format!(
+                    "export function {name}{i:02}(first: number, second: number): number {{\n  \
+                     const total = first + second;\n  const scaled = total * {i};\n  \
+                     return Math.round(scaled);\n}}\n"
+                )
+            })
+            .collect();
+        format!("export interface Pair {{\n  left: number;\n  right: number;\n}}\n{functions}")
+    };
+    let mut files = vec![
+        ("src/few.ts".to_string(), module("few")),
+        ("src/many.ts".to_string(), module("many")),
+    ];
+    for i in 0..3 {
+        files.push((
+            format!("app/few{i}.ts"),
+            format!(
+                "import {{ few0{i} }} from \"../src/few\";\nexport const f{i} = few0{i}(1, 2);\n"
+            ),
+        ));
+    }
+    for i in 0..120 {
+        files.push((
+            format!("app/area{}/user{i:03}.ts", i % 6),
+            format!(
+                "import {{ many00 }} from \"../../src/many\";\nexport const u{i} = many00({i}, 2);\n"
+            ),
+        ));
+    }
+    let refs: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    let repo = TempRepo::new("outline-budget", &refs);
+    let outline = |path: &str, detail: Option<&str>, budget: usize| {
+        let mut args = json!({ "path": path, "token_budget": budget });
+        if let Some(d) = detail {
+            args["detail"] = json!(d);
+        }
+        let (ok, text) = tool_text_in(&repo.0, "file_outline", args);
+        assert!(ok, "{text}");
+        text.trim_end().to_string()
+    };
+    let few = "\nimported_by: [app/few0.ts, app/few1.ts, app/few2.ts]\n";
+
+    // Over the budget: the importers, then every symbol by name.
+    let full = outline("src/few.ts", None, 100_000);
+    let cut = outline("src/few.ts", None, 2000);
+    assert!(
+        cut.contains(&format!("{few}symbol_ids: src/few.ts::<name>\nsymbols:\n")),
+        "{cut}"
+    );
+    assert!(cut.contains("name: few89;") && !cut.contains("signature: "));
+    let notice = cut.lines().next().unwrap();
+    assert!(
+        notice.contains("; cut: symbol details. ")
+            && notice.ends_with("or use get_symbol on the members you need."),
+        "{notice}"
+    );
+    // The budget it suggests shows the whole outline, signatures and all.
+    let suggested = suggested_budget(&cut);
+    assert_eq!(suggested, full.len().div_ceil(3));
+    assert_eq!(outline("src/few.ts", None, suggested), full);
+    // Around the threshold, 25% over the budget: whole just above, by name just below.
+    let threshold = (full.len() * 4).div_ceil(5 * 3);
+    assert_eq!(outline("src/few.ts", None, threshold + 1), full);
+    let below = outline("src/few.ts", None, threshold - 1);
+    assert!(below.contains(few) && below.contains("name: few89;"));
+    assert_eq!(suggested_budget(&below), suggested);
+    // Then the names are cut, never the importers.
+    let less = outline("src/few.ts", None, 600);
+    assert!(less.contains(few) && less.len() <= 600 * 3, "{less}");
+    assert!(
+        less.contains("; cut: symbol details, symbols (") && !less.contains("name: few89;"),
+        "{less}"
+    );
+    let least = outline("src/few.ts", None, 200);
+    assert!(
+        least.contains(few.trim_end()) && least.len() <= 200 * 3,
+        "{least}"
+    );
+
+    // Many importers: how many and where, with room for the symbols.
+    let many = outline("src/many.ts", None, 2000);
+    assert!(
+        many.contains("\nimported_by_count: 120\nimported_by_directory:")
+            && many.contains("app/area5: 20 files")
+            && many.contains("name: many89;"),
+        "{many}"
+    );
+    assert!(
+        many.contains("; cut: importer names, symbol details. "),
+        "{many}"
+    );
+    let least = outline("src/many.ts", None, 200);
+    assert!(
+        least.contains("imported_by_count: 120") && least.len() <= 200 * 3,
+        "{least}"
+    );
+
+    // A detail asked for is kept: the importers first, then the symbols that fit.
+    let asked = outline("src/few.ts", Some("signatures"), 2000);
+    assert!(
+        asked.contains(few) && asked.contains("signature: ") && !asked.contains("name: few89;"),
+        "{asked}"
+    );
+    let notice = asked.lines().next().unwrap();
+    assert!(
+        notice.contains("; cut: symbols (") && notice.contains("pass detail=names"),
+        "{notice}"
+    );
+    let names = outline("src/few.ts", Some("names"), 600);
+    assert!(
+        names.contains(few) && names.contains("; cut: symbols ("),
+        "{names}"
+    );
+
+    // JSON has no budget and keeps its shape.
+    let v = json_in(
+        &repo,
+        "file_outline",
+        json!({ "path": "src/many.ts", "token_budget": 200 }),
+    );
+    assert_eq!(v["imported_by"].as_array().unwrap().len(), 120);
+    assert!(v["symbols"][1]["signature"].is_string(), "{v:#}");
 }
 
 #[test]

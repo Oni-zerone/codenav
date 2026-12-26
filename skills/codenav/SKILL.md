@@ -90,7 +90,8 @@ codenav tool explore '{"question":"how are users created"}' /path/to/repo
 Wherever a tool takes an `id`, a unique name (`Graph::load`, `UserService`) or a file path also
 works. When the name is ambiguous the tool answers with the candidate ids. `file_outline` names
 symbols relative to the file: the id of `name` is `<file>::<name>`. When it says `read_code is
-cheaper`, the file is smaller than its outline: read it instead.
+cheaper`, the file is smaller than its outline: read it instead. Over the budget it keeps the
+importers and names the symbols without signatures (`cut: symbol details`).
 
 Tools about one symbol or file take it as `id`, `path`, `file`, `symbol` or `name` alike; elsewhere
 these names mean what the tool documents (`path` is a filter in `search_symbols`). An answer starting

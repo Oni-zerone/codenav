@@ -98,6 +98,23 @@ pub struct LoadOptions {
     pub hub_percentile: Option<f64>,
 }
 
+/// What to show in place of an answer over its budget, and what of the answer it leaves
+/// out even when it is not cut.
+struct Shorter {
+    view: Value,
+    left_out: Vec<&'static str>,
+}
+
+/// A view that says by itself how it differs from the answer.
+impl From<Value> for Shorter {
+    fn from(view: Value) -> Shorter {
+        Shorter {
+            view,
+            left_out: Vec::new(),
+        }
+    }
+}
+
 pub struct Server {
     /// The active project.
     cur: State,
@@ -116,7 +133,7 @@ pub struct Server {
     /// Static word embeddings for explore's synonym matching (`--embeddings`).
     embeddings: Option<Embeddings>,
     /// A shorter view of the last tool's result, for a text answer over its budget.
-    summary: Option<Value>,
+    summary: Option<Shorter>,
     /// The section of `summary` that must not be cut when one of these other views can be
     /// shown whole instead.
     instead: Option<(&'static str, Vec<Value>)>,
@@ -454,6 +471,10 @@ impl Server {
     pub fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
         let hint = match name {
             "find_usages" => usages::shorter_hint(matches!(opt_str(a, "of"), Ok(Some(_)))),
+            // The default outline is cut to the names already.
+            "file_outline" if !matches!(opt_str(a, "detail"), Ok(Some("signatures" | "full"))) => {
+                "use get_symbol on the members you need"
+            }
             _ => narrow_hint(name),
         };
         self.render_tool(name, a, hint)
@@ -501,10 +522,15 @@ impl Server {
                     text
                 } else {
                     // Too long: the tool's summary, if it has one, so what gets cut matters least.
-                    let view = summary.as_ref().unwrap_or(&v);
+                    let shorter = summary.unwrap_or_else(|| Shorter::from(v));
+                    let view = &shorter.view;
+                    let whole = output::Whole {
+                        bytes: text.len(),
+                        left_out: &shorter.left_out,
+                    };
                     instead
                         .and_then(|(kept, views)| whole_instead(view, kept, &views, &notes, budget))
-                        .unwrap_or_else(|| fit_noted(view, &notes, text.len(), budget, hint))
+                        .unwrap_or_else(|| fit_noted(view, &notes, whole, budget, hint))
                 }
             }
         })
@@ -753,14 +779,19 @@ impl Server {
                 };
                 let path = self.cur.root().join(&g.nodes[file].id);
                 let bytes = std::fs::metadata(path).ok().map(|m| m.len() as usize);
-                Ok(query::file_outline(g, file, detail, bytes))
+                let outline = query::file_outline(g, file, detail, bytes);
+                let budget = token_budget(a)? * output::CHARS_PER_TOKEN;
+                let (view, left_out) =
+                    query::outline_over_budget(g, file, detail, &outline, budget);
+                self.summary = Some(Shorter { view, left_out });
+                Ok(outline)
             }
             "impact_analysis" => {
                 let i = node_arg(g, a, "id", &mut self.notes)?;
                 let depth = uint(a, "depth", 3)?.clamp(1, 8) as u32;
                 let limit = uint(a, "limit", 200)?;
                 let impact = query::impact_of(g, i, depth, min_confidence(a)?);
-                self.summary = Some(impact.summary(g, limit));
+                self.summary = Some(impact.summary(g, limit).into());
                 self.instead = Some((query::DIRECT, impact.within_limit(g, limit)));
                 Ok(impact.full(g, limit))
             }
@@ -781,7 +812,7 @@ impl Server {
                     path: opt_str(a, "path")?,
                 };
                 let impact = diff_impact::diff_impact(g, self.cur.root(), &source, &opts)?;
-                self.summary = Some(impact.summary(g));
+                self.summary = Some(impact.summary(g).into());
                 Ok(impact.full(g))
             }
             "tests_for" => {
@@ -794,7 +825,7 @@ impl Server {
                 let depth = uint(a, "depth", 4)?.clamp(1, 8) as u32;
                 let limit = uint(a, "limit", 50)?.max(1);
                 let tests = tests_for::find_tests(g, i, depth, min);
-                self.summary = Some(tests.summary(g, limit));
+                self.summary = Some(tests.summary(g, limit).into());
                 Ok(tests.full(g, limit))
             }
             "find_cycles" => {
@@ -920,10 +951,15 @@ fn noted_lines(v: &Value, notes: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A view of a tool's answer, itself `whole` bytes long, cut to `budget` by sections
-/// (`output::fit_view`), with the `note:` line for `notes` as the first one, so it stays
-/// first under the notice.
-fn fit_noted(v: &Value, notes: &[String], whole: usize, budget: usize, hint: &str) -> String {
+/// A view of a tool's `whole` answer cut to `budget` by sections (`output::fit_view`),
+/// with the `note:` line for `notes` as the first one, so it stays first under the notice.
+fn fit_noted(
+    v: &Value,
+    notes: &[String],
+    whole: output::Whole,
+    budget: usize,
+    hint: &str,
+) -> String {
     output::fit_view("", &noted_sections(v, notes), Some(whole), budget, hint)
 }
 
@@ -1485,8 +1521,12 @@ mod tests {
         let notes = ["resolved to b.ts::f (not in a.ts)".to_string()];
         let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("line {i:04}")).collect() };
         let v = json!({ "target": "f", "direct": lines(30), "indirect": lines(200) });
+        let of = |bytes: usize| output::Whole {
+            bytes,
+            left_out: &[],
+        };
         let whole = noted_lines(&v, &notes).join("\n");
-        let out = fit_noted(&v, &notes, whole.len(), 300, "narrow");
+        let out = fit_noted(&v, &notes, of(whole.len()), 300, "narrow");
         let mut rows = out.lines();
         let notice = rows.next().unwrap();
         assert!(notice.starts_with("[!] TRUNCATED: showing "), "{notice}");
@@ -1503,17 +1543,28 @@ mod tests {
         // The suggested budget shows everything, note and all.
         let needed = whole.len().div_ceil(output::CHARS_PER_TOKEN);
         assert!(notice.contains(&format!("token_budget={needed} would show all")));
-        let fits = fit_noted(&v, &notes, whole.len(), needed, "narrow");
+        let fits = fit_noted(&v, &notes, of(whole.len()), needed, "narrow");
         assert_eq!(fits, whole);
         // Without notes, the answer is cut as any other value.
         let plain = noted_lines(&v, &[]).join("\n").len();
         assert_eq!(
-            fit_noted(&v, &[], plain, 300, "narrow"),
+            fit_noted(&v, &[], of(plain), 300, "narrow"),
             output::fit_value(&v, 300, "narrow")
         );
         // A view of a longer answer: the budget suggested is the one of that answer.
-        let out = fit_noted(&v, &[], 30_000, 300, "narrow");
+        let out = fit_noted(&v, &[], of(30_000), 300, "narrow");
         assert!(out.contains("token_budget=10000 would show all"), "{out}");
+        // What the view leaves out is named, also when the view itself is not cut.
+        let short = json!({ "target": "f" });
+        let whole = output::Whole {
+            bytes: 30_000,
+            left_out: &["details"],
+        };
+        assert_eq!(
+            fit_noted(&short, &[], whole, 300, "narrow"),
+            "[!] TRUNCATED: showing 1 of 1 lines (~300-token budget); cut: details. \
+             token_budget=10000 would show all; or narrow.\ntarget: f"
+        );
     }
 
     #[test]
