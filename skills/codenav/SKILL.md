@@ -161,7 +161,8 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `file_outline` and `get_symbol` list the fields of a type by name (`fields: [a, b, …(+5)]`;
   `file_outline` with `detail: "full"` gives all of them with their signatures).
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
-  callers. The graph does not link functions passed as values (`list.map(far)`), types named inside
+  callers. A function passed as a value (`xs.map(far)`) is `referenced_by`, not `called_by`, in Rust,
+  Go and Python; in JS/TS and Swift the graph does not link it, nor does it link types named inside
   Rust macros (calls there are `inferred`), the variables of a Python module, and calls through
   `ns.far()` or a Go import alias.
   Before you delete code on the strength of an empty answer, confirm with grep.

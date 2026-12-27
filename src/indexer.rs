@@ -796,6 +796,7 @@ impl<'a> Builder<'a> {
         self.resolve_imports();
         self.resolve_impls();
         self.resolve_refs();
+        self.find_supertypes();
         self.resolve_values();
         self.resolve_field_uses();
         self.graph.packages = self

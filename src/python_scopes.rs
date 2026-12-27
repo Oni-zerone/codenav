@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
+use crate::python_values::PythonRoot;
+
 /// The scopes of a file, in source order (an outer one comes first).
 pub(crate) struct PythonScopes<'s> {
     source: &'s [u8],
@@ -18,6 +20,12 @@ pub(crate) struct PythonScopes<'s> {
     declared: Vec<(usize, PythonImport)>,
     /// The names that a scope binds otherwise than by importing them.
     rebound: HashSet<(usize, &'s str)>,
+    /// Those of them bound by something else than a definition.
+    assigned: HashSet<(usize, &'s str)>,
+    /// The functions and classes that a scope defines: name -> where they start.
+    defined: HashMap<(usize, &'s str), Vec<usize>>,
+    /// Where the names being bound are.
+    bound_at: HashSet<usize>,
 }
 
 /// What an `import` brings in scope.
@@ -104,6 +112,9 @@ impl<'s> PythonScopes<'s> {
             imports: HashMap::new(),
             declared: Vec::new(),
             rebound: HashSet::new(),
+            assigned: HashSet::new(),
+            defined: HashMap::new(),
+            bound_at: HashSet::new(),
         };
         let mut cursor = tree.walk();
         let mut current = MODULE;
@@ -168,6 +179,48 @@ impl<'s> PythonScopes<'s> {
         })
     }
 
+    /// Whether the name at `byte` is being bound there, not used.
+    pub fn is_bound_at(&self, byte: usize) -> bool {
+        self.bound_at.contains(&byte)
+    }
+
+    /// What `name`, used at `byte`, is when it may be a function, a class or a module, and
+    /// whether nothing else binds it in its scope. `None` for a variable or a parameter.
+    pub fn root_of(&self, name: &str, byte: usize) -> Option<(PythonRoot, bool)> {
+        let local = self.binding(name, byte).filter(|&(_, local)| local);
+        let scope = local.map_or(MODULE, |(scope, _)| scope);
+        let imported = self.imported(name, byte);
+        if let Some(starts) = self.defined.get(&(scope, name)) {
+            let is_sure = imported.is_none() && !self.assigned.contains(&(scope, name));
+            let root = match scope {
+                MODULE => PythonRoot::Module,
+                _ => PythonRoot::Defined(starts.clone()),
+            };
+            return Some((root, is_sure));
+        }
+        if let Some(imported) = imported {
+            return Some((PythonRoot::Imported(imported.imports), imported.is_sure));
+        }
+        if scope != MODULE {
+            return matches!(name, "self" | "cls").then_some((PythonRoot::Instance, true));
+        }
+        let may_come = self.has_open_import() && !self.assigned.contains(&(MODULE, name));
+        may_come.then_some((PythonRoot::Module, true))
+    }
+
+    /// The names for which `root_of` may give something; `None` when any may.
+    pub fn roots(&self) -> Option<HashSet<&str>> {
+        let defined = self.defined.keys().map(|&(_, name)| name);
+        let names = self.imported_names().into_iter().chain(defined);
+        (!self.has_open_import()).then(|| names.chain(["self", "cls"]).collect())
+    }
+
+    /// Whether the module has an `import *`.
+    fn has_open_import(&self) -> bool {
+        let mut declared = self.declared.iter();
+        declared.any(|(of, import)| *of == MODULE && import.what == Imported::All)
+    }
+
     /// The names that some import binds.
     pub fn imported_names(&self) -> HashSet<&str> {
         let declared = self.declared.iter();
@@ -225,7 +278,12 @@ impl<'s> PythonScopes<'s> {
                 self.bind_pattern(node.child_by_field_name("left"), scope)
             }
             "function_definition" | "class_definition" => {
-                self.bind_pattern(node.child_by_field_name("name"), scope)
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.bind_at(name, scope);
+                    let of_scope = (scope, self.text(name));
+                    let starts = self.defined.entry(of_scope).or_default();
+                    starts.push(node.start_byte());
+                }
             }
             // `:=` in a comprehension binds in the function around it.
             "named_expression" => {
@@ -248,6 +306,7 @@ impl<'s> PythonScopes<'s> {
                     let name = self.text(name);
                     self.scopes[MODULE].names.insert(name, true);
                     self.rebound.insert((MODULE, name));
+                    self.assigned.insert((MODULE, name));
                     self.scopes[scope].names.insert(name, false);
                 }
             }
@@ -323,14 +382,21 @@ impl<'s> PythonScopes<'s> {
         self.scopes[scope].names.entry(name).or_insert(true);
     }
 
+    /// Binds in `scope` the name written as `node`.
+    fn bind_at(&mut self, node: Node, scope: usize) {
+        let name = self.text(node);
+        self.bound_at.insert(node.start_byte());
+        self.rebound.insert((scope, name));
+        self.bind(name, scope);
+    }
+
     /// Binds in `scope` the names of a parameter list or assignment target.
     fn bind_pattern(&mut self, pattern: Option<Node>, scope: usize) {
         let Some(pattern) = pattern else { return };
         match pattern.kind() {
             "identifier" => {
-                let name = self.text(pattern);
-                self.rebound.insert((scope, name));
-                self.bind(name, scope);
+                self.bind_at(pattern, scope);
+                self.assigned.insert((scope, self.text(pattern)));
             }
             "default_parameter" | "typed_default_parameter" => {
                 self.bind_pattern(pattern.child_by_field_name("name"), scope)

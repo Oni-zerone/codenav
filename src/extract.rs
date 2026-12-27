@@ -16,6 +16,7 @@ use crate::js_scopes::LocalNames;
 use crate::lang::Lang;
 use crate::members::{Members, add_members};
 use crate::python_scopes::{ImportedName, PythonImport, PythonScopes};
+use crate::python_values::{PythonValue, python_values};
 use crate::rust_names::{RustNames, rust_names};
 
 #[derive(Debug, Clone)]
@@ -113,7 +114,7 @@ pub struct FileFacts {
     pub members: Members,
 }
 
-/// A name or path used as a value, which may be a constant (Rust, Go).
+/// A name or path used as a value, which may be a constant or a function (Rust, Go, Python).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValueUse {
     /// `["limits", "MAX"]`
@@ -123,6 +124,8 @@ pub(crate) struct ValueUse {
     pub line: u32,
     /// Among the arguments of a macro, which are tokens and not surely code.
     pub in_macro: bool,
+    /// It is what a call calls: for a function that is a call, not a use of its value.
+    pub is_called: bool,
 }
 
 impl ValueUse {
@@ -132,8 +135,34 @@ impl ValueUse {
             byte: node.start_byte(),
             line: node.start_position().row as u32 + 1,
             in_macro: false,
+            is_called: false,
         }
     }
+}
+
+/// Whether `node`, with these nodes `around` it (outermost first), is what a call calls:
+/// also as `far::<u8>`, `far[int]` or `(far)`. For Rust and Go.
+pub(crate) fn is_called(node: Node, around: &[Node]) -> bool {
+    let mut called = node;
+    for &parent in around.iter().rev() {
+        let field = match parent.kind() {
+            "call_expression" | "generic_function" => "function",
+            "index_expression" => "operand",
+            "parenthesized_expression" => {
+                called = parent;
+                continue;
+            }
+            _ => return false,
+        };
+        if parent.child_by_field_name(field) != Some(called) {
+            return false;
+        }
+        if parent.kind() == "call_expression" {
+            return true;
+        }
+        called = parent;
+    }
+    false
 }
 
 /// The facts of a file with those only the indexer uses, kept apart because every field
@@ -172,10 +201,15 @@ pub(crate) struct PythonNames {
     pub imports: Vec<PythonImport>,
     /// Where a reference starts with an imported name -> what that stands for.
     pub used: HashMap<usize, ImportedName>,
+    /// The names used as values, which may be functions or classes.
+    pub values: Vec<PythonValue>,
+    /// Where the functions start that set or delete a property.
+    pub accessors: HashSet<usize>,
 }
 
 impl PythonNames {
-    fn new(scopes: PythonScopes, refs: &[Ref], source: &[u8]) -> Self {
+    fn new(tree: &Tree, scopes: PythonScopes, refs: &[Ref], source: &[u8]) -> Self {
+        let (values, accessors) = python_values(tree, source, &scopes);
         let names = scopes.imported_names();
         let mut used = HashMap::new();
         for r in refs {
@@ -191,6 +225,8 @@ impl PythonNames {
         }
         PythonNames {
             used,
+            values,
+            accessors,
             imports: scopes.into_imports(),
         }
     }
@@ -870,7 +906,7 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         }
     }
     let python_names = match python_scopes {
-        Some(scopes) => PythonNames::new(scopes, &facts.refs, source),
+        Some(scopes) => PythonNames::new(&trees[0], scopes, &facts.refs, source),
         None => PythonNames::default(),
     };
     Ok(IndexFacts {

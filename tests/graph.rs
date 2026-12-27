@@ -7015,8 +7015,8 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
         text.trim_end(),
         "name: far\n\
          note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
-         every use (functions passed as values, variables of a Python module, types in Rust macros): \
-         check with grep\n\
+         every use (JS/TS and Swift functions passed as values, variables of a Python module, \
+         types in Rust macros): check with grep\n\
          usages:\n  \
            - in: s/sel.test.ts; kind: string; lines: 2\n\
          symbols:\n  \
@@ -7078,8 +7078,8 @@ fn uses_lists_the_lines_using_each_name() {
          \n\
          s/b.ts::b: no uses found\n\
          s/b.ts:4: export function b(list) {  [definition]\n\
-         note: the graph does not link every use (functions passed as values, variables of \
-         a Python module, types in Rust macros): check with grep\n"
+         note: the graph does not link every use (JS/TS and Swift functions passed as values, \
+         variables of a Python module, types in Rust macros): check with grep\n"
     );
     let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
     assert_eq!(code, Some(0), "{text}");
@@ -7537,8 +7537,8 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
     let repo = TempRepo::new(
         "usages-symbols-unlinked",
         &[(
-            "src/lib.rs",
-            "fn far() {}\npub fn f() -> fn() { far }\n".into(),
+            "far.ts",
+            "function far() {}\nexport function f() { return far; }\n".into(),
         )],
     );
     let (usages, v) = usages_in(&repo.0, json!({ "name": "far" }));
@@ -7548,8 +7548,8 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
         v["note"],
         "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
          no uses found of the symbol called \"far\", but the graph does not link every use \
-         (functions passed as values, variables of a Python module, types in Rust macros): \
-         check with grep"
+         (JS/TS and Swift functions passed as values, variables of a Python module, types in \
+         Rust macros): check with grep"
     );
 }
 
@@ -8423,6 +8423,54 @@ fn uses_of_rust_and_go_constants_are_references() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn a_function_passed_as_a_value_is_referenced() {
+    let repo = indexed(
+        "function-values",
+        &[
+            (
+                "src/lib.rs",
+                "pub fn far(n: u8) -> u8 { n }\npub fn user(xs: &[u8]) -> Vec<u8> {\n    \
+                 far(1);\n    xs.iter().copied().map(far).collect()\n}\n\
+                 pub fn hidden(far: fn()) { drop(far) }\n",
+            ),
+            (
+                "a.go",
+                "package a\n\nfunc Far(n int) int { return n }\n\n\
+                 func User() func(int) int { return Far }\n",
+            ),
+            (
+                "m.py",
+                "def far(n): return n\ndef user(xs): return map(far, xs)\n\
+                 def hidden(far): return far\ndef twice(xs): return far(1), map(far, xs)\n",
+            ),
+        ],
+    );
+    let both = "user (function) via called_by [depth 1]";
+    let affected = affected_by(&repo, "src/lib.rs::far");
+    assert_eq!(affected, [both]);
+    let referenced = |user: &str| [format!("{user} (function) via referenced_by [depth 1]")];
+    assert_eq!(affected_by(&repo, "a.go::Far"), referenced("User"));
+    let mut of_python = referenced("user").to_vec();
+    of_python.insert(0, "twice (function) via called_by [depth 1]".to_string());
+    assert_eq!(affected_by(&repo, "m.py::far"), of_python);
+
+    // A call and a value on one line are one line.
+    let (_, text) = uses_in(&repo.0, &["src/lib.rs::far", "m.py::far"]);
+    assert_eq!(
+        text,
+        "src/lib.rs::far: 2 uses in 1 file\n\
+         src/lib.rs:1: pub fn far(n: u8) -> u8 { n }  [definition]\n\
+         src/lib.rs:3: far(1);\n\
+         src/lib.rs:4: xs.iter().copied().map(far).collect()\n\
+         \n\
+         m.py::far: 2 uses in 1 file\n\
+         m.py:1: def far(n): return n  [definition]\n\
+         m.py:2: def user(xs): return map(far, xs)\n\
+         m.py:4: def twice(xs): return far(1), map(far, xs)\n"
+    );
 }
 
 #[test]

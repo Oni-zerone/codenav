@@ -1,57 +1,142 @@
-//! `references` edges to the constants and statics of Rust, to its enums from the code naming
-//! a variant, and to the package constants and variables of Go. A name counts only where the
-//! language gives it that meaning: a namesake that is not in scope is never a guess.
+//! `references` edges to what is used by its name alone, without a call: the functions of
+//! Rust, Go and Python passed as values, the constants and statics of Rust, its enums from the
+//! code naming a variant, the package constants and variables of Go, the classes of Python. A
+//! name counts only where the language gives it that meaning: a namesake that is not in scope
+//! is never a guess.
+//!
+//! For another language: its own list of values in the facts, read where names are bound, a
+//! variant of `Value` for it, and what that means in `resolve_value`.
 
 use super::rust_paths::Item;
 use super::{Builder, FastSet, MAX_AMBIGUOUS};
 use crate::extract::{RefKind, ValueUse};
-use crate::graph::{Confidence, EdgeKind, SymKind};
+use crate::graph::{Confidence, EdgeKind, Node, SymKind};
 use crate::lang::Lang;
+use crate::python_values::PythonValue;
+
+/// A name used as a value, as the facts of its language give it.
+#[derive(Clone, Copy)]
+enum Value<'a> {
+    /// Rust and Go.
+    Name(&'a ValueUse),
+    Python(&'a PythonValue),
+}
+
+impl<'a> Value<'a> {
+    fn used(self) -> &'a ValueUse {
+        match self {
+            Value::Name(used) => used,
+            Value::Python(value) => &value.used,
+        }
+    }
+}
 
 impl<'a> Builder<'a> {
     pub(super) fn resolve_values(&mut self) {
-        let nodes = self.graph.nodes.iter();
-        let constants: FastSet<String> = nodes
-            .filter(|n| {
-                n.kind == SymKind::Constant && matches!(n.lang, Some(Lang::Rust | Lang::Go))
-            })
-            .map(|n| n.name.clone())
-            .collect();
+        let named = |accept: fn(&Node) -> bool| -> FastSet<String> {
+            let nodes = self.graph.nodes.iter().filter(|n| accept(n));
+            nodes.map(|n| n.name.clone()).collect()
+        };
+        let constants =
+            named(|n| n.kind == SymKind::Constant && matches!(n.lang, Some(Lang::Rust | Lang::Go)));
+        let functions = named(|n| match n.kind {
+            SymKind::Function | SymKind::Method => true,
+            kind => n.lang == Some(Lang::Python) && kind.is_type(),
+        });
         for fi in 0..self.facts.len() {
             let f = self.facts[fi];
-            // Most names are of functions and types: skip them before looking around.
-            let may_be_one = |name: &String| constants.contains(name) || self.is_rust_alias(name);
-            let rust = f.rust_names.values.iter();
-            let rust = rust.filter(|v| {
+            // Most names are of types, libraries and called functions: skip them before
+            // looking around.
+            let may_be_one = |v: &ValueUse, name: &String| {
+                constants.contains(name)
+                    || (!v.is_called && functions.contains(name))
+                    || self.is_rust_alias(name)
+            };
+            let any = |v: &&ValueUse| v.path.iter().any(|name| may_be_one(v, name));
+            let rust = f.rust_names.values.iter().filter(|v| {
                 let last = v.path.last();
-                last.is_some_and(|name| may_be_one(name) || self.is_rust_variant(name))
+                last.is_some_and(|name| may_be_one(v, name) || self.is_rust_variant(name))
             });
-            let go = f.go_names.values.iter();
-            let go = go.filter(|v| v.path.iter().any(may_be_one));
-            let used: Vec<&ValueUse> = rust.chain(go).collect();
-            for value in used {
+            let go = f.go_names.values.iter().chain(&f.go_names.method_values);
+            let values = rust.chain(go.filter(any)).map(Value::Name);
+            // In `far.cache()` the function is used, and not called.
+            let python = f.python_names.values.iter().filter(|v| {
+                let mut path = v.used.path.iter();
+                path.any(|name| functions.contains(name) || self.is_python_alias(name))
+            });
+            let values: Vec<Value> = values.chain(python.map(Value::Python)).collect();
+            for value in values {
                 self.resolve_value(fi, value);
             }
         }
     }
 
-    fn resolve_value(&mut self, fi: usize, value: &'a ValueUse) {
-        let Some(scope) = self.scope_of(fi, value.byte, RefKind::Value) else {
+    fn resolve_value(&mut self, fi: usize, value: Value<'a>) {
+        let used = value.used();
+        let Some(scope) = self.scope_of(fi, used.byte, RefKind::Value) else {
             return;
         };
-        let path: Vec<&'a str> = value.path.iter().map(String::as_str).collect();
-        let (targets, mut confidence) = match self.facts[fi].lang {
-            Lang::Go => self.go_value(fi, &path),
-            _ => {
-                let is_constant = |n: usize| self.graph.nodes[n].kind == SymKind::Constant;
-                let items = self.rust_items(fi, value.byte, scope, &path).into_iter();
-                let found = items.filter_map(|item| match item {
-                    Item::Node(node) => is_constant(node).then_some(node),
-                    Item::Variant(of) => Some(of),
-                });
-                (found.collect(), Confidence::Exact)
+        let (targets, confidence) = match value {
+            Value::Python(value) => self.python_value(fi, scope, value),
+            Value::Name(used) => {
+                let path: Vec<&'a str> = used.path.iter().map(String::as_str).collect();
+                match self.facts[fi].lang {
+                    Lang::Go => self.go_name(fi, used, &path),
+                    _ => (self.rust_value(fi, scope, used, &path), Confidence::Exact),
+                }
             }
         };
+        self.reference(fi, scope, used, targets, confidence);
+    }
+
+    /// Whether a definition of this kind is used by naming it as in `value`: a function only
+    /// when it is not called.
+    fn is_value(kind: SymKind, value: &ValueUse) -> bool {
+        match kind {
+            SymKind::Constant => true,
+            SymKind::Function | SymKind::Method => !value.is_called,
+            _ => false,
+        }
+    }
+
+    fn rust_value(
+        &self,
+        fi: usize,
+        scope: usize,
+        value: &ValueUse,
+        path: &[&'a str],
+    ) -> Vec<usize> {
+        let items = self.rust_items(fi, value.byte, scope, path).into_iter();
+        let found = items.filter_map(|item| match item {
+            Item::Node(n) => Self::is_value(self.graph.nodes[n].kind, value).then_some(n),
+            Item::Variant(of) => Some(of),
+        });
+        found.collect()
+    }
+
+    fn go_name(&self, fi: usize, value: &ValueUse, path: &[&str]) -> (Vec<usize>, Confidence) {
+        let is_local = self.facts[fi].go_names.locals.at(path[0], value.byte);
+        if is_local.is_none() {
+            let found = self.go_value(fi, path, |kind| Self::is_value(kind, value));
+            if !found.0.is_empty() {
+                return found;
+            }
+        }
+        let method = self
+            .go_method_value(fi, path, value.byte)
+            .filter(|_| !value.is_called);
+        method.map_or((Vec::new(), Confidence::Exact), |(n, c)| (vec![n], c))
+    }
+
+    /// Adds the edges from `scope` to the `targets` that `value` may be.
+    fn reference(
+        &mut self,
+        fi: usize,
+        scope: usize,
+        value: &ValueUse,
+        targets: Vec<usize>,
+        mut confidence: Confidence,
+    ) {
         if targets.len() > MAX_AMBIGUOUS {
             return;
         }
@@ -62,8 +147,11 @@ impl<'a> Builder<'a> {
             confidence = Confidence::Ambiguous;
         }
         for target in targets {
-            // An enum naming a variant in its own methods is just containment.
-            if target != scope && self.graph.nodes[scope].parent != Some(target) {
+            // An enum naming a variant in its own methods is just containment, a function
+            // naming itself no use by others.
+            let is_own_type = self.graph.nodes[target].kind.is_type()
+                && self.graph.nodes[scope].parent == Some(target);
+            if target != scope && !is_own_type {
                 let owner = self.owner_confidence.get(&target).copied();
                 let confidence = confidence.min(owner.unwrap_or(Confidence::Exact));
                 let kind = EdgeKind::References;
@@ -131,6 +219,245 @@ mod tests {
                 "src/user.rs::path references src/limits.rs::MAX exact",
                 "src/user.rs::whole references src/limits.rs::MAX exact",
             ]
+        );
+    }
+
+    #[test]
+    fn rust_functions_passed_as_values_are_referenced() {
+        assert_eq!(
+            references(
+                "values-rust-functions",
+                &[
+                    (
+                        "src/lib.rs",
+                        "pub mod m;\nmod other;\nuse m::{far, far as f, S};\nfn near() {}\n\
+                         pub fn passed(xs: X) { xs.map(far); }\npub fn generic(xs: X) { xs.map(far::<u8>); }\n\
+                         pub fn returned() -> fn() { near }\npub fn alias(xs: X) { xs.map(f); }\n\
+                         pub fn path(xs: X) { xs.map(m::far); }\npub fn method(xs: X) { xs.map(S::get); }\n\
+                         pub fn tr(xs: X) { xs.map(m::T::act); }\n\
+                         pub fn short(near: u8) { let far = far; H { far, near }; }\n\
+                         pub fn field() { H { near }; H { near: 1 }; h.near; }\n\
+                         pub fn inner(xs: X) { fn own() {} xs.map(own); }\n\
+                         pub fn tokens(xs: X) { vec![xs.map(near), m::far]; }\n\
+                         static TABLE: [fn(); 1] = [near];\n\
+                         pub fn called() { far(1); (far)(1); far::<u8>(1); S::get(s); near! {} }\n\
+                         pub fn hidden(far: u8, xs: X) { far; xs.map(|near| near); let f = 1; f; m!(far); }\n\
+                         pub fn again() { again; }\n",
+                    ),
+                    (
+                        "src/m.rs",
+                        "pub fn far() {}\npub struct S;\nimpl S {\n    pub fn get(&self) {}\n    fn all(xs: X) { xs.map(Self::get); }\n}\n\
+                         pub trait T { fn act(&self); }\n",
+                    ),
+                    // Not in scope: a namesake elsewhere, or a method without its type.
+                    (
+                        "src/other.rs",
+                        "pub fn f(xs: X) { xs.map(far); xs.map(get); far; }\n"
+                    ),
+                ]
+            ),
+            [
+                "src/lib.rs::TABLE references src/lib.rs::near exact",
+                "src/lib.rs::alias references src/m.rs::far exact",
+                "src/lib.rs::field references src/lib.rs::near exact",
+                "src/lib.rs::generic references src/m.rs::far exact",
+                "src/lib.rs::inner references src/lib.rs::inner::own exact",
+                "src/lib.rs::method references src/m.rs::S::get exact",
+                "src/lib.rs::passed references src/m.rs::far exact",
+                "src/lib.rs::path references src/m.rs::far exact",
+                "src/lib.rs::returned references src/lib.rs::near exact",
+                "src/lib.rs::short references src/m.rs::far exact",
+                "src/lib.rs::tokens references src/lib.rs::near inferred",
+                "src/lib.rs::tokens references src/m.rs::far inferred",
+                "src/lib.rs::tr references src/m.rs::T::act exact",
+                "src/m.rs::S::all references src/m.rs::S::get exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_functions_passed_as_values_are_referenced() {
+        assert_eq!(
+            references(
+                "values-go-functions",
+                &[
+                    ("go.mod", "module app\n"),
+                    (
+                        "a.go",
+                        "package a\n\nfunc Far() {}\n\ntype S struct{ E; Field func() }\n\ntype E struct{}\n\n\
+                         func (s *S) Do() {}\n\nfunc (e E) Deep() {}\n\ntype I interface{ Do() }\n",
+                    ),
+                    (
+                        "user.go",
+                        "package a\n\nimport \"app/m\"\nimport n \"app/m\"\n\n\
+                         func Returned() func() { return Far }\nfunc Passed() { use(Far, m.Get) }\n\
+                         func Alias() { use(n.Get) }\nfunc Table() T { return T{\"a\": Far, Far: 1, \"b\": {Far: 1}} }\n\
+                         func Keys() M { return map[string]F{\"a\": Far} }\n\
+                         func (s *S) Own() { use(s.Do, s.Deep, s.Field) }\n\
+                         func Local() { s := &S{}; use(s.Do); (*s).Do() }\nfunc Expression() { use((*S).Do, E.Deep) }\n\
+                         func Called(s S) { Far(); (Far)(); m.Get(); s.Do(); New().Do(); go s.Deep() }\n\
+                         func Hidden(Far int, m T, s I) { use(Far, m.Get, s.Do); s.Do = nil }\n\
+                         func Unknown() { s := some(); use(s.Do, x.Do) }\n",
+                    ),
+                    ("m/m.go", "package m\n\nfunc Get() {}\n"),
+                    ("other/o.go", "package other\n\nfunc F() { use(Far, Get, m.Get) }\n"),
+                ]
+            )
+            .into_iter()
+            // The types that the code names.
+            .filter(|edge| !["S", "E", "I"].iter().any(|t| edge.contains(&format!("a.go::{t} "))))
+            .collect::<Vec<_>>(),
+            [
+                "user.go::Alias references m/m.go::Get exact",
+                "user.go::Expression references a.go::E::Deep exact",
+                "user.go::Expression references a.go::S::Do exact",
+                "user.go::Keys references a.go::Far exact",
+                "user.go::Local references a.go::S::Do exact",
+                "user.go::Passed references a.go::Far exact",
+                "user.go::Passed references m/m.go::Get exact",
+                "user.go::Returned references a.go::Far exact",
+                "user.go::S::Own references a.go::E::Deep exact",
+                "user.go::S::Own references a.go::S::Do exact",
+                "user.go::Table references a.go::Far exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_functions_passed_as_values_are_referenced() {
+        assert_eq!(
+            references(
+                "values-python",
+                &[
+                    (
+                        "a.py",
+                        "from pkg import far, C\nfrom pkg.m import near as n\nimport pkg.m\nimport pkg.m as m\n\n\
+                         def own(): pass\n\ndef passed(xs): return map(far, xs)\ndef returned(): return own\n\
+                         def alias(xs): return map(n, xs)\ndef module(xs): return map(m.near, xs)\n\
+                         def dotted(xs): return map(pkg.m.near, xs)\ndef keyword(xs): return sorted(xs, key=own)\n\
+                         def default(f=own): pass\ndef method(xs): return map(C.act, xs)\n\
+                         def cached(): own.cache_clear()\n\
+                         def called(): own(); far(own=1); m.near(); C.act(1)\n\
+                         def hidden(own, xs): far = xs; use(own, far); return [n for n in xs]\n\
+                         def deco(f):\n    def inner(): pass\n    return inner\n\n\
+                         @own\ndef decorated(): pass\n\ndef again(): return again\n",
+                    ),
+                    ("pkg/__init__.py", "from .m import far\nfrom .c import C\n"),
+                    (
+                        "pkg/m.py",
+                        "def far(): pass\ndef near(): pass\nTABLE = {'a': near}\n"
+                    ),
+                    (
+                        "pkg/c.py",
+                        "class B:\n    def up(self): pass\n    def tick(self): pass\n\n\
+                         class C(B):\n    tick = None\n    def act(self): pass\n    do = act\n\
+                         \u{20}   def user(self): return Timer(self.act, self.up, self.tick, self.other)\n\
+                         \u{20}   def called(self): self.act()\n    def write(self): self.act = 1\n\
+                         \u{20}   def of_class(self): return C\n\ndef same(x): return isinstance(x, C)\n",
+                    ),
+                    // Not in scope.
+                    ("z.py", "def f(xs): return map(far, xs), own, near, x.act\n"),
+                    ("again.py", "def far(): pass\nfar = wrap(far)\n"),
+                    ("star.py", "from pkg.m import *\n\ndef f(): return near\n"),
+                ]
+            ),
+            [
+                "a.py references a.py::own exact",
+                "a.py::alias references pkg/m.py::near exact",
+                "a.py::cached references a.py::own exact",
+                "a.py::deco references a.py::deco::inner exact",
+                "a.py::default references a.py::own exact",
+                "a.py::dotted references pkg/m.py::near exact",
+                "a.py::keyword references a.py::own exact",
+                "a.py::method references pkg/c.py::C::act exact",
+                "a.py::module references pkg/m.py::near exact",
+                "a.py::passed references pkg/m.py::far exact",
+                "a.py::returned references a.py::own exact",
+                "again.py references again.py::far inferred",
+                "pkg/c.py::C references pkg/c.py::C::act exact",
+                "pkg/c.py::C::user references pkg/c.py::B::up inferred",
+                "pkg/c.py::C::user references pkg/c.py::C::act exact",
+                "pkg/c.py::same references pkg/c.py::C exact",
+                "pkg/m.py references pkg/m.py::near exact",
+                "star.py::f references pkg/m.py::near exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn reading_a_python_property_is_a_use_of_what_gets_it() {
+        let source = "class A:\n    @property\n    def far(self): return 1\n\
+                      \u{20}   @far.setter\n    def far(self, v): pass\n\
+                      \u{20}   @far.deleter\n    def far(self): pass\n\
+                      \u{20}   def user(self): return self.far\n    def set(self): self.far = 1\n\n\
+                      class B(A):\n    @A.far.setter\n    def far(self, v): pass\n\
+                      \u{20}   def user(self): return self.far\n";
+        assert_eq!(
+            references("values-python-property", &[("a.py", source)]),
+            [
+                "a.py::A::user references a.py::A::far exact",
+                "a.py::B::user references a.py::A::far inferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_python_module_called_like_a_library_is_not_the_library() {
+        let files = [
+            ("app/__init__.py", ""),
+            ("app/utils/__init__.py", ""),
+            ("app/utils/logging.py", "def get(): pass\n"),
+            (
+                "app/a.py",
+                "from logging import get\n\ndef f(): return get\n",
+            ),
+            (
+                "app/b.py",
+                "from app.utils.logging import get\n\ndef f(): return get\n",
+            ),
+            ("src/lib/__init__.py", "def far(): pass\n"),
+            (
+                "src/main.py",
+                "from lib import far\n\ndef f(): return far\n",
+            ),
+        ];
+        assert_eq!(
+            references("values-python-library", &files),
+            [
+                "app/b.py::f references app/utils/logging.py::get exact",
+                "src/main.py::f references src/lib/__init__.py::far exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_update_moves_the_references_to_functions() {
+        let files = [
+            (
+                "src/lib.rs",
+                "mod m;\nuse m::*;\npub fn f(xs: X) { xs.map(far); }\n",
+            ),
+            ("src/m.rs", "pub fn far() {}\n"),
+            ("a.go", "package a\n\nfunc F() func() { return Far }\n"),
+            ("b.go", "package a\n\nfunc Far() {}\n"),
+            ("m.py", "from n import far\n\ndef f(): return far\n"),
+            ("n.py", "def far(): pass\n"),
+        ];
+        let updates = [
+            ("src/m.rs", "fn far() {}\n"),
+            ("b.go", "package b\n\nfunc Far() {}\n"),
+            ("n.py", "far = 1\n"),
+        ];
+        let go = "a.go::F references b.go::Far exact".to_string();
+        let python = "m.py::f references n.py::far exact".to_string();
+        assert_eq!(
+            incremental_edges(
+                "values-functions-incremental",
+                &files,
+                &updates,
+                EdgeKind::References
+            ),
+            [vec![go, python.clone()], vec![python], vec![]]
         );
     }
 
