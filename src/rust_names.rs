@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::{Ref, ValueUse};
+use crate::extract::{Ref, ValueUse, is_called};
 use crate::js_scopes::LocalNames;
 use crate::rust_macros::{MacroUses, read_arguments};
 
@@ -20,8 +20,8 @@ pub(crate) struct RustNames {
     pub path_tails: HashSet<usize>,
     /// Where each enum starts -> its variants.
     pub variants: HashMap<usize, Vec<String>>,
-    /// The names and paths used as values, which may be constants or variants of an enum;
-    /// not those of variables.
+    /// The names and paths used as values, which may be constants, functions or variants of
+    /// an enum; not those of variables.
     pub values: Vec<ValueUse>,
     /// The calls in the arguments of macros.
     pub macro_calls: Vec<Ref>,
@@ -103,8 +103,9 @@ struct Reader<'t, 's> {
     /// The nodes around the one being read, outermost first.
     around: Vec<Node<'t>>,
     names: RustNames,
-    /// The names and paths used as values outside macros, also those of variables.
-    values: Vec<Node<'t>>,
+    /// The names and paths used as values outside macros, also those of variables, and
+    /// whether each is called.
+    values: Vec<(Node<'t>, bool)>,
     /// The names bound below the top level, and where.
     locals: Vec<(String, Range<usize>)>,
     /// Where the names bound by a pattern are.
@@ -122,12 +123,15 @@ impl<'t> Reader<'t, '_> {
             |name: &str, byte: usize| bound.contains(&byte) || locals.bound_at(name, byte);
         // Most are variables: only the others get a path.
         let source = self.source;
-        self.values.retain(|&node| {
+        self.values.retain(|&(node, _)| {
             let is_name = matches!(node.kind(), "identifier" | "type_identifier");
             !is_name || !is_bound(node.utf8_text(source).unwrap_or(""), node.start_byte())
         });
         let values = self.values.into_iter();
-        let values = values.filter_map(|n| Some(ValueUse::new(path_of(n, source)?, n)));
+        let values = values.filter_map(|(n, is_called)| {
+            let value = ValueUse::new(path_of(n, source)?, n);
+            Some(ValueUse { is_called, ..value })
+        });
         self.names.values.extend(values);
         self.names.values.retain(|v| {
             // A variable does not hide a module: `limits::MAX` is not of a `limits` around.
@@ -141,7 +145,7 @@ impl<'t> Reader<'t, '_> {
     /// Reads `node`; whether to read what is inside it.
     fn enter(&mut self, node: Node<'t>) -> bool {
         if self.is_value(node) {
-            self.values.push(node);
+            self.values.push((node, is_called(node, &self.around)));
         }
         match node.kind() {
             "use_declaration" | "extern_crate_declaration" => {
@@ -201,7 +205,8 @@ impl<'t> Reader<'t, '_> {
         true
     }
 
-    /// Whether `node` is a whole name or path that may be a constant or a variant.
+    /// Whether `node` is a whole name or path that may be a constant, a function or a
+    /// variant.
     fn is_value(&self, node: Node) -> bool {
         let Some(parent) = self.parent() else {
             return false;
@@ -571,9 +576,13 @@ mod tests {
                 vec!["a", "K::A", "K::B", "K::C", "K::D"],
             ),
             ("const A: u8 = b::B; static C: u8 = A;", vec!["b::B", "A"]),
+            (
+                "fn f(xs: X) { xs.map(far).map(S::far).map(far::<u8>); far::<u8>(1) }",
+                vec!["far", "S::far", "far", "far"],
+            ),
             // Not values: declared names, labels, macros, attributes, imports, other paths.
             (
-                "#[a(MAX)]\nmod m;\nuse b::MAX;\nfn f() { 'l: loop { break 'l } m!(max); }",
+                "#[a(MAX)]\nmod m;\nuse b::MAX;\nfn f() { 'l: loop { break 'l } m!(); }",
                 vec![],
             ),
             ("fn f<const N: usize>() { N } enum E { A }", vec![]),

@@ -104,19 +104,25 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// The constants and variables that the Go value `path` in file `fi` means.
-    pub(super) fn go_value(&self, fi: usize, path: &[&str]) -> (Vec<usize>, Confidence) {
-        let is_constant = |&n: &usize| self.graph.nodes[n].kind == SymKind::Constant;
-        let constants = |package, name| -> Vec<usize> {
-            let members = self.go_members(package, name).into_iter();
-            members.filter(is_constant).collect()
+    /// The definitions that `accept` takes among those the Go name `path` in file `fi` means:
+    /// constants, variables and functions of a package.
+    pub(super) fn go_value(
+        &self,
+        fi: usize,
+        path: &[&str],
+        accept: impl Fn(SymKind) -> bool,
+    ) -> (Vec<usize>, Confidence) {
+        let accepted = |package, name| -> Vec<usize> {
+            let mut members = self.go_members(package, name);
+            members.retain(|&n| accept(self.graph.nodes[n].kind));
+            members
         };
         if let [package, name] = path
             && let Some((package, confidence)) = self.go_package_named(fi, package)
         {
-            return (constants(package, name), confidence);
+            return (accepted(package, name), confidence);
         }
-        let own = constants(self.go_package_of(fi), path[0]);
+        let own = accepted(self.go_package_of(fi), path[0]);
         if !own.is_empty() {
             // One per system, each in a file of its own: here it is that of this file.
             let file = self.file_nodes[fi];
@@ -127,7 +133,7 @@ impl<'a> Builder<'a> {
         let mut dotted = imports.filter(|i| i.name.as_deref() == Some("."));
         let found = dotted.find_map(|import| {
             let (package, confidence) = self.go_import(&import.path)?;
-            let found = constants(package, path[0]);
+            let found = accepted(package, path[0]);
             (!found.is_empty()).then_some((found, confidence))
         });
         found.unwrap_or((Vec::new(), Confidence::Exact))

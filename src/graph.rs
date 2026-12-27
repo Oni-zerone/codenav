@@ -75,6 +75,8 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    names imported with an alias are followed in Rust and Python too;
 ///    uses of the constants of Rust and Go, whose package variables have a node;
 ///    the variants of a Rust enum are uses of it;
+///    the functions of Rust, Go, Python and JS/TS passed as values are uses of them, and so
+///    are the classes of the last two;
 ///    calls, constants and variants in the arguments of Rust macros are linked, as `inferred`;
 ///    the result type of a Go function tells whose method is called on it;
 ///    a local name of a JS/TS file is not the import called so; a method destructured from

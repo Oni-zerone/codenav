@@ -1,5 +1,5 @@
 //! What a Go file calls things: its package, its imports, the names bound in its functions,
-//! the names used as values, which may be constants or variables of a package, and the types
+//! the names used as values, which may be functions, constants or variables of a package, and the types
 //! it writes down, which tell whose method `New().Add(1)` calls.
 
 use std::collections::{HashMap, HashSet};
@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::ValueUse;
+use crate::extract::{ValueUse, is_called};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GoNames {
@@ -16,6 +16,8 @@ pub(crate) struct GoNames {
     pub imports: Vec<GoImport>,
     /// `Limit`, or `limits.Max` where `limits` may be a package; not those of variables.
     pub values: Vec<ValueUse>,
+    /// `s.Far`, not called, where something is known of the variable `s`.
+    pub method_values: Vec<ValueUse>,
     pub locals: GoLocals,
     /// Where each function with one result starts -> its type.
     pub results: HashMap<usize, GoType>,
@@ -116,6 +118,18 @@ impl GoNames {
     }
 }
 
+/// The name before the field of a selector: `s` in `s.Far` and `(*s).Far`.
+fn pointed(operand: Node) -> Option<Node> {
+    match operand.kind() {
+        "identifier" => Some(operand),
+        "parenthesized_expression" => pointed(operand.named_child(0)?),
+        "unary_expression" if operand.child(0)?.kind() == "*" => {
+            pointed(operand.child_by_field_name("operand")?)
+        }
+        _ => None,
+    }
+}
+
 struct Reader<'t, 's> {
     source: &'s [u8],
     /// The nodes around the one being read, outermost first.
@@ -128,9 +142,16 @@ struct Reader<'t, 's> {
 impl<'t> Reader<'t, '_> {
     fn finish(mut self) -> GoNames {
         let (bound, locals) = (&self.bound, &self.names.locals);
-        let is_local =
-            |v: &ValueUse| bound.contains(&v.byte) || locals.at(&v.path[0], v.byte).is_some();
-        self.names.values.retain(|v| !is_local(v));
+        let mut method_values = Vec::new();
+        self.names.values.retain(|v| {
+            let is_bound = bound.contains(&v.byte);
+            let local = locals.at(&v.path[0], v.byte);
+            if v.path.len() > 1 && !is_bound && !v.is_called && local.flatten().is_some() {
+                method_values.push(v.clone());
+            }
+            !is_bound && local.is_none()
+        });
+        self.names.method_values = method_values;
         self.names
     }
 
@@ -221,22 +242,25 @@ impl<'t> Reader<'t, '_> {
                 self.bind_fields(node, "alias", start..node.end_byte(), None);
             }
             "identifier" if self.is_value(node) && self.text(node) != "_" => {
-                let path = vec![self.text(node)];
-                self.names.values.push(ValueUse::new(path, node));
+                self.add_value(vec![self.text(node)], node);
             }
             "selector_expression" => {
                 let operand = node.child_by_field_name("operand");
                 let field = node.child_by_field_name("field");
-                if let (Some(operand), Some(field)) = (operand, field)
-                    && operand.kind() == "identifier"
-                {
-                    let path = vec![self.text(operand), self.text(field)];
-                    self.names.values.push(ValueUse::new(path, node));
+                if let (Some(operand), Some(field)) = (operand.and_then(pointed), field) {
+                    self.add_value(vec![self.text(operand), self.text(field)], node);
                 }
             }
             _ => {}
         }
         true
+    }
+
+    /// Adds the use of `path`, written as `node`.
+    fn add_value(&mut self, path: Vec<String>, node: Node) {
+        let is_called = is_called(node, &self.around);
+        let value = ValueUse::new(path, node);
+        self.names.values.push(ValueUse { is_called, ..value });
     }
 
     /// The type written as `node`; `None` when it has no name, as a slice or a function.

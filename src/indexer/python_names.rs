@@ -2,9 +2,10 @@
 //! import it from another one (`from .impl import far` in an `__init__.py`).
 
 use super::{Builder, FastMap, FastSet, join, parent_dir};
-use crate::graph::SymKind;
+use crate::graph::{Confidence, SymKind};
 use crate::lang::Lang;
 use crate::python_scopes::{Imported, PythonImport};
+use crate::python_values::{PythonRoot, PythonValue};
 
 #[derive(Default)]
 pub(super) struct PythonModules<'a> {
@@ -128,6 +129,85 @@ impl<'a> Builder<'a> {
         found
     }
 
+    /// The functions, methods and classes that `value`, in `scope` of file `fi`, may be, and
+    /// how sure that is. None for what it calls; in `far.cache` it is `far`.
+    pub(super) fn python_value(
+        &self,
+        fi: usize,
+        scope: usize,
+        value: &'a PythonValue,
+    ) -> (Vec<usize>, Confidence) {
+        let mut confidence = match value.is_sure {
+            true => Confidence::Exact,
+            false => Confidence::Inferred,
+        };
+        let mut path = value.used.path.iter().map(String::as_str);
+        let Some(root) = path.next() else {
+            return (Vec::new(), confidence);
+        };
+        let mut found: Vec<usize> = match &value.root {
+            PythonRoot::Instance => {
+                let method = path.next().unwrap_or("");
+                let (methods, known) = self.python_method_of_self(scope, method);
+                confidence = confidence.min(known);
+                methods
+            }
+            PythonRoot::Defined(starts) => {
+                let defs = &self.facts[fi].defs;
+                let at = |start| defs.binary_search_by_key(start, |d| d.start_byte).ok();
+                let defined = starts.iter().filter_map(at);
+                defined.map(|di| self.def_nodes[fi][di]).collect()
+            }
+            PythonRoot::Imported(imports) => {
+                let imports = imports
+                    .iter()
+                    .map(|&i| &self.facts[fi].python_names.imports[i]);
+                let ours = imports.filter(|i| self.is_python_module_ours(fi, &i.module));
+                ours.flat_map(|i| self.python_import(fi, i)).collect()
+            }
+            PythonRoot::Module => self.python_member(self.file_nodes[fi], root),
+        };
+        let kind = |n: usize| self.graph.nodes[n].kind;
+        let is_function = |n: usize| matches!(kind(n), SymKind::Function | SymKind::Method);
+        let mut is_whole = true;
+        for name in path {
+            if found.iter().any(|&n| is_function(n)) {
+                is_whole = false;
+                break;
+            }
+            let members = found.iter();
+            found = members
+                .flat_map(|&n| self.python_attribute_of(n, name))
+                .collect();
+        }
+        let is_called = is_whole && value.used.is_called;
+        found.retain(|&n| !is_called && (is_function(n) || (is_whole && kind(n).is_type())));
+        found.sort_unstable();
+        found.dedup();
+        (found, confidence)
+    }
+
+    /// Whether the module `path`, as imported by file `fi`, can be the file of the repository
+    /// that `python_module` finds for it: `logging` is not `pkg/utils/logging.py`, which is
+    /// `pkg.utils.logging` for whoever imports it.
+    fn is_python_module_ours(&self, fi: usize, path: &str) -> bool {
+        // A directory without an `__init__.py` is not a file.
+        let Some(module) = self.python_module(fi, path) else {
+            return true;
+        };
+        let file = &self.graph.nodes[module].file;
+        let mut root = parent_dir(file);
+        if self.graph.nodes[module].name == "__init__.py" {
+            root = parent_dir(&root);
+        }
+        for _ in path.matches('.') {
+            root = parent_dir(&root);
+        }
+        path.starts_with('.')
+            || root.is_empty()
+            || !self.file_by_path.contains_key(&join(&root, "__init__.py"))
+    }
+
     /// The members called `name` of `owner`, a module or a class.
     pub(super) fn python_member_of(&self, owner: usize, name: &'a str) -> Vec<usize> {
         let kind = self.graph.nodes[owner].kind;
@@ -138,5 +218,17 @@ impl<'a> Builder<'a> {
         named
             .filter(|&n| kind.is_type() && self.graph.nodes[n].parent == Some(owner))
             .collect()
+    }
+
+    /// `python_member_of` for reading `name`: of a property, only what gets it.
+    pub(super) fn python_attribute_of(&self, owner: usize, name: &'a str) -> Vec<usize> {
+        let mut members = self.python_member_of(owner, name);
+        members.retain(|n| {
+            let file = self.file_nodes.binary_search(&self.node_file[*n]);
+            let accessors = file.map(|fi| &self.facts[fi].python_names.accessors);
+            let start = self.def_ranges.get(n).map(|&(start, _)| start);
+            !accessors.is_ok_and(|a| start.is_some_and(|start| a.contains(&start)))
+        });
+        members
     }
 }

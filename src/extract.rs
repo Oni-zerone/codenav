@@ -13,9 +13,11 @@ use crate::go_names::GoNames;
 use crate::graph::SymKind;
 use crate::js_modules::{JsModule, split_at_exports};
 use crate::js_scopes::LocalNames;
+use crate::js_values::{JsValue, NamesOfFile, js_values};
 use crate::lang::Lang;
 use crate::members::{Members, add_members};
 use crate::python_scopes::{ImportedName, PythonImport, PythonScopes};
+use crate::python_values::{PythonValue, python_values};
 use crate::rust_names::{RustNames, rust_names};
 
 #[derive(Debug, Clone)]
@@ -113,7 +115,7 @@ pub struct FileFacts {
     pub members: Members,
 }
 
-/// A name or path used as a value, which may be a constant (Rust, Go).
+/// A name or path used as a value, which may be a constant or a function (Rust, Go, Python).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValueUse {
     /// `["limits", "MAX"]`
@@ -123,6 +125,8 @@ pub(crate) struct ValueUse {
     pub line: u32,
     /// Among the arguments of a macro, which are tokens and not surely code.
     pub in_macro: bool,
+    /// It is what a call calls: for a function that is a call, not a use of its value.
+    pub is_called: bool,
 }
 
 impl ValueUse {
@@ -132,8 +136,34 @@ impl ValueUse {
             byte: node.start_byte(),
             line: node.start_position().row as u32 + 1,
             in_macro: false,
+            is_called: false,
         }
     }
+}
+
+/// Whether `node`, with these nodes `around` it (outermost first), is what a call calls:
+/// also as `far::<u8>`, `far[int]` or `(far)`. For Rust and Go.
+pub(crate) fn is_called(node: Node, around: &[Node]) -> bool {
+    let mut called = node;
+    for &parent in around.iter().rev() {
+        let field = match parent.kind() {
+            "call_expression" | "generic_function" => "function",
+            "index_expression" => "operand",
+            "parenthesized_expression" => {
+                called = parent;
+                continue;
+            }
+            _ => return false,
+        };
+        if parent.child_by_field_name(field) != Some(called) {
+            return false;
+        }
+        if parent.kind() == "call_expression" {
+            return true;
+        }
+        called = parent;
+    }
+    false
 }
 
 /// The facts of a file with those only the indexer uses, kept apart because every field
@@ -143,6 +173,14 @@ pub(crate) struct IndexFacts {
     /// JS/TS: what the file imports and exports, by name.
     pub js_module: JsModule,
     pub rust_names: RustNames,
+    /// JS/TS: the names used as values, which may be functions or classes.
+    pub js_values: Vec<JsValue>,
+    /// JS/TS: where the definitions start that a function or a block around hides from the
+    /// rest of the file. In a callback without a name (`describe(() => { … })`) they have the
+    /// file as parent, as those of the top level.
+    pub inner_defs: HashSet<usize>,
+    /// Whether the file has a syntax error.
+    pub has_errors: bool,
     pub python_names: PythonNames,
     pub go_names: GoNames,
     /// Rust: where the macro calls (`name!(…)`) among `refs` start.
@@ -172,10 +210,15 @@ pub(crate) struct PythonNames {
     pub imports: Vec<PythonImport>,
     /// Where a reference starts with an imported name -> what that stands for.
     pub used: HashMap<usize, ImportedName>,
+    /// The names used as values, which may be functions or classes.
+    pub values: Vec<PythonValue>,
+    /// Where the functions start that set or delete a property.
+    pub accessors: HashSet<usize>,
 }
 
 impl PythonNames {
-    fn new(scopes: PythonScopes, refs: &[Ref], source: &[u8]) -> Self {
+    fn new(tree: &Tree, scopes: PythonScopes, refs: &[Ref], source: &[u8]) -> Self {
+        let (values, accessors) = python_values(tree, source, &scopes);
         let names = scopes.imported_names();
         let mut used = HashMap::new();
         for r in refs {
@@ -191,6 +234,8 @@ impl PythonNames {
         }
         PythonNames {
             used,
+            values,
+            accessors,
             imports: scopes.into_imports(),
         }
     }
@@ -648,6 +693,10 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     let mut export_names: HashSet<String> = HashSet::new();
     let mut local_patterns: Vec<(Node, Node)> = Vec::new();
     let mut value_refs: Vec<Ref> = Vec::new();
+    // JS/TS: the names of classes and enums, each with the root of its tree.
+    let mut class_names: Vec<(Node, Node)> = Vec::new();
+    // Each with its parent.
+    let mut value_names: Vec<(Node, Node)> = Vec::new();
 
     let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
 
@@ -734,10 +783,14 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
                 facts.import_bindings.push((text(*n), text(*from)));
             } else if let Some(node) = caps.get("binding.pattern") {
                 local_patterns.push((tree.root_node(), *node));
+            } else if let Some(node) = caps.get("binding.class") {
+                class_names.push((tree.root_node(), *node));
             } else if let Some(node) = caps.get("valueref") {
-                if is_only_a_name(*node) {
+                // Looked for once: it is slow (`Node::parent` goes down from the root).
+                let Some(parent) = node.parent().filter(|p| !is_only_a_name(*node, *p)) else {
                     continue;
-                }
+                };
+                value_names.push((*node, parent));
                 value_refs.push(Ref {
                     kind: RefKind::Value,
                     name: text(*node),
@@ -869,14 +922,34 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
             js_module.add_statements(tree, source);
         }
     }
+    let classes = LocalNames::of_classes(&class_names, source);
+    let mut known: HashSet<&str> = facts.defs.iter().map(|d| d.name.as_str()).collect();
+    let imports = js_module.imports.iter().chain(&js_module.required);
+    known.extend(imports.map(|i| i.local.as_str()));
+    let names_of_file = NamesOfFile {
+        known,
+        locals: &locals,
+        classes: &classes,
+    };
+    let js_values = js_values(&value_names, &names_of_file, source);
+    let mut inner_defs = HashSet::new();
+    if lang.family() == Lang::JavaScript.family() {
+        let is_inner = |d: &&Def| {
+            locals.bound_at(&d.name, d.start_byte) || classes.bound_at(&d.name, d.start_byte)
+        };
+        inner_defs.extend(facts.defs.iter().filter(is_inner).map(|d| d.start_byte));
+    }
     let python_names = match python_scopes {
-        Some(scopes) => PythonNames::new(scopes, &facts.refs, source),
+        Some(scopes) => PythonNames::new(&trees[0], scopes, &facts.refs, source),
         None => PythonNames::default(),
     };
     Ok(IndexFacts {
         file: facts,
         js_module,
         rust_names: names,
+        js_values,
+        inner_defs,
+        has_errors: trees.iter().any(|t| t.root_node().has_error()),
         python_names,
         go_names,
         macro_calls,
@@ -898,8 +971,8 @@ pub(crate) const FUNCTION_KINDS: &[&str] = &[
 
 /// Identifiers in import/export clauses name bindings, not uses of a value; those in
 /// `[limit: number, ...rest: T[]]` and `{ [key: string]: T }` are only for the reader.
-fn is_only_a_name(node: Node) -> bool {
-    node.parent().is_some_and(|p| match p.kind() {
+fn is_only_a_name(node: Node, parent: Node) -> bool {
+    match parent.kind() {
         "import_specifier"
         | "import_clause"
         | "import_require_clause"
@@ -908,11 +981,11 @@ fn is_only_a_name(node: Node) -> bool {
         // `export default name`
         | "export_statement" => true,
         "index_signature" | "required_parameter" | "optional_parameter" => {
-            p.child_by_field_name("name") == Some(node)
+            parent.child_by_field_name("name") == Some(node)
         }
-        "rest_pattern" => is_only_a_name(p),
+        "rest_pattern" => parent.parent().is_some_and(|p| is_only_a_name(parent, p)),
         _ => false,
-    })
+    }
 }
 
 /// `export function f`, `export class C`, `export const x = …`, `export default …`.

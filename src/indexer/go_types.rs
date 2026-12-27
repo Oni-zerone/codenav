@@ -32,6 +32,25 @@ impl Builder<'_> {
         }
     }
 
+    /// The method that `path` is in the Go file `fi`: `s.Far` of a variable whose type is
+    /// known, or `T.Far` of a type of its package.
+    pub(super) fn go_method_value(&self, fi: usize, path: &[&str], byte: usize) -> Option<Known> {
+        let &[root, name] = path else { return None };
+        let (owner, confidence) = match self.facts[fi].go_names.locals.at(root, byte) {
+            Some(variable) => self.go_type_of(fi, variable?, MAX_STEPS)?,
+            None => {
+                let types = self.go_members(self.go_package_of(fi), root).into_iter();
+                let mut types = types.filter(|&n| self.graph.nodes[n].kind.is_type());
+                let owner = types.next().filter(|_| types.next().is_none())?;
+                (owner, Confidence::Exact)
+            }
+        };
+        match self.go_selected(fi, owner, name)? {
+            Selected::Method((method, found)) => Some((method, confidence.min(found))),
+            Selected::Field => None,
+        }
+    }
+
     /// The type of `value`, an expression in file `fi`.
     fn go_type_of(&self, fi: usize, value: &GoExpr, steps: usize) -> Option<Known> {
         let steps = steps.checked_sub(1)?;

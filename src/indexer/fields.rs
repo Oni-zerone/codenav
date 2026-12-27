@@ -118,10 +118,14 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// Adds the `reads` and `writes` edges. After `resolve_refs`: inherited fields are found
-    /// through the `inherits` edges.
-    pub(super) fn resolve_field_uses(&mut self) {
+    /// Reads the `inherits` edges, through which inherited fields and methods are found.
+    /// After `resolve_refs`, which adds them.
+    pub(super) fn find_supertypes(&mut self) {
         self.fields.supertypes = self.supertypes();
+    }
+
+    /// Adds the `reads` and `writes` edges. After `find_supertypes`.
+    pub(super) fn resolve_field_uses(&mut self) {
         let facts = self.facts;
         for (fi, f) in facts.iter().enumerate() {
             self.mark_imported_files(fi, true);
@@ -342,6 +346,72 @@ impl<'a> Builder<'a> {
         NO_TARGET
     }
 
+    /// The method `name` of `self` in the code of `scope`: that of the class around, else of
+    /// the nearest it inherits from. None when the name is that of an attribute there.
+    pub(super) fn python_method_of_self(&self, scope: usize, name: &'a str) -> Targets {
+        let Some((class, conf)) = self.type_around(scope) else {
+            return NO_TARGET;
+        };
+        let methods = |class: usize| self.python_attribute_of(class, name);
+        let (found, known) = self.methods_of(&[class], name, true, methods);
+        (found, conf.min(known))
+    }
+
+    /// The method `name` of `this` in the code of `scope`, or of its class in a static
+    /// member: as `python_method_of_self`.
+    pub(super) fn js_method_of_this(
+        &self,
+        scope: usize,
+        name: &'a str,
+        is_static: bool,
+    ) -> Targets {
+        let Some((class, conf)) = self.type_around(scope) else {
+            return NO_TARGET;
+        };
+        let (found, known) = self.js_method(&[class], name, is_static);
+        (found, conf.min(known))
+    }
+
+    /// The method `name` of a value of one of the `types`, or of one of those themselves.
+    pub(super) fn js_method(&self, types: &[usize], name: &'a str, is_static: bool) -> Targets {
+        let methods = |t: usize| self.js_methods_in(t, name, is_static);
+        self.methods_of(types, name, is_static, methods)
+    }
+
+    /// The `methods` that the `types` have, else those of the nearest they inherit from.
+    /// None when the name is that of a field there.
+    fn methods_of(
+        &self,
+        types: &[usize],
+        name: &'a str,
+        on_type: bool,
+        methods: impl Fn(usize) -> Vec<usize>,
+    ) -> Targets {
+        let access = Access {
+            name,
+            on_type,
+            subscript: false,
+        };
+        let declared = |t: usize| {
+            let fields = self.declared(Owner::Node(t), access).into_iter();
+            fields.chain(methods(t)).collect()
+        };
+        let own: Vec<usize> = types
+            .iter()
+            .flat_map(|&t| -> Vec<usize> { declared(t) })
+            .collect();
+        let (found, conf) = match own.is_empty() {
+            true => self.inherited(types, declared),
+            false => (own, Confidence::Exact),
+        };
+        let is_method = |&n: &usize| self.graph.nodes[n].kind == SymKind::Method;
+        if found.iter().all(is_method) {
+            (found, conf)
+        } else {
+            NO_TARGET
+        }
+    }
+
     /// The types and constants called `name` as seen from `scope`: the nearest ones.
     fn owners_named(&self, fi: usize, scope: usize, name: &'a str) -> (Vec<Owner<'a>>, Confidence) {
         let is_owner = |k: SymKind| k.is_type() || k == SymKind::Constant;
@@ -495,7 +565,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The types `name` can be in `scope`: the nearest ones.
-    fn types_called(&self, fi: usize, scope: usize, name: &str) -> Vec<usize> {
+    pub(super) fn types_called(&self, fi: usize, scope: usize, name: &str) -> Vec<usize> {
         let named = self
             .visible_defs(fi, scope, name, SymKind::is_type)
             .into_iter()

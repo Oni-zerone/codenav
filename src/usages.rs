@@ -37,7 +37,7 @@ const NARROW: &str = ", or pass `of` to narrow";
 const NOT_SEARCHED: &str = "were not searched: call without `of` for the uses there";
 
 /// Why a symbol with no uses in the graph may still have some.
-pub(crate) const NOT_LINKED: &str = "the graph does not link every use (functions passed as values, variables of a Python module, types in Rust macros): check with grep";
+pub(crate) const NOT_LINKED: &str = "the graph does not link every use (Swift functions passed as values, variables of a Python module, types in Rust macros): check with grep";
 
 /// How to get a shorter answer when it is cut to the token budget: fewer groups, or
 /// only the uses of one declaration while `of` is not given.

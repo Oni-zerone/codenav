@@ -1,4 +1,5 @@
-//! What the arguments of a Rust macro use: the calls, constants and variants among them.
+//! What the arguments of a Rust macro use: the calls among them, and the constants,
+//! variants and functions used as values.
 //! The grammar gives them as plain tokens, since each macro has a syntax of its own; only
 //! what reads the same in nearly every macro is taken.
 
@@ -271,8 +272,9 @@ impl<'s> Reader<'s> {
             }
             return;
         }
-        // Part of a path read from its start, or of one without a name there: `$crate::f`.
-        if self.is_token(before, "::") || self.is_token(before, "$") {
+        // Part of a path read from its start, or of one without a name there: `$crate::f`; a
+        // lifetime.
+        if ["::", "$", "'"].iter().any(|t| self.is_token(before, t)) {
             return;
         }
         let mut path = vec![self.text(*token)];
@@ -294,11 +296,14 @@ impl<'s> Reader<'s> {
         if is_declared {
             return;
         }
+        // Before a `{`, a word of the syntax of the macro.
         let name = path[path.len() - 1];
-        if name.starts_with(char::is_uppercase) {
+        let is_function = !is_called && !self.is_group(after, b'{');
+        if is_function || name.starts_with(char::is_uppercase) {
             let path = path.iter().map(|name| name.to_string()).collect();
             self.uses.values.push(ValueUse {
                 in_macro: true,
+                is_called,
                 ..ValueUse::new(path, *token)
             });
         }
@@ -455,14 +460,18 @@ mod tests {
     }
 
     #[test]
-    fn capitalised_names_are_values() {
+    fn names_that_are_not_called_are_values() {
         for (tokens, values) in [
-            ("n < MAX, limits::MAX", vec!["MAX", "limits::MAX"]),
+            ("n < MAX, limits::MAX", vec!["n", "MAX", "limits::MAX"]),
+            ("xs.map(far), k = m::far", vec!["xs", "far", "m::far"]),
+            ("|far| g(far), 1.far, far(1)", vec![]),
+            ("far { a: b }, far: 1, far!(), fn far(n: u8)", vec!["b"]),
             ("Kind::B(1), Kind::C { x: 1 }", vec!["Kind::B", "Kind::C"]),
             ("static MAX: u8 = LOW; A = 1", vec!["LOW"]),
-            ("pub use m::MAX; use m::{LOW, B as C}; TOP", vec!["TOP"]),
+            ("pub use m::MAX; use m::{far, B as C}; TOP", vec!["TOP"]),
             ("fn f() -> impl I + use<'a> { TOP }", vec!["I", "TOP"]),
-            ("max, \"MAX\", MAX!()", vec![]),
+            ("fn f<'a, 'b>(far: &'a u8) { g(far) }", vec![]),
+            ("\"MAX\", MAX!()", vec![]),
             ("struct S(u8); enum E {}", vec![]),
         ] {
             assert_eq!(uses_in("m", tokens).1, values, "{tokens}");
