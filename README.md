@@ -52,7 +52,10 @@ priority: same file → imported files → same directory → same crate (Rust) 
   `import { f } from '…'` from a source the resolver cannot map to a file (an external package, a
   tsconfig alias; the edge stays `inferred`, also when a barrel is what imports from there). Members of classes and
   namespaces are reachable through an instance or a qualifier, even when the class is not
-  exported. A nested function is visible only inside the function that contains it. Files with no
+  exported. A nested function is visible only inside the function that contains it. A parameter, a
+  local variable or an inner function hides the import with its name, in its scope, unless it comes
+  from a module loaded there (`import('./a').then(({ far }) => far())`) or the import is an
+  `import type`. Files with no
   `import`, `export` or `module.exports` are scripts: their top-level definitions are global; a
   CommonJS file without `export` exposes everything to whoever imports it;
 - an alias in Rust and Python (`use m::far as f`, `from m import far as f`, `import m as n`) stands
@@ -71,6 +74,11 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - monorepos: imports of local packages (npm workspaces with their `package.json`, Cargo crates
   with their `Cargo.toml`) are linked to the package's files (its entry point, or the file of a
   subpath such as `@acme/utils/strings`) instead of staying external packages;
+- JS/TS: a call to a method taken from a value by destructuring (`onPick()` with
+  `{ onPick }: Props`, `{ onPick: pick }: Props` or `const { onPick } = props` where `props: Props`)
+  goes to the one of the annotated type, `inferred` like `props.onPick()`; without an annotation
+  there is no edge;
+- JS/TS: `e instanceof Oops` is a `references` edge to the class, also through an alias or a barrel;
 - JSX: only tags starting with an uppercase letter (`<Card>`, `<ui.Card>`) are components; `<p>`,
   `<summary>` are HTML elements and do not become calls;
 - JS/TS: top-level `const`s that are not functions (objects, `Set`s, Zod schemas…) are `constant`
@@ -493,6 +501,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/extract.rs` | Parsing a file → definitions, impl/extension blocks, calls, imports, types; member and key uses of a name |
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
 | `src/js_modules.rs` | The names a JS/TS file imports and exports |
+| `src/js_scopes.rs` | The names bound by the functions and blocks of a JS/TS file, and how they are looked up (in Rust too) |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file, and those it imports |
 | `src/rust_names.rs` | The `use` declarations and modules of a Rust file, the names bound by its functions and patterns, the variants of its enums and the names used as values |
 | `src/go_names.rs` | The package and imports of a Go file, the names used as values, and the types of results and local names |
@@ -545,14 +554,24 @@ import resolution in `indexer.rs`.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
   the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
   (`list.map(far)`), a type named inside a Rust macro (`vec![Far { x: 1 }]`), the variables of a
-  Python module,
-  and calls through another name: a Go import alias (`s.Far()` after `s "app/store"`), a module
-  (`ns.far()` after `import * as ns`), a default import with a name of its own when the module
-  exports an expression (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a
-  re-export gives it: `export … from`, `export { far as f }` of an imported `far`, `pub use` and
-  `__init__.py`, not `module.exports` or other Python modules.
+  Python module, and calls through another name: a Go import alias (`s.Far()` after
+  `s "app/store"`), a module (`ns.far()` after `import * as ns`), a
+  default import with a name of its own when the module exports an expression
+  (`export default memo(Card)`), and a destructured method whose type is only in the type of the
+  function (`const Card: FC<Props> = ({ onPick }) => …`) or that comes from a nested pattern. The
+  imports listed are those naming the symbol, or the name a re-export gives it: `export … from`,
+  `export { far as f }` of an imported `far`, `pub use` and `__init__.py`, not `module.exports` or
+  other Python modules.
+- In a file with a syntax error some definitions can be missing or under the wrong parent. In JS/TS
+  the `export`s after a function without its closing brace stay at the top level, but not those after
+  a class method without it.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it.
+- A JS/TS name that a file both imports and takes from a module loaded in a function gets no edge
+  there when it is assigned later (`let far; ({ far } = await import('./a'))`) or comes from a
+  `Promise.all`.
+- In JS/TS the methods called on a parameter with the name of its own type, `f(Store: Store)`, get
+  no edge when `Store` is imported as a value, without `type`.
 - HTTP (streamable) MCP transport for remote clients such as ChatGPT.
 - Semantic search over symbols and docs beyond word synonyms.
 - More languages: Java/Kotlin, C#, C/C++, Ruby, PHP.

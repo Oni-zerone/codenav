@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::aliases::Alias;
 use super::{Builder, FastMap, FastSet, Target};
-use crate::extract::{IndexFacts, Ref, RefKind};
+use crate::extract::{IndexFacts, Ref};
 use crate::js_modules::{DEFAULT, ExportSource, ImportedName, NAMESPACE};
 use crate::lang::Lang;
 
@@ -206,8 +206,16 @@ impl<'a> Builder<'a> {
         Cow::Owned(defs)
     }
 
+    /// Whether `name`, the first of `r`, is a local one that hides an import called so: it
+    /// is some value, not that module, class or object. An `import type` has no value to hide.
+    pub(super) fn hides_import(&self, fi: usize, r: &Ref, name: &str) -> bool {
+        let f = self.facts[fi];
+        let mut imports = f.js_module.imports.iter();
+        f.is_local(r) && imports.any(|i| i.local == name && !i.is_type)
+    }
+
     /// `defs_named` for the reference `r`: a member (`x.f()`) or a local binding with the
-    /// name of a renamed import is not that import. `alias` is the one it starts with, in
+    /// name of an import is not that import. `alias` is the one it starts with, in
     /// Rust and Python.
     pub(super) fn defs_meant(
         &self,
@@ -225,19 +233,23 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
-        let mut defs = self.defs_named(fi, &r.name);
-        if is_shadowed(r)
-            && let Cow::Owned(defs) = &mut defs
-        {
-            defs.retain(|&n| self.node_file[n] == self.file_nodes[fi]);
+        let defs = self.defs_named(fi, &r.name);
+        let is_other = match &defs {
+            Cow::Owned(_) => self.facts[fi].is_shadowed(r),
+            Cow::Borrowed(_) => self.hides_import(fi, r, &r.name),
+        };
+        if !is_other {
+            return defs;
         }
-        defs
+        let mut own = defs.into_owned();
+        own.retain(|&n| self.node_file[n] == self.file_nodes[fi]);
+        Cow::Owned(own)
     }
 
     /// Whether `name`, the one of `r` or its qualifier, is that of a type in file `fi`.
     pub(super) fn names_a_type(&self, fi: usize, r: &Ref, name: &str) -> bool {
         match self.renamed(fi, name) {
-            Some(_) if is_shadowed(r) => false,
+            Some(_) if self.facts[fi].is_shadowed(r) => false,
             Some(origins) => origins.names(name).any(|n| self.type_names.contains(n)),
             None => self.type_names.contains(name),
         }
@@ -345,12 +357,6 @@ impl<'a> Builder<'a> {
         }
         Rc::new(Origins(found))
     }
-}
-
-/// Whether the name `r` starts with is that of a parameter or variable around it. A type
-/// is never one.
-fn is_shadowed(r: &Ref) -> bool {
-    r.local_root && r.kind != RefKind::TypeRef
 }
 
 /// The name of what a file or package exports as `name`, as far as that tells it: a default

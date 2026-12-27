@@ -12,6 +12,7 @@
 //! - `@import.mod` + `@path`: Rust `mod foo;` declaration.
 //! - `@base`: a supertype in an inheritance/conformance clause.
 //! - `@typeref`: a reference to a type name.
+//! - `@instanceof`: the operator before an expression that names a class.
 //!
 //! The member queries (`member_query_source`) find where a name is used as a member or
 //! key, for `find_usages` and the members in the facts; their captures are the name itself:
@@ -215,23 +216,25 @@ const JS_COMMON_QUERY: &str = r#"
 (import_statement (import_clause (named_imports (import_specifier !alias name: (identifier) @import.binding))) source: (string (string_fragment) @import.from))
 (import_statement (import_clause (identifier) @import.binding) source: (string (string_fragment) @import.from))
 
-; Local bindings (parameters, local variables, catch/loop variables): they shadow
-; top-level constants inside their function.
+; Local bindings (parameters, variables, catch/loop variables, functions): they shadow the
+; imports and top-level constants inside their scope.
 (formal_parameters) @binding.pattern
 (arrow_function parameter: (identifier) @binding.pattern)
 (variable_declarator name: (_) @binding.pattern)
 (catch_clause parameter: (_) @binding.pattern)
-(for_in_statement left: (identifier) @binding.pattern)
-; Only for the members: calls and values do not look at them.
-(for_in_statement left: [(object_pattern) (array_pattern)] @binding.of_members)
-(function_declaration name: (identifier) @binding.of_members)
-(generator_function_declaration name: (identifier) @binding.of_members)
-(function_expression name: (identifier) @binding.of_members)
-(generator_function name: (identifier) @binding.of_members)
+(for_in_statement left: [(identifier) (object_pattern) (array_pattern)] @binding.pattern)
+(function_declaration name: (identifier) @binding.pattern)
+(generator_function_declaration name: (identifier) @binding.pattern)
+(function_expression name: (identifier) @binding.pattern)
+(generator_function name: (identifier) @binding.pattern)
 
 ; Values that may name a top-level constant.
 (identifier) @valueref
 (shorthand_property_identifier) @valueref
+
+; Not the expression around: matching the right side of each is quadratic on a long chain of
+; them (`1+1+…` in a minified file).
+"instanceof" @instanceof
 
 (import_statement source: (string (string_fragment) @path)) @import
 (export_statement source: (string (string_fragment) @path)) @import.reexport

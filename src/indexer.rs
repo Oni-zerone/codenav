@@ -439,6 +439,16 @@ type CandidateKey<'a> = (&'a str, u8, u8);
 /// The types whose names a scope uses, sorted: by their own name, and by an alias of Rust or
 /// Python (see `Builder::named_types`).
 type NamedTypes = Rc<[Vec<usize>; 2]>;
+/// Where some code names a type, the name, and whether it is after an `instanceof`.
+type Mention<'a> = (usize, &'a str, bool);
+
+/// Which of the types some code names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Naming {
+    Any,
+    /// Not those only a JS/TS `instanceof` names: a value may well not be one.
+    NotTested,
+}
 
 /// JS/TS runtime objects whose uses become `references` edges to a node of their own,
 /// so "who uses localStorage" has an answer. Not `history`, `location` (often names of
@@ -673,9 +683,9 @@ struct Builder<'a> {
     dirname_ids: HashMap<String, u32>,
     /// node (definition or file) -> byte ranges of the definitions nested directly in it
     child_ranges: FastMap<usize, Vec<(usize, usize)>>,
-    /// file index -> (byte, name or qualifier) of its refs that name a type, sorted by byte;
+    /// file index -> the names and qualifiers of its refs that name a type, sorted by byte;
     /// built on first use
-    mentions: Vec<std::cell::OnceCell<Vec<(usize, &'a str)>>>,
+    mentions: Vec<std::cell::OnceCell<Vec<Mention<'a>>>>,
     /// The names of the types in the repository, and `Self`.
     type_names: FastSet<&'a str>,
     /// local npm packages: name -> index in `packages`, entry file
@@ -1591,27 +1601,29 @@ impl<'a> Builder<'a> {
         fi: usize,
         range: (usize, usize),
         excluded: &'s [(usize, usize)],
+        naming: Naming,
     ) -> impl Iterator<Item = &'a str> + 's {
         let all = self.mentions[fi].get_or_init(|| {
             let f: &'a IndexFacts = self.facts[fi];
-            let mut v: Vec<(usize, &'a str)> = Vec::new();
+            let mut v: Vec<Mention> = Vec::new();
             for r in &f.refs {
                 let names = std::iter::once(&r.name).chain(&r.qualifier);
                 v.extend(
                     names
                         .filter(|n| self.names_a_type(fi, r, n))
-                        .map(|n| (r.byte, n.as_str())),
+                        .map(|n| (r.byte, n.as_str(), f.is_tested_class(r))),
                 );
             }
             v.sort_unstable();
             v
         });
-        let from = all.partition_point(|&(b, _)| b < range.0);
+        let from = all.partition_point(|&(b, ..)| b < range.0);
         all[from..]
             .iter()
-            .take_while(move |&&(b, _)| b < range.1)
-            .filter(move |&&(b, _)| !excluded.iter().any(|&(s, e)| s <= b && b < e))
-            .map(|&(_, name)| name)
+            .take_while(move |&&(b, ..)| b < range.1)
+            .filter(move |&&(b, ..)| !excluded.iter().any(|&(s, e)| s <= b && b < e))
+            .filter(move |&&(.., tested)| !tested || naming == Naming::Any)
+            .map(|&(_, name, _)| name)
     }
 
     /// Fills `node_file`, `node_dir` and `node_crate` for every node.
@@ -1942,6 +1954,7 @@ impl<'a> Builder<'a> {
                     Some(origins) => self.members_of_import(q, origins, &cands, matching),
                     // Not those of a namesake of what the alias stands for.
                     None if alias.is_some() && path == q => Vec::new(),
+                    None if path == q && self.hides_import(fi, r, q) => Vec::new(),
                     None => matching(q),
                 };
                 if !matched.is_empty() {
@@ -1971,7 +1984,7 @@ impl<'a> Builder<'a> {
             let mut cache = self.named_types.borrow_mut();
             let types = cache.entry((fi, scope)).or_insert_with(|| {
                 let mut types = [Vec::new(), Vec::new()];
-                for name in self.scope_names(fi, scope) {
+                for name in self.scope_names(fi, scope, Naming::Any) {
                     let by_alias = !is_js && self.renamed(fi, name).is_some();
                     let named = self.defs_named(fi, name);
                     let named = named.iter().copied();
@@ -2103,7 +2116,7 @@ impl<'a> Builder<'a> {
     /// Names used in the code that belongs to `node` itself: its range without the
     /// definitions nested in it (the whole file without its functions, a type without its
     /// methods: its fields).
-    fn own_code_names(&self, fi: usize, node: usize, out: &mut FastSet<&'a str>) {
+    fn own_code_names(&self, fi: usize, node: usize, naming: Naming, out: &mut FastSet<&'a str>) {
         let range = if node == self.file_nodes[fi] {
             (0, usize::MAX)
         } else if let Some(&r) = self.def_ranges.get(&node) {
@@ -2112,25 +2125,25 @@ impl<'a> Builder<'a> {
             return;
         };
         let excluded = self.child_ranges.get(&node).map_or(&[][..], Vec::as_slice);
-        out.extend(self.names_in(fi, range, excluded));
+        out.extend(self.names_in(fi, range, excluded, naming));
     }
 
     /// Names the code around a reference in `scope` uses (types, values, calls,
     /// qualifiers like `Name::new()`): the scope's whole body when it is a definition of
     /// this file (else its file's top-level code), and the fields of the type it belongs
     /// to. Not the type's other methods.
-    fn scope_names(&self, fi: usize, scope: usize) -> FastSet<&'a str> {
+    fn scope_names(&self, fi: usize, scope: usize, naming: Naming) -> FastSet<&'a str> {
         let mut names = FastSet::default();
         match self.def_ranges.get(&scope) {
             Some(&r) if self.node_file[scope] == self.file_nodes[fi] => {
-                names.extend(self.names_in(fi, r, &[]));
+                names.extend(self.names_in(fi, r, &[], naming));
             }
-            _ => self.own_code_names(fi, self.file_nodes[fi], &mut names),
+            _ => self.own_code_names(fi, self.file_nodes[fi], naming, &mut names),
         }
         if let Some(t) = self.graph.nodes[scope].parent.filter(|&p| {
             self.graph.nodes[p].kind.is_type() && self.node_file[p] == self.file_nodes[fi]
         }) {
-            self.own_code_names(fi, t, &mut names);
+            self.own_code_names(fi, t, naming, &mut names);
         }
         names
     }
@@ -2575,6 +2588,47 @@ pub(crate) mod tests {
             update("use.ts", &uses.replace("m.still", "m.name")),
             ["types.ts::Machine::name", bar]
         );
+    }
+
+    #[test]
+    fn incremental_index_follows_local_names_and_types() {
+        let types = "export interface Props { onPick(): void }\nexport class Oops {}\n";
+        let user = "import { far } from './a';\nimport { Oops, Props } from './p';\n\
+                    export function f({ onPick }: Props) { onPick(); far() instanceof Oops; }\n";
+        let repo = TempRepo::new(
+            "incremental-locals",
+            &[
+                ("a.ts", "export function far() {}\n"),
+                ("p.ts", types),
+                ("user.ts", user),
+            ],
+        );
+        let opts = IndexOptions::default();
+        let mut cache = FactsCache::default();
+        index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+        let (far, oops, pick) = ("a.ts::far", "p.ts::Oops", "p.ts::Props::onPick");
+        for (path, text, expected) in [
+            ("p.ts", "export interface Props { id: 1 }\n", vec![far]),
+            ("p.ts", types, vec![far, oops, pick]),
+            (
+                "user.ts",
+                &user.replace("{ onPick }", "{ onPick, far }"),
+                vec![oops, pick],
+            ),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(repo.0.join(path), text).unwrap();
+            let (incremental, _) = index_cached(&repo.0, &opts, &mut cache, None, None).unwrap();
+            let (full, _) = index_with(&repo.0, &opts).unwrap();
+            assert_eq!(comparable(&incremental), comparable(&full), "{path}");
+            let used = full.edges.iter().filter(|e| {
+                e.kind == EdgeKind::Calls
+                    || (e.kind == EdgeKind::References && full.nodes[e.to].kind == SymKind::Class)
+            });
+            let mut used: Vec<_> = used.map(|e| full.nodes[e.to].id.as_str()).collect();
+            used.sort();
+            assert_eq!(used, expected, "{path}: {text}");
+        }
     }
 
     #[test]

@@ -90,16 +90,17 @@ pub enum QualifierRoot {
     Other,
 }
 
-/// The members of a file. `defs` are its definitions as they end up in the facts;
-/// `is_local` tells whether a name is a local binding at a byte.
-pub(crate) fn members_of(
+/// Adds the members in `tree`, the file or a part of it. `defs` are the definitions of the
+/// file as they end up in the facts; `is_local` tells whether a name is a local binding at
+/// a byte.
+pub(crate) fn add_members(
+    members: &mut Members,
     tree: &Tree,
     lang: Lang,
     source: &[u8],
     defs: &[Def],
     is_local: impl Fn(&str, usize) -> bool,
-) -> Result<Members> {
-    let mut members = Members::default();
+) -> Result<()> {
     let mut owners = Owners::new(defs, source);
     for m in extract::member_nodes(tree, lang, source, None)? {
         match m.kind {
@@ -133,7 +134,7 @@ pub(crate) fn members_of(
             }),
         }
     }
-    Ok(members)
+    Ok(())
 }
 
 fn text(node: Node, source: &[u8]) -> String {

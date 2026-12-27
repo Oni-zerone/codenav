@@ -1,7 +1,11 @@
 //! What a JS/TS module exports and imports by name: for an `export … from`, which name of
 //! which file (or package) it passes on.
 
-use tree_sitter::{Node, Tree};
+use anyhow::{Context, Result};
+use tree_sitter::{Node, Parser, Range, Tree};
+
+use crate::extract::FUNCTION_KINDS;
+use crate::lang::Lang;
 
 /// The name a module's default export has for those importing it.
 pub(crate) const DEFAULT: &str = "default";
@@ -25,6 +29,8 @@ pub(crate) struct ImportedName {
     pub local: String,
     pub name: String,
     pub path: String,
+    /// `import type`: a value called so is another thing, often the module loaded later.
+    pub is_type: bool,
 }
 
 /// What others can import as `name`.
@@ -46,18 +52,105 @@ pub(crate) enum ExportSource {
 /// The names imported and exported by the top-level statements of `tree`.
 pub(crate) fn js_module(tree: &Tree, source: &[u8]) -> JsModule {
     let mut module = JsModule::default();
-    let root = tree.root_node();
-    for statement in root.named_children(&mut root.walk()) {
-        match statement.kind() {
-            "import_statement" => module.add_import(statement, source),
-            "export_statement" => module.add_export(statement, source),
-            _ => {}
-        }
-    }
+    module.add_statements(tree, source);
     module
 }
 
+/// `tree`, the one of `source`, or several for its parts if a function without its closing
+/// brace takes in the `export`s after it: nothing exports from inside a function, so each
+/// such `export` starts a part. A file without syntax errors always has one tree.
+pub(crate) fn split_at_exports(tree: Tree, lang: Lang, source: &[u8]) -> Result<Vec<Tree>> {
+    let mut trees = vec![tree];
+    if lang.family() != Lang::JavaScript.family() {
+        return Ok(trees);
+    }
+    while let Some(rest) = trees.last()
+        && let Some(cut) = export_in_function(rest)
+        && let Some(whole) = rest.included_ranges().pop()
+        && cut.start_byte() > whole.start_byte
+    {
+        let (before, after) = (
+            Range {
+                end_byte: cut.start_byte(),
+                end_point: cut.start_position(),
+                ..whole
+            },
+            Range {
+                start_byte: cut.start_byte(),
+                start_point: cut.start_position(),
+                ..whole
+            },
+        );
+        let parts = [
+            parse_range(before, lang, source)?,
+            parse_range(after, lang, source)?,
+        ];
+        trees.pop();
+        trees.extend(parts);
+    }
+    Ok(trees)
+}
+
+fn parse_range(range: Range, lang: Lang, source: &[u8]) -> Result<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.grammar())?;
+    parser.set_included_ranges(&[range])?;
+    parser
+        .parse(source, None)
+        .context("failed to parse a part of the file")
+}
+
+/// Where the first `export` inside a function starts, with the statements just before it
+/// at the same indentation: they follow the function too. Only a broken file has one.
+fn export_in_function(tree: &Tree) -> Option<Node<'_>> {
+    if !tree.root_node().has_error() {
+        return None;
+    }
+    let mut cursor = tree.walk();
+    let export = loop {
+        let node = cursor.node();
+        if node.kind() == "export_statement" && is_in_function(node) {
+            break node;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
+    };
+    let column = export.start_position().column;
+    std::iter::successors(Some(export), |n| n.prev_named_sibling())
+        .take_while(|n| n.start_position().column == column && !n.is_error())
+        .last()
+}
+
+/// Whether a function is around `node`, and no namespace, which has `export`s of its own.
+fn is_in_function(node: Node) -> bool {
+    let mut is_in_function = false;
+    for around in std::iter::successors(node.parent(), |n| n.parent()) {
+        if matches!(around.kind(), "internal_module" | "module") {
+            return false;
+        }
+        is_in_function |= FUNCTION_KINDS.contains(&around.kind());
+    }
+    is_in_function
+}
+
 impl JsModule {
+    pub(crate) fn add_statements(&mut self, tree: &Tree, source: &[u8]) {
+        let root = tree.root_node();
+        for statement in root.named_children(&mut root.walk()) {
+            match statement.kind() {
+                "import_statement" => self.add_import(statement, source),
+                "export_statement" => self.add_export(statement, source),
+                _ => {}
+            }
+        }
+    }
+
     fn add_import(&mut self, statement: Node, source: &[u8]) {
         let (Some(path), Some(clause)) = (
             source_path(statement, source),
@@ -65,11 +158,13 @@ impl JsModule {
         ) else {
             return;
         };
+        let is_type = |n: Node| child(n, "type").is_some();
         let mut bind = |local: Node, name: String| {
             self.imports.push(ImportedName {
                 local: text(local, source),
                 name,
                 path: path.clone(),
+                is_type: is_type(statement) || local.parent().is_some_and(is_type),
             });
         };
         if let Some(local) = child(clause, "identifier") {
@@ -153,7 +248,7 @@ fn declared_names(declaration: Node, source: &[u8], out: &mut Vec<String>) {
         "lexical_declaration" | "variable_declaration" => {
             for declarator in children(declaration, "variable_declarator") {
                 if let Some(pattern) = declarator.child_by_field_name("name") {
-                    crate::extract::pattern_names(pattern, source, out);
+                    crate::js_scopes::pattern_names(pattern, source, out);
                 }
             }
         }
@@ -206,7 +301,6 @@ fn text(node: Node, source: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::extract::parse;
-    use crate::lang::Lang;
 
     fn module(source: &str) -> JsModule {
         let tree = parse("x.ts", Lang::TypeScript, source.as_bytes()).unwrap();
