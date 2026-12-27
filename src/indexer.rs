@@ -30,6 +30,7 @@ use crate::vcs;
 mod aliases;
 mod fields;
 mod go_packages;
+mod go_types;
 mod macro_calls;
 mod origins;
 mod python_names;
@@ -1727,7 +1728,14 @@ impl<'a> Builder<'a> {
                     RefKind::TypeRef => (EdgeKind::References, SymKind::is_type),
                     RefKind::Value => (EdgeKind::References, |k| k == SymKind::Constant),
                 };
-                let (targets, conf) = self.pick_targets(fi, scope, r, alias, named, accept);
+                let of_known_type = match f.lang {
+                    Lang::Go if r.kind == RefKind::Call => self.go_method_called(fi, r),
+                    _ => None,
+                };
+                let (targets, conf) = match of_known_type {
+                    Some(found) => found,
+                    None => self.pick_targets(fi, scope, r, alias, named, accept),
+                };
                 for t in targets {
                     if t == scope && kind != EdgeKind::Calls {
                         continue;

@@ -8018,3 +8018,17 @@ fn a_call_in_the_arguments_of_a_rust_macro_is_linked() {
         ]
     );
 }
+
+#[test]
+fn a_go_method_called_on_the_result_of_a_function_is_linked() {
+    let source = "package a\n\ntype C struct{ n int }\n\nfunc New() *C { return &C{} }\n\n\
+                  func (c *C) Add(n int) *C { c.n += n; return c }\n\n\
+                  func User() *C {\n\treturn New().\n\t\tAdd(1)\n}\n";
+    let repo = indexed("go-chain", &[("a.go", source)]);
+    assert_eq!(
+        affected_by(&repo, "a.go::C::Add"),
+        ["User (function) via called_by [depth 1]"]
+    );
+    let (_, text) = uses_in(&repo.0, &["a.go::C::Add"]);
+    assert!(text.contains("\na.go:11: Add(1)\n"), "{text}");
+}

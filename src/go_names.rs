@@ -1,12 +1,13 @@
 //! What a Go file calls things: its package, its imports, the names bound in its functions,
-//! and the names used as values, which may be constants or variables of a package.
+//! the names used as values, which may be constants or variables of a package, and the types
+//! it writes down, which tell whose method `New().Add(1)` calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::{LocalNames, ValueUse};
+use crate::extract::ValueUse;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GoNames {
@@ -15,6 +16,72 @@ pub(crate) struct GoNames {
     pub imports: Vec<GoImport>,
     /// `Limit`, or `limits.Max` where `limits` may be a package; not those of variables.
     pub values: Vec<ValueUse>,
+    pub locals: GoLocals,
+    /// Where each function with one result starts -> its type.
+    pub results: HashMap<usize, GoType>,
+    /// Where each type starts -> what its definition gives it.
+    pub members: HashMap<usize, GoMembers>,
+    /// Where the value before `.method()` ends -> that value, when it is not just a name.
+    pub receivers: HashMap<usize, GoExpr>,
+}
+
+/// A type by name, without its pointer and type arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoType {
+    /// `store` in `*store.Item`
+    pub package: Option<String>,
+    pub name: String,
+    pub byte: usize,
+}
+
+/// What the definition of a type gives it, besides the methods declared on it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoMembers {
+    /// The fields of a struct (an embedded type is one too), the methods of an interface.
+    pub names: Vec<String>,
+    pub embedded: Vec<GoType>,
+    pub is_interface: bool,
+    /// `type T Other`: it has the fields of `Other`.
+    pub is_like_another: bool,
+}
+
+/// A value whose type may be known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoExpr {
+    /// `T{}`, `&T{}`, `new(T)`, `x.(*T)`, a parameter `x *T`
+    Of(GoType),
+    /// `New()`, or the conversion `T(x)`
+    Call { name: String, byte: usize },
+    /// `store.New()`, or `s.Add()` of a variable
+    Selected {
+        root: String,
+        byte: usize,
+        name: String,
+    },
+    /// The call of the method `name` of the value that ends at `on` (see `receivers`).
+    Method { on: usize, name: String },
+}
+
+/// The names bound in the functions of a file: where, and to what if that is known.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoLocals(HashMap<String, Vec<Bound>>);
+
+/// Where a name is bound, and to what if that is known.
+type Bound = (Range<usize>, Option<GoExpr>);
+
+impl GoLocals {
+    fn insert(&mut self, name: String, scope: Range<usize>, value: Option<GoExpr>) {
+        self.0.entry(name).or_default().push((scope, value));
+    }
+
+    /// What `name` is at `byte`: `None` when it is not a local name, `Some(None)` when it is
+    /// one we know nothing about.
+    pub fn at(&self, name: &str, byte: usize) -> Option<Option<&GoExpr>> {
+        let scopes = self.0.get(name)?.iter();
+        let around = scopes.filter(|(scope, _)| scope.contains(&byte));
+        let innermost = around.max_by_key(|(scope, _)| scope.start)?;
+        Some(innermost.1.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +97,6 @@ impl GoNames {
             source,
             around: Vec::new(),
             names: GoNames::default(),
-            locals: LocalNames::default(),
             bound: HashSet::new(),
         };
         let mut cursor = tree.walk();
@@ -55,16 +121,15 @@ struct Reader<'t, 's> {
     /// The nodes around the one being read, outermost first.
     around: Vec<Node<'t>>,
     names: GoNames,
-    locals: LocalNames,
     /// Where the names declared in functions are.
     bound: HashSet<usize>,
 }
 
 impl<'t> Reader<'t, '_> {
     fn finish(mut self) -> GoNames {
-        let (bound, locals) = (&self.bound, &self.locals);
+        let (bound, locals) = (&self.bound, &self.names.locals);
         let is_local =
-            |v: &ValueUse| bound.contains(&v.byte) || locals.bound_at(&v.path[0], v.byte);
+            |v: &ValueUse| bound.contains(&v.byte) || locals.at(&v.path[0], v.byte).is_some();
         self.names.values.retain(|v| !is_local(v));
         self.names
     }
@@ -92,30 +157,68 @@ impl<'t> Reader<'t, '_> {
             | "variadic_parameter_declaration"
             | "type_parameter_declaration" => {
                 if let Some(function) = self.function_around() {
-                    self.bind_fields(node, "name", function);
+                    let kind = node.child_by_field_name("type");
+                    if node.kind() == "parameter_declaration" {
+                        self.bind_type_arguments(kind, &function);
+                    }
+                    // `...T` is a slice, `[T any]` a type.
+                    let kind = kind.filter(|_| node.kind() == "parameter_declaration");
+                    let value = kind.and_then(|k| self.type_of(k)).map(GoExpr::Of);
+                    self.bind_fields(node, "name", function, value);
+                }
+            }
+            "function_declaration" | "method_declaration" => {
+                if let Some(result) = self.result_of(node) {
+                    self.names.results.insert(node.start_byte(), result);
+                }
+            }
+            "call_expression" => {
+                let function = node.child_by_field_name("function");
+                let function = function.filter(|f| f.kind() == "selector_expression");
+                let operand = function.and_then(|f| f.child_by_field_name("operand"));
+                if let Some(operand) = operand.filter(|o| o.kind() != "identifier")
+                    && let Some(value) = self.value_of(operand)
+                {
+                    self.names.receivers.insert(operand.end_byte(), value);
                 }
             }
             "const_spec" | "var_spec" | "type_spec" | "type_alias" => {
+                if node.kind() == "type_spec"
+                    && let Some(kind) = node.child_by_field_name("type")
+                {
+                    let members = self.members_of(kind);
+                    self.names.members.insert(node.start_byte(), members);
+                }
                 if let Some(end) = self.block_end() {
                     // A type can name itself.
                     let start = match node.kind() {
                         "const_spec" | "var_spec" => node.end_byte(),
                         _ => node.start_byte(),
                     };
-                    self.bind_fields(node, "name", start..end);
+                    let kind = node.child_by_field_name("type");
+                    let kind = kind.filter(|_| node.kind() == "var_spec");
+                    let value = match kind {
+                        Some(kind) => self.type_of(kind).map(GoExpr::Of),
+                        None => self.only_value(node, "name", "value"),
+                    };
+                    self.bind_fields(node, "name", start..end, value);
                 }
             }
             "short_var_declaration" | "receive_statement" | "range_clause" => {
                 // `for a.b = range c` and `case a.b = <-c` set a variable.
                 let is_new = node.kind() == "short_var_declaration" || self.has_token(node, ":=");
                 if is_new && let Some(end) = self.block_end() {
-                    self.bind_fields(node, "left", node.end_byte()..end);
+                    let value = match node.kind() {
+                        "short_var_declaration" => self.only_value(node, "left", "right"),
+                        _ => None,
+                    };
+                    self.bind_fields(node, "left", node.end_byte()..end, value);
                 }
             }
             "type_switch_statement" => {
                 let value = node.child_by_field_name("value");
                 let start = value.map_or(node.start_byte(), |v| v.end_byte());
-                self.bind_fields(node, "alias", start..node.end_byte());
+                self.bind_fields(node, "alias", start..node.end_byte(), None);
             }
             "identifier" if self.is_value(node) && self.text(node) != "_" => {
                 let path = vec![self.text(node)];
@@ -134,6 +237,168 @@ impl<'t> Reader<'t, '_> {
             _ => {}
         }
         true
+    }
+
+    /// The type written as `node`; `None` when it has no name, as a slice or a function.
+    fn type_of(&self, node: Node) -> Option<GoType> {
+        let named = |package: Option<Node>, name: Node| GoType {
+            package: package.map(|p| self.text(p)),
+            name: self.text(name),
+            byte: node.start_byte(),
+        };
+        match node.kind() {
+            "type_identifier" => Some(named(None, node)),
+            "qualified_type" => Some(named(
+                node.child_by_field_name("package"),
+                node.child_by_field_name("name")?,
+            )),
+            "pointer_type" | "parenthesized_type" => self.type_of(node.named_child(0)?),
+            "generic_type" => self.type_of(node.child_by_field_name("type")?),
+            _ => None,
+        }
+    }
+
+    /// What the definition `kind` of a type gives it.
+    fn members_of(&self, kind: Node) -> GoMembers {
+        let mut members = GoMembers {
+            is_interface: kind.kind() == "interface_type",
+            is_like_another: self.type_of(kind).is_some(),
+            ..GoMembers::default()
+        };
+        let list = match kind.kind() {
+            "struct_type" => kind.named_child(0),
+            "interface_type" => Some(kind),
+            _ => None,
+        };
+        let Some(list) = list else { return members };
+        for member in list.named_children(&mut list.walk()) {
+            let mut cursor = member.walk();
+            let names = member.children_by_field_name("name", &mut cursor);
+            // The commas have the field too.
+            let names = names.filter(|n| n.is_named()).map(|n| self.text(n));
+            let before = members.names.len();
+            members.names.extend(names);
+            if members.names.len() > before {
+                continue;
+            }
+            let embedded = match member.kind() {
+                "field_declaration" => member.child_by_field_name("type"),
+                "type_elem" if member.named_child_count() == 1 => member.named_child(0),
+                _ => None,
+            };
+            if let Some(embedded) = embedded.and_then(|t| self.type_of(t)) {
+                if !members.is_interface {
+                    members.names.push(embedded.name.clone());
+                }
+                members.embedded.push(embedded);
+            }
+        }
+        members
+    }
+
+    /// The type of the result of `function`, if it has one only.
+    fn result_of(&self, function: Node) -> Option<GoType> {
+        let result = function.child_by_field_name("result")?;
+        if result.kind() != "parameter_list" {
+            return self.type_of(result);
+        }
+        let only = result
+            .named_child(0)
+            .filter(|_| result.named_child_count() == 1)?;
+        let names = only
+            .children_by_field_name("name", &mut only.walk())
+            .count();
+        (names <= 1).then(|| {
+            only.child_by_field_name("type")
+                .and_then(|t| self.type_of(t))
+        })?
+    }
+
+    /// What is known of the value of the expression `node`.
+    fn value_of(&self, node: Node) -> Option<GoExpr> {
+        match node.kind() {
+            "parenthesized_expression" => self.value_of(node.named_child(0)?),
+            "unary_expression" => {
+                let operator = self.text(node.child_by_field_name("operator")?);
+                let operand = node.child_by_field_name("operand")?;
+                matches!(operator.as_str(), "&" | "*").then(|| self.value_of(operand))?
+            }
+            "composite_literal" | "type_assertion_expression" => {
+                let kind = node.child_by_field_name("type")?;
+                self.type_of(kind).map(GoExpr::Of)
+            }
+            "call_expression" => self.result_of_call(node),
+            _ => None,
+        }
+    }
+
+    fn result_of_call(&self, call: Node) -> Option<GoExpr> {
+        let mut function = call.child_by_field_name("function")?;
+        // `New[int]()`
+        if function.kind() == "index_expression" {
+            function = function.child_by_field_name("operand")?;
+        }
+        if function.kind() == "identifier" {
+            let name = self.text(function);
+            if name == "new" {
+                let arguments = call.child_by_field_name("arguments")?;
+                return self.type_of(arguments.named_child(0)?).map(GoExpr::Of);
+            }
+            let byte = function.start_byte();
+            return Some(GoExpr::Call { name, byte });
+        }
+        if function.kind() != "selector_expression" {
+            return None;
+        }
+        let operand = function.child_by_field_name("operand")?;
+        let name = self.text(function.child_by_field_name("field")?);
+        Some(match operand.kind() {
+            "identifier" => GoExpr::Selected {
+                root: self.text(operand),
+                byte: operand.start_byte(),
+                name,
+            },
+            _ => GoExpr::Method {
+                on: operand.end_byte(),
+                name,
+            },
+        })
+    }
+
+    /// The value given to the only name in the field `names` of `node`.
+    fn only_value(&self, node: Node, names: &str, values: &str) -> Option<GoExpr> {
+        let only = |field: &str| {
+            let mut cursor = node.walk();
+            let mut parts = node.children_by_field_name(field, &mut cursor);
+            let part = parts.next().filter(|_| parts.next().is_none())?;
+            match part.kind() {
+                "expression_list" if part.named_child_count() == 1 => part.named_child(0),
+                "expression_list" => None,
+                _ => Some(part),
+            }
+        };
+        only(names)?;
+        self.value_of(only(values)?)
+    }
+
+    /// Binds the type parameters of a receiver, `T` in `func (s *Set[T]) Get() T`.
+    fn bind_type_arguments(&mut self, receiver: Option<Node>, scope: &Range<usize>) {
+        let is_receiver = self.around.len() >= 2 && {
+            let method = self.around[self.around.len() - 2];
+            method.kind() == "method_declaration"
+                && method.child_by_field_name("receiver") == self.around.last().copied()
+        };
+        let mut kind = receiver.filter(|_| is_receiver);
+        while let Some(pointer) = kind.filter(|k| k.kind() == "pointer_type") {
+            kind = pointer.named_child(0);
+        }
+        let arguments = kind.and_then(|k| k.child_by_field_name("type_arguments"));
+        let Some(arguments) = arguments else { return };
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            let name = self.text(argument);
+            self.names.locals.insert(name, scope.clone(), None);
+        }
     }
 
     fn has_token(&self, node: Node, token: &str) -> bool {
@@ -172,24 +437,25 @@ impl<'t> Reader<'t, '_> {
         block.map(Node::end_byte)
     }
 
-    /// Binds in `scope` the names in the `field` of `node`.
-    fn bind_fields(&mut self, node: Node, field: &str, scope: Range<usize>) {
+    /// Binds in `scope` the names in the `field` of `node`, to `value` if known.
+    fn bind_fields(&mut self, node: Node, field: &str, scope: Range<usize>, value: Option<GoExpr>) {
         let mut cursor = node.walk();
         for name in node.children_by_field_name(field, &mut cursor) {
             if name.kind() == "expression_list" {
                 let mut cursor = name.walk();
                 for name in name.named_children(&mut cursor) {
-                    self.bind(name, &scope);
+                    self.bind(name, &scope, value.clone());
                 }
             } else if name.is_named() {
-                self.bind(name, &scope);
+                self.bind(name, &scope, value.clone());
             }
         }
     }
 
-    fn bind(&mut self, name: Node, scope: &Range<usize>) {
+    fn bind(&mut self, name: Node, scope: &Range<usize>, value: Option<GoExpr>) {
         self.bound.insert(name.start_byte());
-        self.locals.insert(self.text(name), scope.clone());
+        let name = self.text(name);
+        self.names.locals.insert(name, scope.clone(), value);
     }
 
     /// Whether the identifier `node` is used for its value, not to declare it nor to set
@@ -281,6 +547,27 @@ mod tests {
                 ("app/k", None)
             ]
         );
+    }
+
+    #[test]
+    fn the_one_result_of_a_function_is_read() {
+        for (source, result) in [
+            ("func f() *C { }", Some("C")),
+            ("func f() (c C) { }", Some("C")),
+            ("func f() k.C[int] { }", Some("k.C")),
+            ("func (c *C) f() (*C) { }", Some("C")),
+            ("func f() (C, error) { }", None),
+            ("func f() (a, b C) { }", None),
+            ("func f() []C { }", None),
+            ("func f() { }", None),
+        ] {
+            let results = read(source).results;
+            let shown = results.values().next().map(|t| match &t.package {
+                Some(package) => format!("{package}.{}", t.name),
+                None => t.name.clone(),
+            });
+            assert_eq!(shown.as_deref(), result, "{source}");
+        }
     }
 
     #[test]

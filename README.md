@@ -64,6 +64,10 @@ priority: same file → imported files → same directory → same crate (Rust) 
   by name or path (`LIMIT`, `limits::MAX`, `S::TOP`, `limits.Max`), only where the name is that of the
   constant: not a variable or parameter called so, nor a constant that is not imported. The package
   of a Go import is found by the module path in `go.mod`; without one the link is `inferred`;
+- a Go method called on the result of a function (`New().Add(1)`, `store.New().Add(1)`), a literal,
+  a conversion or a type assertion is that of the type written there, also along a chain and through
+  embedded structs, unless a nearer field has the name; with an unknown type, or a method of an
+  interface, it goes by name, like any method;
 - monorepos: imports of local packages (npm workspaces with their `package.json`, Cargo crates
   with their `Cargo.toml`) are linked to the package's files (its entry point, or the file of a
   subpath such as `@acme/utils/strings`) instead of staying external packages;
@@ -491,7 +495,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/js_modules.rs` | The names a JS/TS file imports and exports |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file, and those it imports |
 | `src/rust_names.rs` | The `use` declarations and modules of a Rust file, the names bound by its functions and patterns, the variants of its enums and the names used as values |
-| `src/go_names.rs` | The package and imports of a Go file, and the names used as values |
+| `src/go_names.rs` | The package and imports of a Go file, the names used as values, and the types of results and local names |
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/indexer/aliases.rs` | What the names given by an import alias stand for in Rust and Python |
@@ -500,6 +504,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/indexer/rust_paths.rs` | What a Rust path means, followed through modules, `use` declarations and re-exports |
 | `src/indexer/python_names.rs` | What an imported name stands for in Python, followed through packages |
 | `src/indexer/go_packages.rs` | The Go packages of the repository, and what imports and names mean in them |
+| `src/indexer/go_types.rs` | Whose method a Go call is, when the type of the value before it is known |
 | `src/indexer/values.rs` | The `references` edges to the constants of Rust and Go, and to a Rust enum from its variants |
 | `src/indexer/origins.rs` | The file declaring each name a JS/TS file imports, followed through barrels |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
