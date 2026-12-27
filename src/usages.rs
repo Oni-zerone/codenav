@@ -322,6 +322,8 @@ pub(crate) struct Group {
     link: Option<Link>,
     /// Empty when the edge has none (a reference attributed to a type declared elsewhere).
     pub lines: Vec<u32>,
+    /// How many there are, several on a line included.
+    pub count: u32,
 }
 
 impl Group {
@@ -354,9 +356,11 @@ impl Groups {
                 kind,
                 link,
                 lines: Vec::new(),
+                count: 0,
             });
             self.list.len() - 1
         });
+        self.list[k].count += 1;
         let lines = &mut self.list[k].lines;
         if lines.last() != Some(&line) {
             lines.push(line);
@@ -382,6 +386,7 @@ pub(crate) fn uses_of(g: &Graph, files: &ImportingFiles, target: usize) -> Vec<G
             kind: edge_label(e.kind),
             link: link(e.confidence),
             lines: e.lines.clone(),
+            count: e.count,
         })
         .collect();
     let mut imports = import_uses::imports_of(g, files, target);

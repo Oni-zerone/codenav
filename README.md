@@ -163,13 +163,17 @@ no node matches `nowhere`; use search_symbols to find valid ids
   a field, from the graph: comments, re-exports and symbols of other files with the same name are not
   among them. Those that are not certain end with `[inferred]` or `[ambiguous]`. A name in an import
   is listed also through the files that re-export it; an import in a Python `__init__.py` counts as a
-  re-export. For a field, a note counts the uses of its name whose owner is not known.
+  re-export. A default import is listed under what the module exports as default; when that cannot be
+  told, it is `[inferred]`: with `export default memo(far)` it is listed under `far`, but with
+  `const Far = memo(far)` and `export default Far` only under `Far`. For a field, a note counts the
+  uses of its name whose owner is not known.
 - What the graph does not link is missing, as in every other answer (see
   [Known limits](#known-limits-and-roadmap)): before deleting code, check with grep too. With no
   uses at all, a note says so.
 - In a chain of calls over several lines, each call with the name has its line. The graph only knows
   where the chain starts: when methods of different types with the same name are in one chain, the
-  lines of all of them are listed for each.
+  lines of all of them are listed for each. For a function, a method with its name called on a result
+  (`run().then().run()`) is not listed.
 - `--no-tests` leaves out the uses in tests, and counts them. At most 50 uses per name are listed, and
   the last line says how many more there are and in how many files: `--limit N` raises it.
 - Several uses on one line are one line, and long lines are shortened around the name. The index is
@@ -256,7 +260,12 @@ More about some of them:
 
 - `diff_impact` gives a changed line to the innermost symbol around it, or to the file for top-level
   code, and follows the dependents as `impact_analysis` does, callers through overridden methods
-  included.
+  included. In a Git hook it is about the repository asked for, not the one of the hook when they
+  differ; in a pre-commit of the same one, `staged` is what is being committed, also with
+  `git commit -a`. For a Git directory kept elsewhere, give the full path of the work tree in
+  `GIT_WORK_TREE` or `core.worktree`. With a relative one, as in hooks, or `GIT_DIR` alone and no
+  other repository around, the work tree is the current directory or the path asked for: the first
+  that has most of the files of the index.
 - `tests_for` also counts the tests depending on the members of the target, or on the interface
   methods they implement. Tests are `*.test.*`, `*.spec.*`, the files under `tests/`, `test/`,
   `__tests__/` or `Tests/`, `tests.*` and `test.*` (Rust `mod tests;` in `tests.rs`, Django
@@ -479,6 +488,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/uses.rs` | `codenav uses`: the lines using some symbols or fields, with their code |
 | `src/resolve.rs` | Node references (id, name, path) → a node; names found under another file, candidates for the errors |
 | `src/import_uses.rs` | Where a symbol is imported by name, read from the statements behind the import edges |
+| `src/git.rs` | The `git` commands, on the repository of a directory whatever the `GIT_*` variables of a hook say |
 | `src/live.rs` | The served graph kept up to date in the background |
 | `src/arguments.rs` | The names of a tool's arguments: the target under another name, unknown ones |
 | `src/mcp.rs` | MCP JSON-RPC server on stdio and tool definitions |

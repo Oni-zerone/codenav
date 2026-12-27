@@ -292,8 +292,6 @@ mod tests {
     use std::fs;
 
     fn live(repo: &TempRepo) -> Live {
-        // Written in the millisecond the index starts, a file would count as changed.
-        std::thread::sleep(Duration::from_millis(5));
         let opts = IndexOptions::default();
         let (graph, _) = indexer::index_with(&repo.0, &opts).unwrap();
         Live::new(repo.0.clone(), graph, opts, false)
@@ -310,8 +308,6 @@ mod tests {
         assert!(!live.refresh().unwrap());
         std::thread::sleep(Duration::from_millis(10));
         fs::write(repo.0.join("a.py"), "def two():\n    pass\n").unwrap();
-        // An edit in the millisecond a re-index starts makes the next check re-index too.
-        std::thread::sleep(Duration::from_millis(5));
         assert!(live.refresh().unwrap());
         assert!(has(&live, "two") && !has(&live, "one"));
         assert!(!live.refresh().unwrap());

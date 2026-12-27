@@ -5,39 +5,19 @@
 //! `GIT_WORK_TREE`, `GIT_INDEX_FILE` and others, which win over `-C`: a test committing to
 //! its own repository would commit to that one.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Once;
 
-/// The `GIT_*` variables of this process.
-fn inherited() -> impl Iterator<Item = OsString> {
-    std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| name.to_string_lossy().starts_with("GIT_"))
-}
-
-/// Makes `command`, and the git it may run, ignore the repository of the caller.
+/// Makes `command`, and the git it may run, ignore the repository of the caller. The code
+/// that runs git itself does not need it: see `src/git.rs`.
 pub fn detached(mut command: Command) -> Command {
-    for name in inherited() {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
     }
     command
-}
-
-/// Makes this whole process ignore the repository of the caller, for the tests of code that
-/// runs git itself.
-#[allow(dead_code)] // The tests in `tests/` run that code in another process.
-pub fn detach_process() {
-    static DETACHED: Once = Once::new();
-    DETACHED.call_once(|| {
-        for name in inherited() {
-            // SAFETY: the other threads read the environment only through `std`, which
-            // locks it.
-            unsafe { std::env::remove_var(name) };
-        }
-    });
 }
 
 /// Runs git in `root` with a throwaway identity.

@@ -277,16 +277,53 @@ pub fn is_stale_tree(graph: &Graph, tree: &Tree) -> bool {
     } else {
         UNIX_EPOCH + Duration::from_secs(graph.indexed_at)
     };
-    let changed = |p: &Path| {
-        fs::metadata(p)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t > since)
-    };
+    // Up to a tick before is in doubt: indexing again tells.
+    let changed = |t: SystemTime| t + clock_tick(t) >= since;
     // Package manifests decide how imports resolve: their changes count too.
     files
         .iter()
-        .any(|f| !graph.by_file.contains_key(&f.rel) || f.modified.is_some_and(|t| t > since))
-        || tree.manifests.iter().any(|m| changed(m))
+        .any(|f| !graph.by_file.contains_key(&f.rel) || f.modified.is_some_and(changed))
+        || tree
+            .manifests
+            .iter()
+            .filter_map(|m| modified(m))
+            .any(changed)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+/// How much later than its modification time a file may have been written: the clock of the
+/// file system moves in steps, up to 10 ms on Linux and 16 on Windows. Without sub-second
+/// timestamps they can be of 2 s (FAT).
+fn clock_tick(modified: SystemTime) -> Duration {
+    let is_coarse = modified
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == 0);
+    if is_coarse {
+        Duration::from_secs(2)
+    } else {
+        FINE_TICK
+    }
+}
+
+const FINE_TICK: Duration = Duration::from_millis(20);
+
+/// Waits for the end of the clock tick of the files of `tree` written just now, so that an
+/// index started afterwards does not take them for changed: one millisecond more than
+/// `FINE_TICK` at most, as the time of an index is in whole milliseconds.
+fn wait_for_clock_tick(tree: &Tree) {
+    let manifests = tree.manifests.iter().filter_map(|m| modified(m));
+    let times = tree.sources.iter().filter_map(|f| f.modified);
+    let now = SystemTime::now();
+    let ages = times
+        .chain(manifests)
+        .filter_map(|t| now.duration_since(t).ok());
+    let tick = FINE_TICK + Duration::from_millis(1);
+    if let Some(left) = ages.min().and_then(|age| tick.checked_sub(age)) {
+        std::thread::sleep(left);
+    }
 }
 
 /// Explicit settings win; otherwise keep those of the saved index, so a later
@@ -436,13 +473,11 @@ struct CachedFile {
 impl CachedFile {
     /// Still matches a file with this stamp. A file modified around the time it was read
     /// may have changed again since with the same size and mtime (same clock tick): read
-    /// it again. Without sub-second timestamps the tick can be up to 2 s (FAT).
+    /// it again.
     fn matches(&self, (modified, len): (SystemTime, u64)) -> bool {
-        let coarse = modified
-            .duration_since(UNIX_EPOCH)
-            .is_ok_and(|d| d.subsec_nanos() == 0);
-        let tick = std::time::Duration::from_secs(if coarse { 2 } else { 0 });
-        self.modified == modified && self.len == len && modified + tick < self.read_at
+        self.modified == modified
+            && self.len == len
+            && modified + clock_tick(modified) < self.read_at
     }
 }
 
@@ -504,9 +539,10 @@ pub fn index_cached(
     git_from: Option<&Graph>,
 ) -> Result<(Graph, IndexStats)> {
     let started = Instant::now();
+    let tree = tree.unwrap_or_else(|| scan(root));
+    wait_for_clock_tick(&tree);
     // Timestamp taken before reading, so edits made during indexing count as stale.
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let tree = tree.unwrap_or_else(|| scan(root));
     let files = &tree.sources;
 
     // Files new or changed since cached, read again (with their stamp, taken before).
@@ -2276,7 +2312,6 @@ pub(crate) mod tests {
 
     impl TempRepo {
         pub(crate) fn new(name: &str, files: &[(&str, &str)]) -> TempRepo {
-            crate::test_git::detach_process();
             let dir =
                 std::env::temp_dir().join(format!("codenav-unit-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
@@ -2497,9 +2532,10 @@ pub(crate) mod tests {
         // The best of a few runs, so that a busy machine does not fail the test.
         let mut elapsed = std::time::Duration::MAX;
         for run in 0..5 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
             let edit = format!("+ {}", 100 + run);
             fs::write(repo.0.join("src/m7.ts"), files[7].1.replace("+ 0", &edit)).unwrap();
+            // Past the wait for a file written just now, which is not what is measured.
+            std::thread::sleep(FINE_TICK + Duration::from_millis(5));
             let started = Instant::now();
             // As the server does: the Git state is read after the graph is published.
             let (graph, stats) =
@@ -2591,17 +2627,52 @@ pub(crate) mod tests {
                 ("gen/b.py", "x = 1\n"),
             ],
         );
-        // The index timestamp has second precision: files written in the same second
-        // as the indexing count as newer (a harmless extra re-index), so wait first.
-        std::thread::sleep(Duration::from_millis(1100));
         let (graph, _) = index(&repo.0).unwrap();
         assert!(!is_stale(&repo.0, &graph));
-        std::thread::sleep(Duration::from_millis(1100));
         fs::write(repo.0.join("gen/b.py"), "x = 2\n").unwrap();
         fs::write(repo.0.join("gen/new.py"), "y = 1\n").unwrap();
         assert!(!is_stale(&repo.0, &graph));
         fs::write(repo.0.join("a.py"), "def a(): return 1\n").unwrap();
         assert!(is_stale(&repo.0, &graph));
+    }
+
+    /// The clock of the files is behind: one written after the index started may have an
+    /// earlier time.
+    #[test]
+    fn a_file_with_a_time_just_before_the_index_makes_it_stale_once() {
+        let files = [("a.py", "def a(): pass\n"), ("package.json", "{}\n")];
+        let repo = TempRepo::new("clock-tick", &files);
+        for (file, _) in files {
+            let (graph, _) = index(&repo.0).unwrap();
+            assert!(!is_stale(&repo.0, &graph), "written just before");
+            let started = UNIX_EPOCH + Duration::from_millis(graph.indexed_at_ms);
+            let set_modified = |time: SystemTime| {
+                let file = fs::File::options().write(true).open(repo.0.join(file));
+                file.unwrap().set_modified(time).unwrap();
+            };
+            set_modified(started - Duration::from_millis(9));
+            assert!(is_stale(&repo.0, &graph), "{file}");
+            // Files with times in whole seconds.
+            let second = UNIX_EPOCH + Duration::from_secs(graph.indexed_at);
+            set_modified(second);
+            assert!(is_stale(&repo.0, &graph), "{file}");
+            set_modified(second - Duration::from_secs(3));
+            assert!(!is_stale(&repo.0, &graph), "{file}");
+        }
+    }
+
+    /// The time of an index has no fraction of a millisecond: a file as old as the tick and a
+    /// bit more would still look changed after it.
+    #[test]
+    fn a_file_barely_older_than_the_clock_tick_is_not_stale() {
+        let repo = TempRepo::new("clock-tick-edge", &[("a.py", "def a(): pass\n")]);
+        for _ in 0..30 {
+            let file = fs::File::options().write(true).open(repo.0.join("a.py"));
+            let time = SystemTime::now() - FINE_TICK - Duration::from_micros(300);
+            file.unwrap().set_modified(time).unwrap();
+            let (graph, _) = index(&repo.0).unwrap();
+            assert!(!is_stale(&repo.0, &graph));
+        }
     }
 
     #[test]
@@ -2637,10 +2708,11 @@ pub(crate) mod tests {
         };
         let t = UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
         let ms = std::time::Duration::from_millis;
-        assert!(entry(t, t + ms(1)).matches((t, 10)));
-        assert!(!entry(t, t + ms(1)).matches((t, 11)));
-        // Read in the same instant it was written: a same-size edit may follow unseen.
+        assert!(entry(t, t + ms(21)).matches((t, 10)));
+        assert!(!entry(t, t + ms(21)).matches((t, 11)));
+        // Read in the tick it was written in: a same-size edit may follow unseen.
         assert!(!entry(t, t).matches((t, 10)));
+        assert!(!entry(t, t + ms(10)).matches((t, 10)));
         // Whole-second timestamps: the tick may be 2 s long.
         let coarse = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         assert!(!entry(coarse, coarse + ms(1500)).matches((coarse, 10)));
