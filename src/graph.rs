@@ -70,7 +70,8 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    names imported through JS/TS barrels or with an alias are followed one by one;
 ///    Rust `name!(…)` only goes to macros;
 ///    the signature of a JS/TS function ends where its body starts.
-pub const ANALYSIS_VERSION: u32 = 7;
+/// 8: an associated type of Rust never owns the methods of an `impl`.
+pub const ANALYSIS_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]

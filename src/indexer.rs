@@ -632,6 +632,8 @@ struct Builder<'a> {
     impl_owner: Vec<Vec<Option<(usize, Confidence)>>>,
     /// member node -> confidence of its owner type, when the owner was not certain
     owner_confidence: HashMap<usize, Confidence>,
+    /// Types a bare name never means (see `find_associated_types`).
+    associated_types: HashSet<usize>,
     /// exact name -> symbol nodes
     names: FastMap<String, Vec<usize>>,
     /// definition node -> its byte range in its file
@@ -710,6 +712,7 @@ impl<'a> Builder<'a> {
             def_nodes: Vec::new(),
             impl_owner: Vec::new(),
             owner_confidence: HashMap::new(),
+            associated_types: HashSet::new(),
             names: FastMap::default(),
             stems: HashMap::new(),
             stem_suffixes: HashMap::new(),
@@ -890,6 +893,7 @@ impl<'a> Builder<'a> {
     /// Members declared in `impl`/`extension` blocks or with Go receivers belong to a
     /// type that may live in another file.
     fn resolve_owners(&mut self) {
+        self.find_associated_types();
         for (fi, f) in self.facts.iter().enumerate() {
             for (ii, imp) in f.impls.iter().enumerate() {
                 self.impl_owner[fi][ii] = self.find_type(&imp.type_name, fi);
@@ -918,7 +922,9 @@ impl<'a> Builder<'a> {
                     self.graph.nodes[node].kind = SymKind::Method;
                 }
                 match self.find_type(&owner_name, fi) {
-                    Some((owner, conf)) if owner != node => {
+                    // Never the child of what it contains: whoever climbs the parents
+                    // would not stop.
+                    Some((owner, conf)) if owner != node && !self.is_within(owner, node) => {
                         self.graph.nodes[node].parent = Some(owner);
                         if !conf.is_exact() {
                             self.owner_confidence.insert(node, conf);
@@ -926,6 +932,37 @@ impl<'a> Builder<'a> {
                     }
                     // Type not in the repo: keep the owner in the qualified name (see `qualified`).
                     _ => self.graph.nodes[node].id = format!("{owner_name}::{}", d.name),
+                }
+            }
+        }
+    }
+
+    /// The associated types of Rust (`type Value = …` in a trait or an `impl`): reached as
+    /// `Self::Value`, never by their bare name.
+    fn find_associated_types(&mut self) {
+        for (fi, f) in self.facts.iter().enumerate() {
+            if f.lang.family() != Lang::Rust.family() {
+                continue;
+            }
+            for (di, d) in f.defs.iter().enumerate() {
+                let node = self.def_nodes[fi][di];
+                if self.graph.nodes[node].kind != SymKind::Type {
+                    continue;
+                }
+                let around = self.graph.nodes[node].parent;
+                let in_trait =
+                    around.is_some_and(|p| self.graph.nodes[p].kind == SymKind::Interface);
+                // The innermost definition around it, which may itself be in an `impl`.
+                let start = around
+                    .and_then(|p| self.def_ranges.get(&p))
+                    .map_or(0, |&(start, _)| start);
+                let in_impl = f.impls.iter().any(|i| {
+                    i.start_byte >= start
+                        && i.start_byte <= d.start_byte
+                        && d.end_byte <= i.end_byte
+                });
+                if in_trait || in_impl {
+                    self.associated_types.insert(node);
                 }
             }
         }
@@ -942,7 +979,9 @@ impl<'a> Builder<'a> {
                 .flatten()
                 .copied()
                 .filter(move |&n| {
-                    self.graph.nodes[n].kind.is_type() && self.lang_of_node[n].family() == family
+                    self.graph.nodes[n].kind.is_type()
+                        && self.lang_of_node[n].family() == family
+                        && !self.associated_types.contains(&n)
                 })
         };
         let file = &self.facts[fi].path;
@@ -1491,6 +1530,10 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 if let Some((t, conf)) = self.find_type(tr, fi) {
+                    // `impl std::error::Error for X` has nothing to do with a `struct Error`.
+                    if f.lang == Lang::Rust && self.graph.nodes[t].kind != SymKind::Interface {
+                        continue;
+                    }
                     let conf = conf.min(owner_conf);
                     self.add_edge(owner, t, EdgeKind::Inherits, imp.line, conf, Some(fi));
                 }

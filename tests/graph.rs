@@ -982,6 +982,105 @@ fn a_rust_macro_call_only_goes_to_a_macro() {
 }
 
 #[test]
+fn a_rust_method_is_not_the_child_of_a_type_declared_in_it() {
+    let repo = indexed(
+        "visitor",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod de;\npub mod local;\npub mod value;\npub fn helper() {}\n",
+            ),
+            (
+                "src/value.rs",
+                "pub enum Value { Null }\npub struct Shape;\n",
+            ),
+            (
+                "src/de.rs",
+                "use crate::helper;\nuse crate::value::Value;\n\
+                 impl<'de> Deserialize<'de> for Value {\n    fn deserialize() -> Value {\n\
+                 \x20       struct ValueVisitor;\n\
+                 \x20       impl<'de> Visitor<'de> for ValueVisitor {\n\
+                 \x20           type Value = Value;\n\
+                 \x20           fn visit(self) -> Value { helper(); Value::Null }\n\
+                 \x20       }\n        ValueVisitor.visit()\n    }\n}\n",
+            ),
+            (
+                "src/local.rs",
+                "use crate::helper;\nuse crate::value::Shape;\n\
+                 impl Shape {\n    fn draw(&self) {\n        struct Shape;\n        helper();\n    }\n}\n",
+            ),
+        ],
+    );
+    let ids: Vec<String> = exported(&repo.0)["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    for id in [
+        "src/de.rs::Value::deserialize",
+        "src/de.rs::Value::deserialize::ValueVisitor::visit",
+    ] {
+        assert!(ids.iter().any(|i| i == id), "{id}: {ids:#?}");
+    }
+    // They climb the parents: with a cycle they would not return.
+    for name in ["impact_analysis", "tests_for"] {
+        let (ok, out) = tool_text_in(&repo.0, name, json!({"id": "src/lib.rs::helper"}));
+        assert!(ok, "{name}: {out}");
+    }
+    let calls = calls_of(&repo, "src/de.rs::Value::deserialize::ValueVisitor::visit");
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("src/lib.rs::helper [8]")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn an_associated_type_is_not_what_a_bare_name_means() {
+    let repo = indexed(
+        "associated",
+        &[
+            (
+                "src/item.rs",
+                "pub struct Item;\npub struct Error;\npub struct ParseFailed;\npub struct Small;\n",
+            ),
+            (
+                // In an `impl`.
+                "src/one.rs",
+                "use crate::item::{Item, Small};\npub struct Rows;\n\
+                 impl Iterator for Rows {\n    type Item = u8;\n}\n\
+                 impl Clone for Item {\n    fn clone(&self) -> Item { Item }\n}\n\
+                 impl TryFrom<u8> for Small {\n    type Error = u8;\n}\n",
+            ),
+            (
+                // In a trait.
+                "src/two.rs",
+                "use crate::item::Item;\npub trait Source { type Item; }\n\
+                 impl Drop for Item {\n    fn drop(&mut self) {}\n}\n",
+            ),
+            (
+                // Nor is a trait of another crate the struct called so.
+                "src/three.rs",
+                "use crate::item::ParseFailed;\nimpl std::error::Error for ParseFailed {}\n",
+            ),
+        ],
+    );
+    let graph = exported(&repo.0);
+    let nodes = graph["nodes"].as_array().unwrap();
+    for id in ["src/one.rs::Item::clone", "src/two.rs::Item::drop"] {
+        let node = nodes.iter().find(|n| n["id"] == id);
+        let parent = node.unwrap_or_else(|| panic!("{id}: {nodes:#?}"))["parent"].as_u64();
+        let parent = &nodes[parent.unwrap() as usize];
+        assert_eq!(parent["id"], "src/item.rs::Item", "{id}");
+    }
+    let edges = graph["edges"].as_array().unwrap();
+    let inherits: Vec<&Value> = edges.iter().filter(|e| e["kind"] == "inherits").collect();
+    assert!(inherits.is_empty(), "{inherits:#?}");
+}
+
+#[test]
 fn calls_through_a_barrel_follow_the_name() {
     let base = [
         (
