@@ -17,6 +17,24 @@ const MAX_STEPS: usize = 2_000;
 
 type Asked<'a> = (usize, &'a str, bool);
 
+/// What a path may mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Item {
+    /// A definition, or the file of a module.
+    Node(usize),
+    /// A variant of the enum at this node.
+    Variant(usize),
+}
+
+impl Item {
+    fn node(self) -> Option<usize> {
+        match self {
+            Item::Node(node) => Some(node),
+            Item::Variant(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RustModules<'a> {
     /// module (a file, or the definition of an inline `mod`) -> its `use` declarations
@@ -27,10 +45,14 @@ pub(super) struct RustModules<'a> {
     files: FastMap<usize, Option<usize>>,
     /// The members of `impl` blocks and traits: not names of the module around.
     members: FastSet<usize>,
+    /// enum -> its variants
+    variants: FastMap<usize, &'a [String]>,
+    /// The names of all of them.
+    variant_names: FastSet<&'a str>,
     /// Every name given by a `use … as name`.
     aliases: FastSet<&'a str>,
     /// (module, name, also its private ones) -> `module_items`
-    known: RefCell<FastMap<Asked<'a>, Rc<Vec<usize>>>>,
+    known: RefCell<FastMap<Asked<'a>, Rc<Vec<Item>>>>,
 }
 
 /// One search: what it is following, and how much it has done.
@@ -50,6 +72,12 @@ impl<'a> Builder<'a> {
             }
             for (di, d) in f.defs.iter().enumerate() {
                 let node = self.def_nodes[fi][di];
+                if let Some(variants) = f.rust_names.variants.get(&d.start_byte) {
+                    modules.variants.insert(node, variants);
+                    modules
+                        .variant_names
+                        .extend(variants.iter().map(String::as_str));
+                }
                 if let Some(path) = f.rust_names.mod_files.get(&d.start_byte) {
                     let file = self.module_file(fi, di, path.as_deref());
                     modules.files.insert(node, file);
@@ -228,6 +256,11 @@ impl<'a> Builder<'a> {
         false
     }
 
+    /// Whether some enum of the repository has a variant called so.
+    pub(super) fn is_rust_variant(&self, name: &str) -> bool {
+        self.rust.variant_names.contains(name)
+    }
+
     /// Whether some `use` of the repository gives this name to something with another one.
     pub(super) fn is_rust_alias(&self, name: &str) -> bool {
         self.rust.aliases.contains(name)
@@ -252,13 +285,14 @@ impl<'a> Builder<'a> {
         self.module_at(fi, u.scope.start)
     }
 
-    /// What `u`, a `use` in file `fi`, brings.
+    /// The nodes that `u`, a `use` in file `fi`, brings.
     pub(super) fn rust_use(&self, fi: usize, u: &'a RustUse) -> Vec<usize> {
-        self.used(self.module_of_use(fi, u), u, &Search::default())
+        let items = self.used(self.module_of_use(fi, u), u, &Search::default());
+        items.into_iter().filter_map(Item::node).collect()
     }
 
-    /// What `path` means at `byte` of file `fi`, in `scope`: the nodes it may be, modules
-    /// (as their file, when they have one) and definitions.
+    /// The nodes that `path` may be at `byte` of file `fi`, in `scope`: modules (as their
+    /// file, when they have one) and definitions.
     pub(super) fn rust_path(
         &self,
         fi: usize,
@@ -266,13 +300,28 @@ impl<'a> Builder<'a> {
         scope: usize,
         path: &[&'a str],
     ) -> Vec<usize> {
+        let items = self.rust_items(fi, byte, scope, path).into_iter();
+        items.filter_map(Item::node).collect()
+    }
+
+    /// What `path` may mean at `byte` of file `fi`, in `scope`.
+    pub(super) fn rust_items(
+        &self,
+        fi: usize,
+        byte: usize,
+        scope: usize,
+        path: &[&'a str],
+    ) -> Vec<Item> {
         let search = Search::default();
         let module = self.module_at(fi, byte);
         let Some((&first, rest)) = path.split_first() else {
             return Vec::new();
         };
         let start = match first {
-            "Self" => self.enclosing_type(scope).into_iter().collect(),
+            "Self" => {
+                let around = self.enclosing_type(scope).into_iter();
+                around.map(Item::Node).collect()
+            }
             "crate" | "self" | "super" => return self.follow(module, path, &search),
             _ => {
                 let local = self.block_items(fi, byte, module, first, &search);
@@ -295,7 +344,7 @@ impl<'a> Builder<'a> {
         module: usize,
         name: &'a str,
         search: &Search<'a>,
-    ) -> Vec<usize> {
+    ) -> Vec<Item> {
         let f = self.facts[fi];
         let functions: Vec<usize> = self
             .defs_around(fi, byte)
@@ -303,13 +352,14 @@ impl<'a> Builder<'a> {
             .map(|i| self.def_nodes[fi][i])
             .collect();
         let named = self.names.get(name).into_iter().flatten().copied();
-        let mut found: Vec<usize> = named
+        let mut found: Vec<Item> = named
             .filter(|&n| {
                 let parent = self.graph.nodes[n].parent;
                 parent
                     .is_some_and(|p| functions.contains(&p) && !self.graph.nodes[p].kind.is_type())
                     && !self.rust.members.contains(&n)
             })
+            .map(Item::Node)
             .collect();
         if !found.is_empty() {
             return found;
@@ -334,13 +384,13 @@ impl<'a> Builder<'a> {
     }
 
     /// What `path`, written in `module`, means.
-    fn follow(&self, module: usize, path: &[&'a str], search: &Search<'a>) -> Vec<usize> {
+    fn follow(&self, module: usize, path: &[&'a str], search: &Search<'a>) -> Vec<Item> {
         let Some((&first, mut rest)) = path.split_first() else {
             return Vec::new();
         };
         let start = match first {
-            "crate" => self.crate_roots(module),
-            "self" => vec![module],
+            "crate" => nodes(self.crate_roots(module)),
+            "self" => vec![Item::Node(module)],
             "super" => {
                 let mut modules = self.parent_modules(module);
                 while let Some((&"super", after)) = rest.split_first() {
@@ -350,7 +400,7 @@ impl<'a> Builder<'a> {
                         .flat_map(|m| self.parent_modules(m))
                         .collect();
                 }
-                modules
+                nodes(modules)
             }
             _ => self.first_name(module, first, search),
         };
@@ -358,17 +408,17 @@ impl<'a> Builder<'a> {
     }
 
     /// The first name of a path: one of the module, else a crate.
-    fn first_name(&self, module: usize, name: &'a str, search: &Search<'a>) -> Vec<usize> {
+    fn first_name(&self, module: usize, name: &'a str, search: &Search<'a>) -> Vec<Item> {
         let found = self.module_items(module, name, true, search);
         if !found.is_empty() {
             return found.to_vec();
         }
         let lib = self.crates.get(name).map(|&(_, lib)| lib);
-        lib.into_iter().collect()
+        lib.into_iter().map(Item::Node).collect()
     }
 
     /// What `path` means after `start`.
-    fn members_at(&self, start: Vec<usize>, path: &[&'a str], search: &Search<'a>) -> Vec<usize> {
+    fn members_at(&self, start: Vec<Item>, path: &[&'a str], search: &Search<'a>) -> Vec<Item> {
         let mut found = path.iter().fold(start, |around, name| {
             let members = around
                 .into_iter()
@@ -380,8 +430,11 @@ impl<'a> Builder<'a> {
         found
     }
 
-    /// The members of the module or type `owner` called `name`.
-    fn members_named(&self, owner: usize, name: &'a str, search: &Search<'a>) -> Vec<usize> {
+    /// The members of the module or type `owner` called `name`: also the variants of an enum.
+    fn members_named(&self, owner: Item, name: &'a str, search: &Search<'a>) -> Vec<Item> {
+        let Item::Node(owner) = owner else {
+            return Vec::new();
+        };
         let kind = self.graph.nodes[owner].kind;
         if matches!(kind, SymKind::File | SymKind::Module) {
             // A private item cannot be named from outside: there is no other to confuse it
@@ -394,7 +447,15 @@ impl<'a> Builder<'a> {
         let named = self.names.get(name).into_iter().flatten().copied();
         named
             .filter(|&n| self.graph.nodes[n].parent == Some(owner))
+            .map(Item::Node)
+            .chain(self.variant_of(owner, name))
             .collect()
+    }
+
+    fn variant_of(&self, owner: usize, name: &str) -> Option<Item> {
+        let variants = self.rust.variants.get(&owner)?;
+        let has_it = variants.iter().any(|v| v == name);
+        has_it.then_some(Item::Variant(owner))
     }
 
     /// What `name` means in `module`: its own items, what its `use` declarations bring, else
@@ -405,7 +466,7 @@ impl<'a> Builder<'a> {
         name: &'a str,
         with_private: bool,
         search: &Search<'a>,
-    ) -> Rc<Vec<usize>> {
+    ) -> Rc<Vec<Item>> {
         let key = (module, name, with_private);
         if let Some(known) = self.rust.known.borrow().get(&key) {
             return Rc::clone(known);
@@ -425,7 +486,7 @@ impl<'a> Builder<'a> {
         name: &'a str,
         with_private: bool,
         search: &Search<'a>,
-    ) -> Vec<usize> {
+    ) -> Vec<Item> {
         search.steps.set(search.steps.get() + 1);
         if search.steps.get() > MAX_STEPS {
             return Vec::new();
@@ -437,8 +498,9 @@ impl<'a> Builder<'a> {
                 && !self.rust.members.contains(&n)
                 && (with_private || nodes[n].signature.starts_with("pub"))
         });
-        let mut found: Vec<usize> = own
+        let mut found: Vec<Item> = own
             .filter_map(|n| self.rust.files.get(&n).copied().unwrap_or(Some(n)))
+            .map(Item::Node)
             .collect();
         let uses = self.rust.uses.get(&module).map_or(&[][..], Vec::as_slice);
         let uses = uses.iter().filter(|u| with_private || u.is_pub);
@@ -452,7 +514,7 @@ impl<'a> Builder<'a> {
         }
         if found.is_empty() {
             // Declared inside a macro.
-            found.extend(self.child_file(module, name));
+            found.extend(self.child_file(module, name).map(Item::Node));
         }
         found.sort_unstable();
         found.dedup();
@@ -460,7 +522,7 @@ impl<'a> Builder<'a> {
     }
 
     /// What `u`, a `use` in `module`, brings.
-    fn used(&self, module: usize, u: &'a RustUse, search: &Search<'a>) -> Vec<usize> {
+    fn used(&self, module: usize, u: &'a RustUse, search: &Search<'a>) -> Vec<Item> {
         let is_known = search.following.borrow().contains(&std::ptr::from_ref(u));
         if is_known || search.following.borrow().len() >= MAX_DEPTH {
             return Vec::new();
@@ -479,19 +541,24 @@ impl<'a> Builder<'a> {
         u: &'a RustUse,
         name: &'a str,
         search: &Search<'a>,
-    ) -> Vec<usize> {
+    ) -> Vec<Item> {
         if !search.globs.borrow_mut().insert((u, name)) {
             return Vec::new();
         }
-        let around = self.used(module, u, search);
-        let modules = around
-            .into_iter()
-            .filter(|&n| matches!(self.graph.nodes[n].kind, SymKind::File | SymKind::Module));
-        modules
-            .flat_map(|n| {
-                let with_private = self.is_inside(module, n);
-                self.module_items(n, name, with_private, search).to_vec()
-            })
-            .collect()
+        let mut found = Vec::new();
+        for around in self.used(module, u, search) {
+            let Item::Node(node) = around else { continue };
+            if matches!(self.graph.nodes[node].kind, SymKind::File | SymKind::Module) {
+                let with_private = self.is_inside(module, node);
+                found.extend_from_slice(&self.module_items(node, name, with_private, search));
+            } else {
+                found.extend(self.variant_of(node, name));
+            }
+        }
+        found
     }
+}
+
+fn nodes(nodes: Vec<usize>) -> Vec<Item> {
+    nodes.into_iter().map(Item::Node).collect()
 }

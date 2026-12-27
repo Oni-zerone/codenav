@@ -1,7 +1,8 @@
-//! `references` edges to the constants and statics of Rust and to the package constants and
-//! variables of Go. A name counts only where the language gives it that meaning: a namesake
-//! that is not in scope is never a guess.
+//! `references` edges to the constants and statics of Rust, to its enums from the code naming
+//! a variant, and to the package constants and variables of Go. A name counts only where the
+//! language gives it that meaning: a namesake that is not in scope is never a guess.
 
+use super::rust_paths::Item;
 use super::{Builder, FastSet, MAX_AMBIGUOUS};
 use crate::extract::{RefKind, ValueUse};
 use crate::graph::{Confidence, EdgeKind, SymKind};
@@ -21,7 +22,10 @@ impl<'a> Builder<'a> {
             // Most names are of functions and types: skip them before looking around.
             let may_be_one = |name: &String| constants.contains(name) || self.is_rust_alias(name);
             let rust = f.rust_names.values.iter();
-            let rust = rust.filter(|v| v.path.last().is_some_and(may_be_one));
+            let rust = rust.filter(|v| {
+                let last = v.path.last();
+                last.is_some_and(|name| may_be_one(name) || self.is_rust_variant(name))
+            });
             let go = f.go_names.values.iter();
             let go = go.filter(|v| v.path.iter().any(may_be_one));
             let used: Vec<&ValueUse> = rust.chain(go).collect();
@@ -39,9 +43,13 @@ impl<'a> Builder<'a> {
         let (targets, mut confidence) = match self.facts[fi].lang {
             Lang::Go => self.go_value(fi, &path),
             _ => {
-                let mut found = self.rust_path(fi, value.byte, scope, &path);
-                found.retain(|&n| self.graph.nodes[n].kind == SymKind::Constant);
-                (found, Confidence::Exact)
+                let is_constant = |n: usize| self.graph.nodes[n].kind == SymKind::Constant;
+                let items = self.rust_items(fi, value.byte, scope, &path).into_iter();
+                let found = items.filter_map(|item| match item {
+                    Item::Node(node) => is_constant(node).then_some(node),
+                    Item::Variant(of) => Some(of),
+                });
+                (found.collect(), Confidence::Exact)
             }
         };
         if targets.len() > MAX_AMBIGUOUS {
@@ -51,7 +59,8 @@ impl<'a> Builder<'a> {
             confidence = Confidence::Ambiguous;
         }
         for target in targets {
-            if target != scope {
+            // An enum naming a variant in its own methods is just containment.
+            if target != scope && self.graph.nodes[scope].parent != Some(target) {
                 let owner = self.owner_confidence.get(&target).copied();
                 let confidence = confidence.min(owner.unwrap_or(Confidence::Exact));
                 let kind = EdgeKind::References;
@@ -118,6 +127,50 @@ mod tests {
                 "src/user.rs::of_type references src/limits.rs::S::TOP exact",
                 "src/user.rs::path references src/limits.rs::MAX exact",
                 "src/user.rs::whole references src/limits.rs::MAX exact",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_variant_is_a_use_of_its_enum() {
+        assert_eq!(
+            references(
+                "values-variants",
+                &[
+                    (
+                        "src/k.rs",
+                        "pub enum Kind { A, B(u8), C { x: u8 }, Low }\nimpl Kind {\n    fn own(&self) { Self::A; }\n}\n\
+                         pub fn near() { Kind::A; }\npub struct Low;\n",
+                    ),
+                    (
+                        "src/other.rs",
+                        "pub enum Other { A, D }\npub fn f() { A; D; Kind::A; }\n"
+                    ),
+                    (
+                        "src/lib.rs",
+                        "pub mod k;\nmod other;\nmod star;\nuse k::Kind::{A, C as See};\nuse k::Kind as K;\n\
+                         pub fn only() { let _x = A; }\npub fn full() { let _x = k::Kind::B(1); }\n\
+                         pub fn aliased() { K::B(2); }\npub fn renamed() { See { x: 1 }; }\n\
+                         pub fn matched(n: u8) { match n { A => {} k::Kind::B(_) => {} _ => {} } }\n\
+                         pub fn fields(n: u8) { if let k::Kind::C { x } = n {} }\n\
+                         pub fn missing() { k::Kind::D; }\npub fn method() { k::Kind::own(); }\n\
+                         pub fn unit() { k::Low; }\n",
+                    ),
+                    (
+                        "src/star.rs",
+                        "use crate::k::Kind;\npub fn inside() { use Kind::*; Low; }\npub fn outside() { Low; }\n",
+                    ),
+                ]
+            ),
+            [
+                "src/k.rs::near references src/k.rs::Kind exact",
+                "src/lib.rs::aliased references src/k.rs::Kind exact",
+                "src/lib.rs::fields references src/k.rs::Kind exact",
+                "src/lib.rs::full references src/k.rs::Kind exact",
+                "src/lib.rs::matched references src/k.rs::Kind exact",
+                "src/lib.rs::only references src/k.rs::Kind exact",
+                "src/lib.rs::renamed references src/k.rs::Kind exact",
+                "src/star.rs::inside references src/k.rs::Kind exact",
             ]
         );
     }
@@ -255,7 +308,11 @@ mod tests {
     #[test]
     fn an_update_moves_the_references_to_constants() {
         let files = [
-            ("src/lib.rs", "mod m;\nuse m::*;\npub fn f() { MAX; }\n"),
+            (
+                "src/lib.rs",
+                "mod m;\nmod e;\nuse m::*;\nuse e::E;\npub fn f() { MAX; }\npub fn g() { E::A; }\n",
+            ),
+            ("src/e.rs", "pub enum E { A }\n"),
             ("src/m.rs", "pub const MAX: u8 = 1;\n"),
             ("a.go", "package a\n\nfunc F() int { return Limit }\n"),
             ("b.go", "package a\n\nconst Limit = 1\n"),
@@ -263,12 +320,17 @@ mod tests {
         let updates = [
             ("src/m.rs", "const MAX: u8 = 1;\n"),
             ("b.go", "package b\n\nconst Limit = 1\n"),
+            ("src/e.rs", "pub enum E { B }\n"),
         ];
         assert_eq!(
             incremental_edges("values-incremental", &files, &updates, EdgeKind::References),
             [
-                vec!["a.go::F references b.go::Limit exact"],
-                Vec::<&str>::new(),
+                vec![
+                    "a.go::F references b.go::Limit exact",
+                    "src/lib.rs::g references src/e.rs::E exact",
+                ],
+                vec!["src/lib.rs::g references src/e.rs::E exact"],
+                vec![],
             ]
         );
     }

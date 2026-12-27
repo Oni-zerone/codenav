@@ -7972,3 +7972,25 @@ fn uses_of_rust_and_go_constants_are_references() {
         );
     }
 }
+
+#[test]
+fn naming_a_variant_is_a_use_of_the_rust_enum() {
+    let repo = indexed(
+        "rust-variants",
+        &[
+            ("src/k.rs", "pub enum Kind { A, B }\n"),
+            (
+                "src/lib.rs",
+                "pub mod k;\nuse k::Kind::{A, B};\npub fn only() -> usize { let _x = A; 1 }\n\
+                 pub fn full() -> usize { let _x = k::Kind::B; 1 }\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/k.rs::Kind"),
+        [
+            "full (function) via referenced_by [depth 1]",
+            "only (function) via referenced_by [depth 1]",
+        ]
+    );
+}

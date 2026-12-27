@@ -16,7 +16,10 @@ pub(crate) struct RustNames {
     /// Where the last name of a path starts (`Item` in `m::Item`): what it means depends on
     /// the names before it, not on those in scope.
     pub path_tails: HashSet<usize>,
-    /// The names and paths used as values, which may be constants; not those of variables.
+    /// Where each enum starts -> its variants.
+    pub variants: HashMap<usize, Vec<String>>,
+    /// The names and paths used as values, which may be constants or variants of an enum;
+    /// not those of variables.
     pub values: Vec<ValueUse>,
 }
 
@@ -134,6 +137,15 @@ impl<'t> Reader<'t, '_> {
                 let path = path_attribute(node, self.source);
                 self.names.mod_files.insert(node.start_byte(), path);
             }
+            "enum_item" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    let variants = body.named_children(&mut cursor);
+                    let names = variants.filter_map(|v| v.child_by_field_name("name"));
+                    let names = names.map(|n| text(n, self.source)).collect();
+                    self.names.variants.insert(node.start_byte(), names);
+                }
+            }
             "type_parameters" => self.bind_generics(node),
             "parameters" | "closure_parameters" => self.bind_parameters(node),
             "let_declaration" => {
@@ -161,7 +173,7 @@ impl<'t> Reader<'t, '_> {
         true
     }
 
-    /// Whether `node` is a whole name or path that may be a constant.
+    /// Whether `node` is a whole name or path that may be a constant or a variant.
     fn is_value(&self, node: Node) -> bool {
         let Some(parent) = self.parent() else {
             return false;
@@ -176,8 +188,12 @@ impl<'t> Reader<'t, '_> {
                 ) && !is_field("name")
                     && !is_field("macro")
             }
-            // In `[u8; N]` it is an identifier, in `Buffer<N>` a type.
-            "type_identifier" | "scoped_type_identifier" => parent.kind() == "type_arguments",
+            // In `[u8; N]` it is an identifier, in `Buffer<N>` a type; so is the variant in
+            // `Shape::Square { side }`.
+            "type_identifier" | "scoped_type_identifier" => matches!(
+                parent.kind(),
+                "type_arguments" | "struct_expression" | "struct_pattern"
+            ),
             _ => false,
         }
     }
@@ -488,6 +504,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_variants_of_enums_are_read() {
+        let source = "enum E { A, B(u8) = 1, C { x: u8 } }\nmod m { pub enum F {} }";
+        let variants = read(source).0.variants;
+        assert_eq!(variants[&0], ["A", "B", "C"]);
+        assert_eq!(variants.len(), 2);
+    }
+
     /// The values used in `source`.
     fn values(source: &str) -> Vec<String> {
         let values = read(source).0.values.into_iter();
@@ -508,11 +532,15 @@ mod tests {
             ),
             (
                 "fn f() { S { max: MAX, low, ..BASE } }",
-                vec!["MAX", "low", "BASE"],
+                vec!["S", "MAX", "low", "BASE"],
             ),
             (
                 "fn f() -> B<N, { M }> { s.max.min(MAX) }",
                 vec!["N", "M", "s", "MAX"],
+            ),
+            (
+                "fn f() { match a { K::A(x) => K::B { x }, K::C { y } => K::D(y) } }",
+                vec!["a", "K::A", "K::B", "K::C", "K::D"],
             ),
             ("const A: u8 = b::B; static C: u8 = A;", vec!["b::B", "A"]),
             // Not values: declared names, labels, macros, attributes, imports, other paths.
