@@ -74,6 +74,13 @@ priority: same file → imported files → same directory → same crate (Rust) 
   `Class.far` and `self.far` (Python; reading a `@property` counts), `T.Far` and `s.Far` with `s` of
   a known type (Go). In Python also a decorator without arguments (`@far`) and a class used as a
   value (`isinstance(x, Far)`); `inferred` if the module gives that name another value as well;
+- a function, class or enum of JS/TS used without calling it is a `references` in the same way:
+  passed, returned or assigned, in an array or an object (`{ onPick: far }`, `{ far }`), in JSX
+  (`onClick={far}`), in `far.bind(x)`; through aliases, barrels, default exports and modules
+  (`ns.far` after `import * as ns`), and, `inferred`, from a `require(…)` at the top level. An
+  `import`, an `export` or `module.exports = { far }` is no use. A method counts when its type is
+  known: `this.far`, `Class.far` of a static one and, `inferred`, `s.far` with `s: Store` or
+  `s = new Store()`, and `onPick` with `{ onPick }: Props`; also reading a getter;
 - a Go method called on the result of a function (`New().Add(1)`, `store.New().Add(1)`), a literal,
   a conversion or a type assertion is that of the type written there, also along a chain and through
   embedded structs, unless a nearer field has the name; with an unknown type, or a method of an
@@ -509,6 +516,7 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/members.rs` | The members in a file's facts: declared fields and constant keys with their owner, uses with their qualifier |
 | `src/js_modules.rs` | The names a JS/TS file imports and exports |
 | `src/js_scopes.rs` | The names bound by the functions and blocks of a JS/TS file, and how they are looked up (in Rust too) |
+| `src/js_values.rs` | The names and paths a JS/TS file uses as values, with what binds their first name |
 | `src/python_scopes.rs` | The names bound by the functions, classes and comprehensions of a Python file, and those it imports |
 | `src/python_values.rs` | The names and paths a Python file uses as values, with what binds their first name |
 | `src/rust_names.rs` | The `use` declarations and modules of a Rust file, the names bound by its functions and patterns, the variants of its enums and the names used as values |
@@ -522,8 +530,9 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/indexer/python_names.rs` | What an imported name stands for in Python, followed through packages |
 | `src/indexer/go_packages.rs` | The Go packages of the repository, and what imports and names mean in them |
 | `src/indexer/go_types.rs` | Whose method a Go call is, when the type of the value before it is known |
-| `src/indexer/values.rs` | The `references` edges to the functions of Rust, Go and Python used as values, to the constants of Rust and Go, and to a Rust enum from its variants |
+| `src/indexer/values.rs` | The `references` edges to the functions of Rust, Go, Python and JS/TS used as values, to the constants of Rust and Go, and to a Rust enum from its variants |
 | `src/indexer/origins.rs` | The file declaring each name a JS/TS file imports, followed through barrels |
+| `src/indexer/js_names.rs` | What a name used as a value stands for in JS/TS |
 | `src/graph.rs` | Data model (nodes, edges), the `graph.cnav` format, in-memory indexes |
 | `src/query.rs` | Graph analyses: search, neighbours, paths, outline, impact, module graph |
 | `src/usages.rs` | `find_usages`: the uses of a field from its edges and those that may be its own, or every member and key use of a name (parsed on demand), grouped by enclosing symbol |
@@ -560,10 +569,12 @@ import resolution in `indexer.rs`.
   around does not name. `find_usages` without `of` lists them; with `of`, as `unattributed`, only
   those in files that reference the owner, which these often do not.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
-  the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value in JS/TS
-  and Swift (`list.map(far)`), a tuple struct used as a function in Rust (`map(Far)`), a method taken
-  from a field or a result in Go (`s.inner.Far`, `New().Far`) or from `super()` in Python, a type
-  named inside a Rust macro (`vec![Far { x: 1 }]`), the variables of a Python module, and calls
+  the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value in Swift
+  (`list.map(far)`) or, in JS/TS, taken from a module loaded in a function (`await import('./a')`),
+  from another script that shares its globals or from an object (`api.far`), a tuple struct used as
+  a function in Rust (`map(Far)`), a method taken from a field or a result in Go (`s.inner.Far`,
+  `New().Far`), from `super()` in Python or by destructuring `this` in JS/TS, a type named inside a
+  Rust macro (`vec![Far { x: 1 }]`), the variables of a Python module, and calls
   through another name: a Go import alias (`s.Far()` after `s "app/store"`), a module (`ns.far()`
   after `import * as ns`), a default import with a name of its own when the module exports an
   expression (`export default memo(Card)`), and a destructured method whose type is only in the type
@@ -573,7 +584,7 @@ import resolution in `indexer.rs`.
   other Python modules.
 - In a file with a syntax error some definitions can be missing or under the wrong parent. In JS/TS
   the `export`s after a function without its closing brace stay at the top level, but not those after
-  a class method without it.
+  a class method without it; a function of a block may be linked, as `inferred`, to uses outside it.
 - A use may be linked to the wrong constant as `exact` when a class declared in a block has its name,
   or when a later `from x import *` covers the name imported from it; to a Python method, when only
   the instances cover it (`self.far = …`).

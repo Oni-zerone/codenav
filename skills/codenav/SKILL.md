@@ -162,9 +162,10 @@ Only a wrong file is replaced: `Client::run` is never answered with `Server::run
   `file_outline` with `detail: "full"` gives all of them with their signatures).
 - **Treat "no result" with care.** Dynamic dispatch, reflection and generated code can hide
   callers. A function passed as a value (`xs.map(far)`) is `referenced_by`, not `called_by`, in Rust,
-  Go and Python; in JS/TS and Swift the graph does not link it, nor does it link types named inside
-  Rust macros (calls there are `inferred`), the variables of a Python module, and calls through
-  `ns.far()` or a Go import alias.
+  Go, Python and JS/TS (`onClick={far}`, `{ far }`); in Swift the graph does not link it, nor does it
+  link what a JS/TS function takes from a module it loads, types named inside Rust macros (calls
+  there are `inferred`), the variables of a Python module, and calls through `ns.far()` or a Go
+  import alias.
   Before you delete code on the strength of an empty answer, confirm with grep.
 - **Several repositories.** With `codenav serve repo-a repo-b`, call `list_projects` and pass
   `project` to any tool. Without it, tools answer about the first repository.

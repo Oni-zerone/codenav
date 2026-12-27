@@ -1654,7 +1654,8 @@ fn instanceof_references_the_class() {
             vec![],
         ),
         ("{ Oops }", "(e) { return e instanceof Date; }", vec![]),
-        ("{ Oops }", "(e) { return e in Oops; }", vec![]),
+        // The class itself is used there too, as any value.
+        ("{ Oops }", "(e) { return e in Oops; }", oops.clone()),
     ] {
         for file in ["user.ts", "user.js"] {
             let source = format!("import {import} from './errors';\nexport function user{user}\n");
@@ -7015,8 +7016,8 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
         text.trim_end(),
         "name: far\n\
          note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
-         every use (JS/TS and Swift functions passed as values, variables of a Python module, \
-         types in Rust macros): check with grep\n\
+         every use (Swift functions passed as values, variables of a Python module, types in \
+         Rust macros): check with grep\n\
          usages:\n  \
            - in: s/sel.test.ts; kind: string; lines: 2\n\
          symbols:\n  \
@@ -7078,7 +7079,7 @@ fn uses_lists_the_lines_using_each_name() {
          \n\
          s/b.ts::b: no uses found\n\
          s/b.ts:4: export function b(list) {  [definition]\n\
-         note: the graph does not link every use (JS/TS and Swift functions passed as values, \
+         note: the graph does not link every use (Swift functions passed as values, \
          variables of a Python module, types in Rust macros): check with grep\n"
     );
     let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
@@ -7537,8 +7538,8 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
     let repo = TempRepo::new(
         "usages-symbols-unlinked",
         &[(
-            "far.ts",
-            "function far() {}\nexport function f() { return far; }\n".into(),
+            "far.swift",
+            "func far() {}\nfunc f() -> () -> Void { return far }\n".into(),
         )],
     );
     let (usages, v) = usages_in(&repo.0, json!({ "name": "far" }));
@@ -7548,8 +7549,8 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
         v["note"],
         "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
          no uses found of the symbol called \"far\", but the graph does not link every use \
-         (JS/TS and Swift functions passed as values, variables of a Python module, types in \
-         Rust macros): check with grep"
+         (Swift functions passed as values, variables of a Python module, types in Rust \
+         macros): check with grep"
     );
 }
 
@@ -8446,6 +8447,18 @@ fn a_function_passed_as_a_value_is_referenced() {
                 "def far(n): return n\ndef user(xs): return map(far, xs)\n\
                  def hidden(far): return far\ndef twice(xs): return far(1), map(far, xs)\n",
             ),
+            (
+                "s.ts",
+                "export function far(n: number) { return n; }\nexport class Far {}\n",
+            ),
+            (
+                "u.tsx",
+                "import { far, Far } from \"./s\";\n\
+                 export function User(xs: number[]) { return <a onClick={far} {...{ far }} />; }\n\
+                 export function hidden(far: number) { return far; }\n\
+                 export function twice(xs: number[]) { return far(1) + xs.map(far); }\n\
+                 export function test(x: Far) { return x instanceof Far && [Far]; }\n",
+            ),
         ],
     );
     let both = "user (function) via called_by [depth 1]";
@@ -8456,8 +8469,25 @@ fn a_function_passed_as_a_value_is_referenced() {
     let mut of_python = referenced("user").to_vec();
     of_python.insert(0, "twice (function) via called_by [depth 1]".to_string());
     assert_eq!(affected_by(&repo, "m.py::far"), of_python);
+    let mut of_js = referenced("User").to_vec();
+    of_js.push("twice (function) via called_by [depth 1]".to_string());
+    assert_eq!(affected_by(&repo, "s.ts::far"), of_js);
 
     // A call and a value on one line are one line.
+    let (_, text) = uses_in(&repo.0, &["s.ts::far", "s.ts::Far"]);
+    assert_eq!(
+        text,
+        "s.ts::far: 3 uses in 1 file\n\
+         s.ts:1: export function far(n: number) { return n; }  [definition]\n\
+         u.tsx:1: import { far, Far } from \"./s\";\n\
+         u.tsx:2: export function User(xs: number[]) { return <a onClick={far} {...{ far }} />; }\n\
+         u.tsx:4: export function twice(xs: number[]) { return far(1) + xs.map(far); }\n\
+         \n\
+         s.ts::Far: 2 uses in 1 file\n\
+         s.ts:2: export class Far {}  [definition]\n\
+         u.tsx:1: import { far, Far } from \"./s\";\n\
+         u.tsx:5: export function test(x: Far) { return x instanceof Far && [Far]; }\n"
+    );
     let (_, text) = uses_in(&repo.0, &["src/lib.rs::far", "m.py::far"]);
     assert_eq!(
         text,

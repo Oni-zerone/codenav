@@ -352,21 +352,57 @@ impl<'a> Builder<'a> {
         let Some((class, conf)) = self.type_around(scope) else {
             return NO_TARGET;
         };
+        let methods = |class: usize| self.python_attribute_of(class, name);
+        let (found, known) = self.methods_of(&[class], name, true, methods);
+        (found, conf.min(known))
+    }
+
+    /// The method `name` of `this` in the code of `scope`, or of its class in a static
+    /// member: as `python_method_of_self`.
+    pub(super) fn js_method_of_this(
+        &self,
+        scope: usize,
+        name: &'a str,
+        is_static: bool,
+    ) -> Targets {
+        let Some((class, conf)) = self.type_around(scope) else {
+            return NO_TARGET;
+        };
+        let (found, known) = self.js_method(&[class], name, is_static);
+        (found, conf.min(known))
+    }
+
+    /// The method `name` of a value of one of the `types`, or of one of those themselves.
+    pub(super) fn js_method(&self, types: &[usize], name: &'a str, is_static: bool) -> Targets {
+        let methods = |t: usize| self.js_methods_in(t, name, is_static);
+        self.methods_of(types, name, is_static, methods)
+    }
+
+    /// The `methods` that the `types` have, else those of the nearest they inherit from.
+    /// None when the name is that of a field there.
+    fn methods_of(
+        &self,
+        types: &[usize],
+        name: &'a str,
+        on_type: bool,
+        methods: impl Fn(usize) -> Vec<usize>,
+    ) -> Targets {
         let access = Access {
             name,
-            on_type: true,
+            on_type,
             subscript: false,
         };
-        let declared = |class: usize| {
-            let fields = self.declared(Owner::Node(class), access).into_iter();
-            fields
-                .chain(self.python_attribute_of(class, name))
-                .collect()
+        let declared = |t: usize| {
+            let fields = self.declared(Owner::Node(t), access).into_iter();
+            fields.chain(methods(t)).collect()
         };
-        let own: Vec<usize> = declared(class);
+        let own: Vec<usize> = types
+            .iter()
+            .flat_map(|&t| -> Vec<usize> { declared(t) })
+            .collect();
         let (found, conf) = match own.is_empty() {
-            true => self.inherited(&[class], declared),
-            false => (own, conf),
+            true => self.inherited(types, declared),
+            false => (own, Confidence::Exact),
         };
         let is_method = |&n: &usize| self.graph.nodes[n].kind == SymKind::Method;
         if found.iter().all(is_method) {
@@ -529,7 +565,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The types `name` can be in `scope`: the nearest ones.
-    fn types_called(&self, fi: usize, scope: usize, name: &str) -> Vec<usize> {
+    pub(super) fn types_called(&self, fi: usize, scope: usize, name: &str) -> Vec<usize> {
         let named = self
             .visible_defs(fi, scope, name, SymKind::is_type)
             .into_iter()

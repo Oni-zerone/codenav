@@ -9,6 +9,7 @@ use super::aliases::Alias;
 use super::{Builder, FastMap, FastSet, Target};
 use crate::extract::{IndexFacts, Ref};
 use crate::js_modules::{DEFAULT, ExportSource, ImportedName, NAMESPACE};
+use crate::js_values::JsRoot;
 use crate::lang::Lang;
 
 /// The places an imported name may come from: usually one, none when nothing exports it.
@@ -43,6 +44,13 @@ impl<'a> Origins<'a> {
     }
 }
 
+impl<'a> Origins<'a> {
+    /// The files declaring it, each with its name there (see `Origin::name`).
+    pub(super) fn places(&self) -> impl Iterator<Item = (usize, Option<&'a str>)> {
+        self.0.iter().filter_map(|o| Some((o.file?, o.name)))
+    }
+}
+
 /// `local` is the name the importing file gives it.
 impl Origins<'_> {
     /// Whether `file` declares it, as `name`.
@@ -73,7 +81,7 @@ impl Origins<'_> {
 }
 
 /// A name of a module: what an `import { name }` of that file asks for.
-type ModuleName<'a> = (usize, &'a str);
+pub(super) type ModuleName<'a> = (usize, &'a str);
 
 /// The statements of a file, by name.
 struct Module<'a> {
@@ -159,18 +167,73 @@ impl<'a> Builder<'a> {
             let imports = f.js_module.imports.iter();
             for import in imports.filter(|i| i.name != NAMESPACE) {
                 let found = match self.imported_file(f, &import.path) {
-                    Some(file) => Rc::clone(
-                        known
-                            .entry((file, &import.name))
-                            .or_insert_with(|| self.origins_of(&modules, (file, &import.name))),
-                    ),
+                    Some(file) => {
+                        let start = (file, import.name.as_str());
+                        let file_of = |f, path| self.imported_file(f, path);
+                        let origins = known.entry(start);
+                        Rc::clone(
+                            origins.or_insert_with(|| self.origins_of(&modules, start, file_of)),
+                        )
+                    }
                     None => Rc::new(Origins(vec![Origin::outside(&import.name)])),
                 };
                 of_file.insert(import.local.as_str(), found);
             }
             origins.push(of_file);
         }
+        let mut exports_used = FastMap::default();
+        for f in self.facts {
+            self.find_exports_used(f, &modules, &mut exports_used);
+        }
         self.origins = origins;
+        self.js_exports = exports_used;
+    }
+
+    /// Adds to `known` what the values of `f` need of the modules it uses as a whole or
+    /// requires: `far` of `utils` for `utils.far`.
+    fn find_exports_used(
+        &self,
+        f: &'a IndexFacts,
+        modules: &FastMap<usize, Module<'a>>,
+        known: &mut FastMap<ModuleName<'a>, Rc<Origins<'a>>>,
+    ) {
+        let module = &f.js_module;
+        let imports = module.imports.iter().chain(&module.required);
+        let imports: FastMap<&str, &ImportedName> =
+            imports.map(|i| (i.local.as_str(), i)).collect();
+        if imports.is_empty() {
+            return;
+        }
+        let mut follow = |file: usize, name: &'a str| {
+            let file_of = |f, path| self.imported_code(f, path);
+            let origins = known
+                .entry((file, name))
+                .or_insert_with(|| self.origins_of(modules, (file, name), file_of));
+            Rc::clone(origins)
+        };
+        for value in f.js_values.iter().filter(|v| v.root == JsRoot::Module) {
+            let mut path = value.used.path.iter();
+            let Some(import) = path.next().and_then(|root| imports.get(root.as_str())) else {
+                continue;
+            };
+            let Some(file) = self.imported_code(f, &import.path) else {
+                continue;
+            };
+            // `const a = require('./a')` is the module too.
+            let as_whole = (import.name == DEFAULT).then_some((file, NAMESPACE));
+            let mut names: Vec<ModuleName> = vec![(file, &import.name)];
+            names.extend(as_whole);
+            for next in path.map(Some).chain([None]) {
+                let origins = names.iter().map(|&(file, name)| follow(file, name));
+                let origins: Vec<Rc<Origins>> = origins.collect();
+                let Some(next) = next else {
+                    break;
+                };
+                let places = origins.iter().flat_map(|o| o.places());
+                let wholes = places.filter(|&(_, name)| name == Some(NAMESPACE));
+                names = wholes.map(|(file, _)| (file, next.as_str())).collect();
+            }
+        }
     }
 
     /// Where the import `name` of file `fi` is declared, when it has another name there:
@@ -313,7 +376,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The repository file that `path` is in an import of the JS/TS file `f`.
-    fn imported_file(&self, f: &'a IndexFacts, path: &'a str) -> Option<usize> {
+    pub(super) fn imported_file(&self, f: &'a IndexFacts, path: &'a str) -> Option<usize> {
         let targets = self.resolve_js_import(&f.path, path);
         targets.iter().find_map(|t| match *t {
             Target::File(n) => Some(n),
@@ -321,12 +384,29 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Follows `start` to the files declaring it. Modules exporting each other are visited
-    /// once.
+    /// `imported_file`, but not the `Logo.js` next to the `Logo.svg` that `path` names: in
+    /// `./Logo.svg` the extension is that of the file, in `./a.js` and `./a.service` not.
+    /// `styles.css.ts` does stand for `./styles.css`.
+    pub(super) fn imported_code(&self, f: &'a IndexFacts, path: &'a str) -> Option<usize> {
+        let file = self.imported_file(f, path)?;
+        // `./Logo.svg?react`
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+        let is_other = OTHER_FILES
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(extension));
+        let mut found = self.graph.nodes[file].file.split('/');
+        (!is_other || found.any(|part| part.starts_with(name))).then_some(file)
+    }
+
+    /// Follows `start` to the files declaring it, through the paths as `file_of` reads them.
+    /// Modules exporting each other are visited once.
     fn origins_of(
         &self,
         modules: &FastMap<usize, Module<'a>>,
         start: ModuleName<'a>,
+        file_of: impl Fn(&'a IndexFacts, &'a str) -> Option<usize>,
     ) -> Rc<Origins<'a>> {
         let mut found = Vec::new();
         let mut seen: FastSet<ModuleName> = FastSet::default();
@@ -344,7 +424,7 @@ impl<'a> Builder<'a> {
                         file: Some(file),
                         name,
                     }),
-                    Step::From { path, name } => match self.imported_file(module.facts, path) {
+                    Step::From { path, name } => match file_of(module.facts, path) {
                         Some(file) => todo.push((file, name)),
                         None => found.push(Origin::outside(name)),
                     },
@@ -358,6 +438,15 @@ impl<'a> Builder<'a> {
         Rc::new(Origins(found))
     }
 }
+
+/// Extensions of files, imported through a bundler or not, that are not JS/TS: they are not
+/// in the graph.
+const OTHER_FILES: &[&str] = &[
+    "css", "scss", "sass", "less", "styl", "pcss", "svg", "png", "jpg", "jpeg", "gif", "webp",
+    "avif", "ico", "bmp", "woff", "woff2", "ttf", "otf", "eot", "mp3", "mp4", "webm", "ogg", "wav",
+    "pdf", "json", "json5", "jsonc", "yaml", "yml", "toml", "csv", "xml", "html", "md", "mdx",
+    "txt", "graphql", "gql", "wasm", "glsl", "wgsl", "vue", "svelte", "astro",
+];
 
 /// The name of what a file or package exports as `name`, as far as that tells it: a default
 /// export has any.

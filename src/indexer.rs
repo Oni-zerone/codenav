@@ -31,6 +31,7 @@ mod aliases;
 mod fields;
 mod go_packages;
 mod go_types;
+mod js_names;
 mod macro_calls;
 mod origins;
 mod python_names;
@@ -720,6 +721,9 @@ struct Builder<'a> {
     /// file index -> name it imports (JS/TS), or gives to a type (Rust, Python) -> where
     /// that is declared
     origins: Vec<FastMap<&'a str, Rc<origins::Origins<'a>>>>,
+    /// What the JS/TS files export, of the names that others use as values.
+    js_exports: FastMap<origins::ModuleName<'a>, Rc<origins::Origins<'a>>>,
+    js_imports_by_name: js_names::JsImports<'a>,
     fields: fields::Fields<'a>,
     rust: rust_paths::RustModules<'a>,
     python: python_names::PythonModules<'a>,
@@ -773,6 +777,8 @@ impl<'a> Builder<'a> {
             script_files: HashSet::new(),
             reexports: HashMap::new(),
             origins: Vec::new(),
+            js_exports: FastMap::default(),
+            js_imports_by_name: js_names::JsImports::default(),
             fields: fields::Fields::default(),
             rust: rust_paths::RustModules::default(),
             python: python_names::PythonModules::default(),
@@ -786,6 +792,7 @@ impl<'a> Builder<'a> {
         self.map_packages();
         self.collect_imported_files();
         self.find_origins();
+        self.find_js_imports();
         self.find_rust_modules();
         self.find_python_modules();
         self.find_go_packages();

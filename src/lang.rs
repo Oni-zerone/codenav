@@ -227,6 +227,9 @@ const JS_COMMON_QUERY: &str = r#"
 (generator_function_declaration name: (identifier) @binding.pattern)
 (function_expression name: (identifier) @binding.pattern)
 (generator_function name: (identifier) @binding.pattern)
+; Those of classes: only for the names used as values.
+(class_declaration name: (_) @binding.class)
+(class name: (_) @binding.class)
 
 ; Values that may name a top-level constant.
 (identifier) @valueref
@@ -257,6 +260,8 @@ const TS_QUERY: &str = r#"
 (method_signature name: (_) @name) @def.method
 (abstract_method_signature name: (_) @name) @def.method
 (internal_module name: (_) @name) @def.module
+(abstract_class_declaration name: (_) @binding.class)
+(enum_declaration name: (_) @binding.class)
 
 (extends_clause value: (identifier) @base)
 (extends_clause value: (member_expression property: (property_identifier) @base))

@@ -11,9 +11,14 @@ use tree_sitter::Node;
 
 use crate::extract::FUNCTION_KINDS;
 
-/// The local names of a file -> where each is bound.
+/// The local names of a file.
 #[derive(Default)]
-pub(crate) struct LocalNames(HashMap<String, Vec<Binding>>);
+pub(crate) struct LocalNames {
+    /// Name -> where it is bound.
+    bound: HashMap<String, Vec<Binding>>,
+    /// JS/TS: the variables of the top level, which hide nothing.
+    top: HashMap<String, Binding>,
+}
 
 struct Binding {
     /// The bytes where the name has this meaning, but for the scopes inside binding it again.
@@ -24,6 +29,10 @@ struct Binding {
     of: ValueOf,
     /// The member of `of` it is: `a` in `{ a }` and `{ a: b }`.
     member: Option<String>,
+    /// Where the definition starts of the function, class or enum it is.
+    definition: Option<usize>,
+    /// The class of the object it is made as: `Store` of `new Store()`.
+    class: Option<String>,
 }
 
 impl Binding {
@@ -35,6 +44,42 @@ impl Binding {
             loaded: Loaded::No,
             of: ValueOf::Types(Rc::default()),
             member: None,
+            definition: None,
+            class: None,
+        }
+    }
+
+    /// That of the variable `name` or of the function called so, declared by `binder`.
+    fn declared(name: Node, binder: Node, scope: Range<usize>, source: &[u8]) -> Self {
+        let mut binding = Self::plain(scope);
+        if is_declared_function(name, binder) {
+            binding.definition = Some(binder.start_byte());
+        }
+        if binder.kind() != "variable_declarator" || name.kind() != "identifier" {
+            return binding;
+        }
+        let value = binder.child_by_field_name("value");
+        match value.map_or("", |v| v.kind()) {
+            // As in the query of the definitions.
+            "arrow_function" | "function_expression" => {
+                binding.definition = Some(binder.start_byte());
+            }
+            "new_expression" => {
+                let class = value.and_then(|v| v.child_by_field_name("constructor"));
+                let class = class.filter(|c| c.kind() == "identifier");
+                binding.class = class.map(|c| c.utf8_text(source).unwrap_or("").to_string());
+            }
+            _ => {}
+        }
+        binding
+    }
+
+    /// The names of the types of the value; none when it is a member of that or a function.
+    fn types(&self) -> &[String] {
+        match &self.of {
+            _ if self.member.is_some() || self.definition.is_some() => &[],
+            ValueOf::Types(types) if !types.is_empty() => types,
+            _ => self.class.as_slice(),
         }
     }
 }
@@ -68,6 +113,31 @@ impl LocalNames {
         locals.nested()
     }
 
+    /// Those of the classes and enums that `names`, each with the root of its tree, declare
+    /// below the top level or give to a class expression, bound inside it alone. Apart from
+    /// the others: only the values are looked up here.
+    pub fn of_classes(names: &[(Node, Node)], source: &[u8]) -> Self {
+        let mut locals = Self::default();
+        for &(root, name) in names {
+            let around = ancestors(root, name);
+            let Some((&class, around)) = around.split_first() else {
+                continue;
+            };
+            let is_expression = class.kind() == "class";
+            let scope = if is_expression {
+                Some(class)
+            } else {
+                scope_among(around, true)
+            };
+            if let Some(scope) = scope {
+                let mut binding = Binding::plain(scope.byte_range());
+                binding.definition = (!is_expression).then_some(class.start_byte());
+                locals.insert(name.utf8_text(source).unwrap_or("").to_string(), binding);
+            }
+        }
+        locals.nested()
+    }
+
     /// Those of a file of another language: each name with the code where it is bound.
     pub fn of_scopes(scopes: impl IntoIterator<Item = (String, Range<usize>)>) -> Self {
         let mut locals = Self::default();
@@ -78,22 +148,31 @@ impl LocalNames {
     }
 
     fn insert(&mut self, name: String, binding: Binding) {
-        self.0.entry(name).or_default().push(binding);
+        self.bound.entry(name).or_default().push(binding);
     }
 
     fn nested(mut self) -> Self {
-        self.0.values_mut().for_each(nest);
+        self.bound.values_mut().for_each(nest);
         self
     }
 
     fn bind(&mut self, pattern: Node, around: &[Node], source: &[u8]) {
+        let Some(&binder) = around.first() else {
+            return;
+        };
         let Some(scope) = binding_scope(pattern, around) else {
+            if binder.kind() == "variable_declarator" && pattern.kind() == "identifier" {
+                let mut binding = Binding::declared(pattern, binder, 0..0, source);
+                binding.of = value_of(pattern, Some(binder), source);
+                let name = pattern.utf8_text(source).unwrap_or("");
+                self.top.entry(name.to_string()).or_insert(binding);
+            }
             return;
         };
         let loaded = loaded(pattern, around, source);
-        let declarator = around.first().copied();
-        let declarator = declarator.filter(|p| p.kind() == "variable_declarator");
+        let declarator = (binder.kind() == "variable_declarator").then_some(binder);
         let mut patterns = vec![pattern];
+        let mut whole = Binding::declared(pattern, binder, scope.byte_range(), source);
         if pattern.kind() == "formal_parameters" {
             patterns = pattern.named_children(&mut pattern.walk()).collect();
         }
@@ -107,6 +186,7 @@ impl LocalNames {
                 // Another name of a pattern is something in a member of the value.
                 let is_known = member.is_some() || !is_destructuring(pattern);
                 let mut binding = Binding::plain(scope.byte_range());
+                (binding.definition, binding.class) = (whole.definition, whole.class.take());
                 binding.loaded = loaded.clone();
                 binding.member = member;
                 if is_known {
@@ -136,6 +216,29 @@ impl LocalNames {
         (!types.is_empty()).then_some((types, member))
     }
 
+    /// Where the definition starts of the function, class or enum that `name`, a local one, is
+    /// at `byte`.
+    pub fn definition_at(&self, name: &str, byte: usize) -> Option<usize> {
+        self.innermost(name, byte)?.definition
+    }
+
+    /// Whether `name` at `byte` is the one bound here, not in `others`, by the code nearer to it.
+    pub fn covers(&self, others: &Self, name: &str, byte: usize) -> bool {
+        let start = |locals: &Self| locals.innermost(name, byte).map(|b| b.scope.start);
+        // Both scopes are around `byte`: the inner one starts later.
+        start(self).is_some_and(|own| start(others).is_none_or(|other| own >= other))
+    }
+
+    /// The names of the types of the value of `name`, a variable or a parameter, at `byte`.
+    pub fn types_at(&self, name: &str, byte: usize) -> &[String] {
+        let variable = |name: &str, byte| self.innermost(name, byte).or_else(|| self.top.get(name));
+        let binding = variable(name, byte).map(|b| match &b.of {
+            ValueOf::Variable(other, at) if b.member.is_none() => variable(other, *at),
+            _ => Some(b),
+        });
+        binding.flatten().map_or(&[], Binding::types)
+    }
+
     /// Whether `name` is a local one at `byte`.
     pub fn bound_at(&self, name: &str, byte: usize) -> bool {
         self.innermost(name, byte).is_some()
@@ -155,7 +258,7 @@ impl LocalNames {
 
     /// A name can have thousands of bindings in a minified file: they are not all read.
     fn innermost(&self, name: &str, byte: usize) -> Option<&Binding> {
-        let bindings = self.0.get(name)?;
+        let bindings = self.bound.get(name)?;
         let last = bindings.partition_point(|b| b.scope.start <= byte);
         let mut binding = bindings.get(last.checked_sub(1)?)?;
         while binding.scope.end <= byte {
@@ -225,7 +328,12 @@ fn binding_scope<'t>(pattern: Node<'t>, around: &[Node<'t>]) -> Option<Node<'t>>
     }
     let block_scoped = is_block_scoped(pattern, around);
     let own = usize::from(is_declared_function(pattern, binder));
-    let mut around = around[own..].iter().copied();
+    scope_among(&around[own..], block_scoped)
+}
+
+/// The first of the nodes `around` that bounds a name declared there.
+fn scope_among<'t>(around: &[Node<'t>], block_scoped: bool) -> Option<Node<'t>> {
+    let mut around = around.iter().copied();
     around.find(|n| {
         FUNCTION_KINDS.contains(&n.kind())
             || VAR_SCOPE_KINDS.contains(&n.kind())

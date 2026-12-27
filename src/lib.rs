@@ -34,6 +34,8 @@ mod js_modules;
 #[cfg(feature = "indexer")]
 mod js_scopes;
 #[cfg(feature = "indexer")]
+mod js_values;
+#[cfg(feature = "indexer")]
 pub mod live;
 #[cfg(feature = "indexer")]
 pub mod mcp;

@@ -20,6 +20,10 @@ pub(crate) struct JsModule {
     pub(crate) exports: Vec<Export>,
     /// The paths of `export * from 'path'`.
     pub(crate) stars: Vec<String>,
+    /// The names bound at the top level by a `require(…)`, as imports: that of
+    /// `const a = require('./a')`, which stands for the module or what it exports as a
+    /// whole, is of `DEFAULT`.
+    pub(crate) required: Vec<ImportedName>,
 }
 
 /// `import { name as local } from 'path'`; the name of `import local from` is `DEFAULT`, the
@@ -146,9 +150,54 @@ impl JsModule {
             match statement.kind() {
                 "import_statement" => self.add_import(statement, source),
                 "export_statement" => self.add_export(statement, source),
+                "lexical_declaration" | "variable_declaration" => {
+                    for declarator in children(statement, "variable_declarator") {
+                        self.add_required(declarator, source);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// `const a = require('./a')`, `const { b, c: d } = require('./a')` or
+    /// `const e = require('./a').f`.
+    fn add_required(&mut self, declarator: Node, source: &[u8]) -> Option<()> {
+        let pattern = declarator.child_by_field_name("name")?;
+        let mut value = declarator.child_by_field_name("value")?;
+        let mut member = None;
+        if value.kind() == "member_expression" {
+            member = value.child_by_field_name("property");
+            value = value.child_by_field_name("object")?;
+        }
+        let function = value.child_by_field_name("function")?;
+        let path = value.child_by_field_name("arguments")?.named_child(0)?;
+        if path.kind() != "string" || text(function, source) != "require" {
+            return None;
+        }
+        let mut bind = |local: Node, name: String| {
+            self.required.push(ImportedName {
+                local: text(local, source),
+                name,
+                path: text(path, source),
+                is_type: false,
+            });
+        };
+        if pattern.kind() == "identifier" {
+            let name = member.map_or(DEFAULT.to_string(), |m| text(m, source));
+            bind(pattern, name);
+        } else if member.is_none() {
+            for name in children(pattern, "shorthand_property_identifier_pattern") {
+                bind(name, text(name, source));
+            }
+            for pair in children(pattern, "pair_pattern") {
+                let local = pair.child_by_field_name("value");
+                if let Some(local) = local.filter(|l| l.kind() == "identifier") {
+                    bind(local, text(pair.child_by_field_name("key")?, source));
+                }
+            }
+        }
+        Some(())
     }
 
     fn add_import(&mut self, statement: Node, source: &[u8]) {
