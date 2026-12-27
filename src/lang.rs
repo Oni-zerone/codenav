@@ -149,6 +149,7 @@ const RUST_QUERY: &str = r#"
 (call_expression function: (field_expression value: (_) @qualifier field: (field_identifier) @name)) @call
 (call_expression function: (scoped_identifier path: (_) @scope name: (identifier) @name)) @call
 (call_expression function: (generic_function function: (identifier) @name)) @call
+(call_expression function: (generic_function function: (field_expression value: (_) @qualifier field: (field_identifier) @name))) @call
 (call_expression function: (generic_function function: (scoped_identifier path: (_) @scope name: (identifier) @name))) @call
 (macro_invocation macro: (identifier) @name) @call
 (struct_expression name: (type_identifier) @name) @call
@@ -281,6 +282,10 @@ const GO_QUERY: &str = r#"
 (type_spec name: (type_identifier) @name type: (interface_type)) @def.interface
 (type_spec name: (type_identifier) @name) @def.type
 (const_spec name: (identifier) @name) @def.constant
+((source_file (var_declaration (var_spec name: (identifier) @name) @def.constant))
+  (#not-eq? @name "_"))
+((source_file (var_declaration (var_spec_list (var_spec name: (identifier) @name) @def.constant)))
+  (#not-eq? @name "_"))
 
 (call_expression function: (identifier) @name) @call
 (call_expression function: (selector_expression operand: (_) @qualifier field: (field_identifier) @name)) @call

@@ -1,10 +1,11 @@
 //! Where the names a JS/TS file imports are declared, followed by name through the files
 //! that pass them on (barrels: `export { a } from`, `export * from`, or an import exported
-//! again).
+//! again). Those of the aliases in Rust and Python come from `aliases`.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use super::aliases::Alias;
 use super::{Builder, FastMap, FastSet, Target};
 use crate::extract::{IndexFacts, Ref, RefKind};
 use crate::js_modules::{DEFAULT, ExportSource, ImportedName, NAMESPACE};
@@ -28,6 +29,17 @@ impl<'a> Origin<'a> {
             file: None,
             name: known_name(name),
         }
+    }
+}
+
+impl<'a> Origins<'a> {
+    /// Those of a name that stands for the definitions at `places`: their file and name.
+    pub(super) fn declared_in(places: Vec<(usize, &'a str)>) -> Rc<Self> {
+        let origins = places.into_iter().map(|(file, name)| Origin {
+            file: Some(file),
+            name: Some(name),
+        });
+        Rc::new(Origins(origins.collect()))
     }
 }
 
@@ -195,10 +207,23 @@ impl<'a> Builder<'a> {
     }
 
     /// `defs_named` for the reference `r`: a member (`x.f()`) or a local binding with the
-    /// name of a renamed import is not that import.
-    pub(super) fn defs_meant(&self, fi: usize, r: &Ref) -> Cow<'_, [usize]> {
-        if r.qualifier.is_some() {
-            return Cow::Borrowed(self.names.get(&r.name).map_or(&[][..], Vec::as_slice));
+    /// name of a renamed import is not that import. `alias` is the one it starts with, in
+    /// Rust and Python.
+    pub(super) fn defs_meant(
+        &self,
+        fi: usize,
+        r: &'a Ref,
+        alias: Option<&Alias>,
+    ) -> Cow<'_, [usize]> {
+        let is_js = self.facts[fi].lang.family() == Lang::JavaScript.family();
+        match alias {
+            Some(alias) if r.qualifier.is_none() => {
+                return Cow::Owned(self.defs_of_alias(fi, &r.name, alias));
+            }
+            _ if r.qualifier.is_some() || !is_js => {
+                return Cow::Borrowed(self.names.get(&r.name).map_or(&[][..], Vec::as_slice));
+            }
+            _ => {}
         }
         let mut defs = self.defs_named(fi, &r.name);
         if is_shadowed(r)

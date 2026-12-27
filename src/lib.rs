@@ -22,6 +22,8 @@ pub mod extract;
 #[cfg(feature = "indexer")]
 mod git;
 #[cfg(feature = "indexer")]
+mod go_names;
+#[cfg(feature = "indexer")]
 mod import_uses;
 #[cfg(feature = "indexer")]
 pub mod indexer;
@@ -43,6 +45,10 @@ mod python_scopes;
 pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;
+#[cfg(feature = "indexer")]
+mod rust_macros;
+#[cfg(feature = "indexer")]
+mod rust_names;
 #[cfg(all(test, feature = "indexer"))]
 mod test_git;
 #[cfg(feature = "indexer")]

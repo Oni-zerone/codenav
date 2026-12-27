@@ -70,7 +70,14 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    names imported through JS/TS barrels or with an alias are followed one by one;
 ///    Rust `name!(…)` only goes to macros;
 ///    the signature of a JS/TS function ends where its body starts.
-pub const ANALYSIS_VERSION: u32 = 7;
+/// 8: an associated type of Rust never owns the methods of an `impl`;
+///    Rust method calls with a turbofish;
+///    names imported with an alias are followed in Rust and Python too;
+///    uses of the constants of Rust and Go, whose package variables have a node;
+///    the variants of a Rust enum are uses of it;
+///    calls, constants and variants in the arguments of Rust macros are linked, as `inferred`;
+///    the result type of a Go function tells whose method is called on it.
+pub const ANALYSIS_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]

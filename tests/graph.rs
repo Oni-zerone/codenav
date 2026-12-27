@@ -982,6 +982,105 @@ fn a_rust_macro_call_only_goes_to_a_macro() {
 }
 
 #[test]
+fn a_rust_method_is_not_the_child_of_a_type_declared_in_it() {
+    let repo = indexed(
+        "visitor",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod de;\npub mod local;\npub mod value;\npub fn helper() {}\n",
+            ),
+            (
+                "src/value.rs",
+                "pub enum Value { Null }\npub struct Shape;\n",
+            ),
+            (
+                "src/de.rs",
+                "use crate::helper;\nuse crate::value::Value;\n\
+                 impl<'de> Deserialize<'de> for Value {\n    fn deserialize() -> Value {\n\
+                 \x20       struct ValueVisitor;\n\
+                 \x20       impl<'de> Visitor<'de> for ValueVisitor {\n\
+                 \x20           type Value = Value;\n\
+                 \x20           fn visit(self) -> Value { helper(); Value::Null }\n\
+                 \x20       }\n        ValueVisitor.visit()\n    }\n}\n",
+            ),
+            (
+                "src/local.rs",
+                "use crate::helper;\nuse crate::value::Shape;\n\
+                 impl Shape {\n    fn draw(&self) {\n        struct Shape;\n        helper();\n    }\n}\n",
+            ),
+        ],
+    );
+    let ids: Vec<String> = exported(&repo.0)["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    for id in [
+        "src/de.rs::Value::deserialize",
+        "src/de.rs::Value::deserialize::ValueVisitor::visit",
+    ] {
+        assert!(ids.iter().any(|i| i == id), "{id}: {ids:#?}");
+    }
+    // They climb the parents: with a cycle they would not return.
+    for name in ["impact_analysis", "tests_for"] {
+        let (ok, out) = tool_text_in(&repo.0, name, json!({"id": "src/lib.rs::helper"}));
+        assert!(ok, "{name}: {out}");
+    }
+    let calls = calls_of(&repo, "src/de.rs::Value::deserialize::ValueVisitor::visit");
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("src/lib.rs::helper [8]")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn an_associated_type_is_not_what_a_bare_name_means() {
+    let repo = indexed(
+        "associated",
+        &[
+            (
+                "src/item.rs",
+                "pub struct Item;\npub struct Error;\npub struct ParseFailed;\npub struct Small;\n",
+            ),
+            (
+                // In an `impl`.
+                "src/one.rs",
+                "use crate::item::{Item, Small};\npub struct Rows;\n\
+                 impl Iterator for Rows {\n    type Item = u8;\n}\n\
+                 impl Clone for Item {\n    fn clone(&self) -> Item { Item }\n}\n\
+                 impl TryFrom<u8> for Small {\n    type Error = u8;\n}\n",
+            ),
+            (
+                // In a trait.
+                "src/two.rs",
+                "use crate::item::Item;\npub trait Source { type Item; }\n\
+                 impl Drop for Item {\n    fn drop(&mut self) {}\n}\n",
+            ),
+            (
+                // Nor is a trait of another crate the struct called so.
+                "src/three.rs",
+                "use crate::item::ParseFailed;\nimpl std::error::Error for ParseFailed {}\n",
+            ),
+        ],
+    );
+    let graph = exported(&repo.0);
+    let nodes = graph["nodes"].as_array().unwrap();
+    for id in ["src/one.rs::Item::clone", "src/two.rs::Item::drop"] {
+        let node = nodes.iter().find(|n| n["id"] == id);
+        let parent = node.unwrap_or_else(|| panic!("{id}: {nodes:#?}"))["parent"].as_u64();
+        let parent = &nodes[parent.unwrap() as usize];
+        assert_eq!(parent["id"], "src/item.rs::Item", "{id}");
+    }
+    let edges = graph["edges"].as_array().unwrap();
+    let inherits: Vec<&Value> = edges.iter().filter(|e| e["kind"] == "inherits").collect();
+    assert!(inherits.is_empty(), "{inherits:#?}");
+}
+
+#[test]
 fn calls_through_a_barrel_follow_the_name() {
     let base = [
         (
@@ -4750,6 +4849,10 @@ fn every_structured_tool_respects_token_budget() {
         );
         truncated += 1;
 
+        // Nearly the whole graph may be more than the maximum: then none is suggested.
+        if notice.contains("the full output exceeds the max token_budget=") {
+            continue;
+        }
         // The suggested budget really shows everything.
         let suggested: usize = notice
             .split("token_budget=")
@@ -6464,7 +6567,7 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
         text.trim_end(),
         "name: far\n\
          note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
-         every use (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+         every use (functions passed as values, variables of a Python module, types in Rust macros): \
          check with grep\n\
          usages:\n  \
            - in: s/sel.test.ts; kind: string; lines: 2\n\
@@ -6527,8 +6630,8 @@ fn uses_lists_the_lines_using_each_name() {
          \n\
          s/b.ts::b: no uses found\n\
          s/b.ts:4: export function b(list) {  [definition]\n\
-         note: the graph does not link every use (functions passed as values, constants outside \
-         JS/TS, uses in Rust macros): check with grep\n"
+         note: the graph does not link every use (functions passed as values, variables of \
+         a Python module, types in Rust macros): check with grep\n"
     );
     let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
     assert_eq!(code, Some(0), "{text}");
@@ -6987,17 +7090,17 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
         "usages-symbols-unlinked",
         &[(
             "src/lib.rs",
-            "const MAX: u32 = 3;\npub fn f() -> u32 { MAX }\n".into(),
+            "fn far() {}\npub fn f() -> fn() { far }\n".into(),
         )],
     );
-    let (usages, v) = usages_in(&repo.0, json!({ "name": "MAX" }));
+    let (usages, v) = usages_in(&repo.0, json!({ "name": "far" }));
     assert!(usages.is_empty(), "{v}");
     assert_eq!(v["symbols"][0]["uses"], json!([]), "{v}");
     assert_eq!(
         v["note"],
-        "\"MAX\" is not used as a member, key or string in JS/TS, Python and Rust files; \
-         no uses found of the symbol called \"MAX\", but the graph does not link every use \
-         (functions passed as values, constants outside JS/TS, uses in Rust macros): \
+        "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
+         no uses found of the symbol called \"far\", but the graph does not link every use \
+         (functions passed as values, variables of a Python module, types in Rust macros): \
          check with grep"
     );
 }
@@ -7770,4 +7873,162 @@ fn search_symbols_points_to_find_usages_for_members() {
         text.contains("note: no symbol named \"gravel\"; no matches\n"),
         "{text}"
     );
+}
+
+/// What `impact_analysis` says depends on `id`, sorted: `user (function) via called_by [depth 1]`.
+fn affected_by(repo: &TempRepo, id: &str) -> Vec<String> {
+    let v = json_in(repo, "impact_analysis", json!({ "id": id }));
+    let files = v["by_file"].as_object().unwrap().values();
+    let mut affected: Vec<String> = files
+        .flat_map(|symbols| symbols.as_array().unwrap())
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    affected.sort();
+    affected
+}
+
+#[test]
+fn a_rust_method_called_with_a_turbofish_is_linked() {
+    let repo = indexed(
+        "rust-turbofish",
+        &[(
+            "src/lib.rs",
+            "pub struct S;\nimpl S {\n    pub fn pick<T: Default>(&self) -> T { T::default() }\n}\n\
+             pub fn turbo(s: &S) -> u8 { s.pick::<u8>() }\npub fn plain(s: &S) -> u8 { s.pick() }\n\
+             pub fn chain(s: &S) -> u8 {\n    s\n        .pick::<u8>()\n}\n",
+        )],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/lib.rs::S::pick"),
+        [
+            "chain (function) via called_by [depth 1, inferred]",
+            "plain (function) via called_by [depth 1, inferred]",
+            "turbo (function) via called_by [depth 1, inferred]",
+        ]
+    );
+    // The line of the name, not the one where the chain starts.
+    let (_, text) = uses_in(&repo.0, &["S::pick"]);
+    assert!(text.contains("\nsrc/lib.rs:9: .pick::<u8>()  "), "{text}");
+}
+
+#[test]
+fn calls_through_an_alias_are_linked_in_python_and_rust() {
+    let repo = indexed(
+        "python-rust-alias",
+        &[
+            ("m.py", "def far():\n    return 1\n"),
+            (
+                "q.py",
+                "from m import far as f\n\ndef user():\n    return f()\n",
+            ),
+            ("src/m.rs", "pub fn far() -> u8 { 1 }\n"),
+            (
+                "src/lib.rs",
+                "mod m;\nuse m::far as f;\npub fn user() -> u8 { f() }\n",
+            ),
+        ],
+    );
+    for id in ["m.py::far", "src/m.rs::far"] {
+        assert_eq!(
+            affected_by(&repo, id),
+            ["user (function) via called_by [depth 1]"],
+            "{id}"
+        );
+    }
+    let (_, text) = uses_in(&repo.0, &["m.py::far", "src/m.rs::far"]);
+    assert!(text.contains("\nq.py:4: return f()\n"), "{text}");
+    assert!(
+        text.contains("\nsrc/lib.rs:3: pub fn user() -> u8 { f() }\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn uses_of_rust_and_go_constants_are_references() {
+    let repo = indexed(
+        "rust-go-constants",
+        &[
+            ("go.mod", "module app\n"),
+            (
+                "src/lib.rs",
+                "pub const LIMIT: usize = 3;\npub fn cap(n: usize) -> usize { n.min(LIMIT) }\n",
+            ),
+            (
+                "a.go",
+                "package a\n\nconst Limit = 3\n\nvar Names = []string{}\n\n\
+                 func Cap(n int) int { return n + Limit }\n",
+            ),
+            (
+                "b/b.go",
+                "package b\n\nimport \"app\"\n\nfunc All() []string { return a.Names }\n",
+            ),
+        ],
+    );
+    for (id, user) in [
+        ("src/lib.rs::LIMIT", "cap"),
+        ("a.go::Limit", "Cap"),
+        ("a.go::Names", "All"),
+    ] {
+        assert_eq!(
+            affected_by(&repo, id),
+            [format!("{user} (function) via referenced_by [depth 1]")],
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn naming_a_variant_is_a_use_of_the_rust_enum() {
+    let repo = indexed(
+        "rust-variants",
+        &[
+            ("src/k.rs", "pub enum Kind { A, B }\n"),
+            (
+                "src/lib.rs",
+                "pub mod k;\nuse k::Kind::{A, B};\npub fn only() -> usize { let _x = A; 1 }\n\
+                 pub fn full() -> usize { let _x = k::Kind::B; 1 }\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/k.rs::Kind"),
+        [
+            "full (function) via referenced_by [depth 1]",
+            "only (function) via referenced_by [depth 1]",
+        ]
+    );
+}
+
+#[test]
+fn a_call_in_the_arguments_of_a_rust_macro_is_linked() {
+    let repo = indexed(
+        "rust-macro-arguments",
+        &[(
+            "src/lib.rs",
+            "pub fn inner() -> u8 { 1 }\npub fn outer() { println!(\"{}\", inner()); }\n\
+             pub fn text() { println!(\"inner()\"); }\n\
+             #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check() { assert_eq!(inner(), 1); }\n}\n",
+        )],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/lib.rs::inner"),
+        [
+            "outer (function) via called_by [depth 1, inferred]",
+            "tests::check (function) via called_by [depth 1, inferred]",
+        ]
+    );
+}
+
+#[test]
+fn a_go_method_called_on_the_result_of_a_function_is_linked() {
+    let source = "package a\n\ntype C struct{ n int }\n\nfunc New() *C { return &C{} }\n\n\
+                  func (c *C) Add(n int) *C { c.n += n; return c }\n\n\
+                  func User() *C {\n\treturn New().\n\t\tAdd(1)\n}\n";
+    let repo = indexed("go-chain", &[("a.go", source)]);
+    assert_eq!(
+        affected_by(&repo, "a.go::C::Add"),
+        ["User (function) via called_by [depth 1]"]
+    );
+    let (_, text) = uses_in(&repo.0, &["a.go::C::Add"]);
+    assert!(text.contains("\na.go:11: Add(1)\n"), "{text}");
 }

@@ -9,11 +9,13 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, anyhow};
 use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
+use crate::go_names::GoNames;
 use crate::graph::SymKind;
 use crate::js_modules::{JsModule, js_module};
 use crate::lang::Lang;
 use crate::members::{Members, members_of};
-use crate::python_scopes::PythonScopes;
+use crate::python_scopes::{ImportedName, PythonImport, PythonScopes};
+use crate::rust_names::{RustNames, rust_names};
 
 #[derive(Debug, Clone)]
 pub struct Def {
@@ -58,11 +60,19 @@ pub struct Ref {
     pub is_static: bool,
     /// The whole qualifier as written (`self.graph`, `pkg.utils`, `crate::store`).
     pub qualifier_path: Option<String>,
-    /// JS/TS: the first name of the reference (the qualifier's root, or the name itself)
-    /// is a local binding there (a parameter or variable), not a global.
+    /// JS/TS and Rust: the first name of the reference (the qualifier's root, or the name
+    /// itself) is a local binding there (a parameter or variable), not a global.
     pub local_root: bool,
     pub byte: usize,
     pub line: u32,
+}
+
+impl Ref {
+    /// The first name of the reference: its qualifier up to one of `separators`, or its own.
+    pub(crate) fn root(&self, separators: &[char]) -> &str {
+        let path = self.qualifier_path.as_deref().unwrap_or(&self.name);
+        path.split(separators).next().unwrap_or(path)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,14 +112,70 @@ pub struct FileFacts {
     pub members: Members,
 }
 
+/// A name or path used as a value, which may be a constant (Rust, Go).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValueUse {
+    /// `["limits", "MAX"]`
+    pub path: Vec<String>,
+    /// Where the path starts.
+    pub byte: usize,
+    pub line: u32,
+    /// Among the arguments of a macro, which are tokens and not surely code.
+    pub in_macro: bool,
+}
+
+impl ValueUse {
+    pub fn new(path: Vec<String>, node: Node) -> Self {
+        ValueUse {
+            path,
+            byte: node.start_byte(),
+            line: node.start_position().row as u32 + 1,
+            in_macro: false,
+        }
+    }
+}
+
 /// The facts of a file with those only the indexer uses, kept apart because every field
 /// of `FileFacts` is public.
 pub(crate) struct IndexFacts {
     file: FileFacts,
     /// JS/TS: what the file imports and exports, by name.
     pub js_module: JsModule,
+    pub rust_names: RustNames,
+    pub python_names: PythonNames,
+    pub go_names: GoNames,
     /// Rust: where the macro calls (`name!(…)`) among `refs` start.
     macro_calls: HashSet<usize>,
+}
+
+/// The imports of a Python file, and which of them its references start with.
+#[derive(Default)]
+pub(crate) struct PythonNames {
+    pub imports: Vec<PythonImport>,
+    /// Where a reference starts with an imported name -> what that stands for.
+    pub used: HashMap<usize, ImportedName>,
+}
+
+impl PythonNames {
+    fn new(scopes: PythonScopes, refs: &[Ref], source: &[u8]) -> Self {
+        let names = scopes.imported_names();
+        let mut used = HashMap::new();
+        for r in refs {
+            // In `m.Base` the name says nothing without `m`.
+            let is_member = r.byte > 0 && source[r.byte - 1] == b'.';
+            let root = r.root(&['.']);
+            if !is_member
+                && names.contains(root)
+                && let Some(imported) = scopes.imported(root, r.byte)
+            {
+                used.insert(r.byte, imported);
+            }
+        }
+        PythonNames {
+            used,
+            imports: scopes.into_imports(),
+        }
+    }
 }
 
 impl IndexFacts {
@@ -429,7 +495,7 @@ fn token_access_kind(token: Node) -> Option<MemberUseKind> {
 
 /// The token after a macro's `::<…>` turbofish starting at `token`, or `token` itself
 /// when no turbofish starts there.
-fn skip_turbofish(token: Option<Node>) -> Option<Node> {
+pub(crate) fn skip_turbofish(token: Option<Node>) -> Option<Node> {
     let open = token
         .filter(|t| t.kind() == "::")
         .and_then(|colons| colons.next_sibling())
@@ -541,18 +607,21 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
             let Some(name_node) = caps.get("name") else {
                 continue;
             };
-            facts.defs.push(Def {
-                kind,
-                name: text(*name_node),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                start_line: node.start_position().row as u32 + 1,
-                end_line: node.end_position().row as u32 + 1,
-                signature: signature_of(node, lang, node.start_byte(), source),
-                doc: doc_of(node, source),
-                owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
-                exported: lang.family() == Lang::JavaScript.family() && has_export_ancestor(node),
-            });
+            for (name, range) in declared_names(node, *name_node, source) {
+                facts.defs.push(Def {
+                    kind,
+                    name,
+                    start_byte: range.start,
+                    end_byte: range.end,
+                    start_line: node.start_position().row as u32 + 1,
+                    end_line: node.end_position().row as u32 + 1,
+                    signature: signature_of(node, lang, node.start_byte(), source),
+                    doc: doc_of(node, source),
+                    owner: caps.get("owner").map(|n| simple_type_name(&text(*n))),
+                    exported: lang.family() == Lang::JavaScript.family()
+                        && has_export_ancestor(node),
+                });
+            }
         } else if let Some(node) = caps.get("impl") {
             let Some(ty) = caps.get("impl.type") else {
                 continue;
@@ -653,12 +722,16 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
         }
     }
 
+    let mut names = RustNames::default();
+    if lang == Lang::Rust {
+        (names, locals) = rust_names(&tree, source);
+    }
+    let mut go_names = GoNames::default();
+    if lang == Lang::Go {
+        go_names = GoNames::new(&tree, source);
+    }
     for r in &mut facts.refs {
-        let root = r
-            .qualifier_path
-            .as_deref()
-            .map_or(r.name.as_str(), |p| p.split(['.', '?']).next().unwrap_or(p));
-        r.local_root = locals.bound_at(root, r.byte);
+        r.local_root = locals.bound_at(r.root(&['.', '?', ':']), r.byte);
     }
     // A value ref shadowed by a local binding of an enclosing function is not the constant.
     facts.refs.extend(
@@ -701,9 +774,16 @@ pub(crate) fn index_facts(path: &str, lang: Lang, source: &[u8]) -> Result<Index
     } else {
         JsModule::default()
     };
+    let python_names = match python_scopes {
+        Some(scopes) => PythonNames::new(scopes, &facts.refs, source),
+        None => PythonNames::default(),
+    };
     Ok(IndexFacts {
         file: facts,
         js_module,
+        rust_names: names,
+        python_names,
+        go_names,
         macro_calls,
     })
 }
@@ -718,10 +798,10 @@ pub(crate) const FUNCTION_KINDS: &[&str] = &[
     "generator_function",
 ];
 
-/// The names bound below the top level of a JS/TS file -> the byte ranges where they hide
-/// the file's own.
+/// The names bound below the top level of a file -> the byte ranges where they hide the
+/// file's own.
 #[derive(Default)]
-struct LocalNames(HashMap<String, Vec<(usize, usize)>>);
+pub(crate) struct LocalNames(HashMap<String, Vec<(usize, usize)>>);
 
 impl LocalNames {
     /// Binds the names of `pattern` in `scope` (none at the top level).
@@ -730,12 +810,16 @@ impl LocalNames {
         let mut names = Vec::new();
         pattern_names(pattern, source, &mut names);
         for name in names {
-            let ranges = self.0.entry(name).or_default();
-            ranges.push((scope.start_byte(), scope.end_byte()));
+            self.insert(name, scope.byte_range());
         }
     }
 
-    fn bound_at(&self, name: &str, byte: usize) -> bool {
+    pub fn insert(&mut self, name: String, scope: Range<usize>) {
+        let ranges = self.0.entry(name).or_default();
+        ranges.push((scope.start, scope.end));
+    }
+
+    pub fn bound_at(&self, name: &str, byte: usize) -> bool {
         let ranges = self.0.get(name);
         ranges.is_some_and(|r| r.iter().any(|&(s, e)| s <= byte && byte < e))
     }
@@ -867,6 +951,24 @@ fn has_export_ancestor(node: Node) -> bool {
         }
     }
     false
+}
+
+/// The names that `node`, a declaration matched with `name`, declares, and the bytes of each:
+/// the whole node, unless it is a Go `const A, B = 1, 2` or `var A, B int`. There every name
+/// is its own range, and all are read here, since the query may match only the first.
+fn declared_names(node: Node, name: Node, source: &[u8]) -> Vec<(String, Range<usize>)> {
+    let text = |n: Node| n.utf8_text(source).unwrap_or("").to_string();
+    if matches!(node.kind(), "const_spec" | "var_spec") {
+        let mut cursor = node.walk();
+        let names = node.children_by_field_name("name", &mut cursor);
+        // The commas have the field too.
+        let names: Vec<Node> = names.filter(|n| n.is_named()).collect();
+        if names.len() > 1 {
+            let names = names.into_iter().map(|n| (text(n), n.byte_range()));
+            return names.filter(|(name, _)| name != "_").collect();
+        }
+    }
+    vec![(text(name), node.byte_range())]
 }
 
 /// The same node can match several definition patterns (e.g. a Go `type_spec`
