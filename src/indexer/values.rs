@@ -55,6 +55,9 @@ impl<'a> Builder<'a> {
         if targets.len() > MAX_AMBIGUOUS {
             return;
         }
+        if value.in_macro {
+            confidence = confidence.min(Confidence::Inferred);
+        }
         if targets.len() > 1 {
             confidence = Confidence::Ambiguous;
         }

@@ -74,7 +74,8 @@ const JSON_FORMAT_VERSION: u32 = 3;
 ///    Rust method calls with a turbofish;
 ///    names imported with an alias are followed in Rust and Python too;
 ///    uses of the constants of Rust and Go, whose package variables have a node;
-///    the variants of a Rust enum are uses of it.
+///    the variants of a Rust enum are uses of it;
+///    calls, constants and variants in the arguments of Rust macros are linked, as `inferred`.
 pub const ANALYSIS_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]

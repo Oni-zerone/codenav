@@ -40,7 +40,9 @@ priority: same file → imported files → same directory → same crate (Rust) 
 - `self.foo()` / `this.foo()`: members of the current type come first;
 - `foo()` never goes to a method, even inside a method called `foo`, except in Swift, where
   `self` is implicit;
-- `foo!(…)` (Rust) only goes to a `macro_rules! foo`;
+- `foo!(…)` (Rust) only goes to a `macro_rules! foo`; the calls, constants and variants among its
+  arguments (`assert_eq!(far(), 1)`) are linked too, at most as `inferred` since a macro may do
+  anything with them; not in the body of `macro_rules!`, nor in `quote!` and `stringify!`;
 - `store.New()` (Go), `utils.helper()` (Python): the qualifier may be a package/module;
 - JS/TS respect module scope: a symbol from another file is a candidate only if it is top-level
   and exported (`export`, `export { … }`, `export default`) and, for a bare name (`f()`,
@@ -493,6 +495,8 @@ Claude Code, copy `skills/codenav/` to `~/.claude/skills/` (or `.claude/skills/`
 | `src/indexer.rs` | Repository walk, parallel extraction (rayon), cross-file resolution, graph construction, facts cache for incremental updates |
 | `src/indexer/fields.rs` | Field nodes and the `reads`/`writes` edges to them |
 | `src/indexer/aliases.rs` | What the names given by an import alias stand for in Rust and Python |
+| `src/rust_macros.rs` | The calls, constants and variants among the arguments of Rust macros |
+| `src/indexer/macro_calls.rs` | The `calls` edges from the arguments of Rust macros |
 | `src/indexer/rust_paths.rs` | What a Rust path means, followed through modules, `use` declarations and re-exports |
 | `src/indexer/python_names.rs` | What an imported name stands for in Python, followed through packages |
 | `src/indexer/go_packages.rs` | The Go packages of the repository, and what imports and names mean in them |
@@ -535,7 +539,8 @@ import resolution in `indexer.rs`.
   those in files that reference the owner, which these often do not.
 - Some uses of a function, type or constant get no edge, so `get_neighbors`, `impact_analysis` and
   the `symbols` of `find_usages` and `codenav uses` miss them: a function passed as a value
-  (`list.map(far)`), anything inside a Rust macro (`vec![far()]`), the variables of a Python module,
+  (`list.map(far)`), a type named inside a Rust macro (`vec![Far { x: 1 }]`), the variables of a
+  Python module,
   and calls through another name: a Go import alias (`s.Far()` after `s "app/store"`), a module
   (`ns.far()` after `import * as ns`), a default import with a name of its own when the module
   exports an expression (`export default memo(Card)`). The imports listed are those naming the symbol, or the name a

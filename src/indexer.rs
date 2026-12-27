@@ -30,6 +30,7 @@ use crate::vcs;
 mod aliases;
 mod fields;
 mod go_packages;
+mod macro_calls;
 mod origins;
 mod python_names;
 mod rust_paths;
@@ -1738,6 +1739,7 @@ impl<'a> Builder<'a> {
                     self.add_edge(scope, t, kind, r.line, conf, Some(fi));
                 }
             }
+            self.resolve_macro_calls(fi);
             self.mark_imported_files(fi, false);
         }
     }

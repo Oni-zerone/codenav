@@ -120,6 +120,8 @@ pub(crate) struct ValueUse {
     /// Where the path starts.
     pub byte: usize,
     pub line: u32,
+    /// Among the arguments of a macro, which are tokens and not surely code.
+    pub in_macro: bool,
 }
 
 impl ValueUse {
@@ -128,6 +130,7 @@ impl ValueUse {
             path,
             byte: node.start_byte(),
             line: node.start_position().row as u32 + 1,
+            in_macro: false,
         }
     }
 }
@@ -492,7 +495,7 @@ fn token_access_kind(token: Node) -> Option<MemberUseKind> {
 
 /// The token after a macro's `::<…>` turbofish starting at `token`, or `token` itself
 /// when no turbofish starts there.
-fn skip_turbofish(token: Option<Node>) -> Option<Node> {
+pub(crate) fn skip_turbofish(token: Option<Node>) -> Option<Node> {
     let open = token
         .filter(|t| t.kind() == "::")
         .and_then(|colons| colons.next_sibling())

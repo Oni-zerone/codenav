@@ -114,15 +114,7 @@ impl<'a> Builder<'a> {
             return Vec::new();
         };
         if self.facts[fi].lang == Lang::Rust {
-            let names = path.split("::").map(|name| match name.split_once('<') {
-                Some((name, _)) => name.trim(),
-                None => name.trim(),
-            });
-            let path: Vec<&str> = names
-                .filter(|name| !name.is_empty())
-                .chain([r.name.as_str()])
-                .collect();
-            return self.rust_path(fi, r.byte, self.file_nodes[fi], &path);
+            return self.rust_path(fi, r.byte, self.file_nodes[fi], &rust_names_of(r));
         }
         let mut members = alias.means.clone();
         for name in path.split('.').skip(1).chain([r.name.as_str()]) {
@@ -201,6 +193,19 @@ impl<'a> Builder<'a> {
         let def = &self.facts[fi].defs[node - self.def_nodes[fi][0]];
         (self.file_nodes[fi], &def.name)
     }
+}
+
+/// The names in the path of `r`, a Rust call: `["Buffer", "new"]` for `Buffer::<u8>::new`.
+pub(super) fn rust_names_of(r: &Ref) -> Vec<&str> {
+    let path = r.qualifier_path.as_deref().unwrap_or("");
+    let names = path.split("::").map(|name| match name.split_once('<') {
+        Some((name, _)) => name.trim(),
+        None => name.trim(),
+    });
+    names
+        .filter(|name| !name.is_empty())
+        .chain([r.name.as_str()])
+        .collect()
 }
 
 #[cfg(test)]

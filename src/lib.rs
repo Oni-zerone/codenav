@@ -46,6 +46,8 @@ pub mod query;
 #[cfg(feature = "indexer")]
 pub mod resolve;
 #[cfg(feature = "indexer")]
+mod rust_macros;
+#[cfg(feature = "indexer")]
 mod rust_names;
 #[cfg(all(test, feature = "indexer"))]
 mod test_git;

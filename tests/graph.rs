@@ -4849,6 +4849,10 @@ fn every_structured_tool_respects_token_budget() {
         );
         truncated += 1;
 
+        // Nearly the whole graph may be more than the maximum: then none is suggested.
+        if notice.contains("the full output exceeds the max token_budget=") {
+            continue;
+        }
         // The suggested budget really shows everything.
         let suggested: usize = notice
             .split("token_budget=")
@@ -6563,7 +6567,7 @@ fn find_usages_lists_apart_the_uses_of_symbols_with_the_name() {
         text.trim_end(),
         "name: far\n\
          note: no uses found of 1 of the 2 symbols called \"far\", but the graph does not link \
-         every use (functions passed as values, variables of a Python module, uses in Rust macros): \
+         every use (functions passed as values, variables of a Python module, types in Rust macros): \
          check with grep\n\
          usages:\n  \
            - in: s/sel.test.ts; kind: string; lines: 2\n\
@@ -6627,7 +6631,7 @@ fn uses_lists_the_lines_using_each_name() {
          s/b.ts::b: no uses found\n\
          s/b.ts:4: export function b(list) {  [definition]\n\
          note: the graph does not link every use (functions passed as values, variables of \
-         a Python module, uses in Rust macros): check with grep\n"
+         a Python module, types in Rust macros): check with grep\n"
     );
     let (code, text) = uses_in(&repo.0, &[FAR, "--no-tests"]);
     assert_eq!(code, Some(0), "{text}");
@@ -7096,7 +7100,7 @@ fn find_usages_says_that_an_unused_symbol_may_have_uses() {
         v["note"],
         "\"far\" is not used as a member, key or string in JS/TS, Python and Rust files; \
          no uses found of the symbol called \"far\", but the graph does not link every use \
-         (functions passed as values, variables of a Python module, uses in Rust macros): \
+         (functions passed as values, variables of a Python module, types in Rust macros): \
          check with grep"
     );
 }
@@ -7991,6 +7995,26 @@ fn naming_a_variant_is_a_use_of_the_rust_enum() {
         [
             "full (function) via referenced_by [depth 1]",
             "only (function) via referenced_by [depth 1]",
+        ]
+    );
+}
+
+#[test]
+fn a_call_in_the_arguments_of_a_rust_macro_is_linked() {
+    let repo = indexed(
+        "rust-macro-arguments",
+        &[(
+            "src/lib.rs",
+            "pub fn inner() -> u8 { 1 }\npub fn outer() { println!(\"{}\", inner()); }\n\
+             pub fn text() { println!(\"inner()\"); }\n\
+             #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check() { assert_eq!(inner(), 1); }\n}\n",
+        )],
+    );
+    assert_eq!(
+        affected_by(&repo, "src/lib.rs::inner"),
+        [
+            "outer (function) via called_by [depth 1, inferred]",
+            "tests::check (function) via called_by [depth 1, inferred]",
         ]
     );
 }

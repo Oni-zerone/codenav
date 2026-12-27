@@ -6,7 +6,8 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use crate::extract::{LocalNames, ValueUse};
+use crate::extract::{LocalNames, Ref, ValueUse};
+use crate::rust_macros::{MacroUses, read_arguments};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RustNames {
@@ -21,6 +22,8 @@ pub(crate) struct RustNames {
     /// The names and paths used as values, which may be constants or variants of an enum;
     /// not those of variables.
     pub values: Vec<ValueUse>,
+    /// The calls in the arguments of macros.
+    pub macro_calls: Vec<Ref>,
 }
 
 /// A name brought in scope by a `use`, or every name of a module or enum.
@@ -50,6 +53,7 @@ pub(crate) fn rust_names(tree: &Tree, source: &[u8]) -> (RustNames, LocalNames) 
         source,
         around: Vec::new(),
         names: RustNames::default(),
+        values: Vec::new(),
         locals: LocalNames::default(),
         bound: HashSet::new(),
     };
@@ -98,6 +102,8 @@ struct Reader<'t, 's> {
     /// The nodes around the one being read, outermost first.
     around: Vec<Node<'t>>,
     names: RustNames,
+    /// The names and paths used as values outside macros, also those of variables.
+    values: Vec<Node<'t>>,
     locals: LocalNames,
     /// Where the names bound by a pattern are.
     bound: HashSet<usize>,
@@ -105,21 +111,34 @@ struct Reader<'t, 's> {
 
 impl<'t> Reader<'t, '_> {
     fn finish(mut self) -> (RustNames, LocalNames) {
+        for call in &mut self.names.macro_calls {
+            call.local_root = self.locals.bound_at(call.root(&['.', '?', ':']), call.byte);
+        }
         let (bound, locals) = (&self.bound, &self.locals);
+        let is_bound =
+            |name: &str, byte: usize| bound.contains(&byte) || locals.bound_at(name, byte);
+        // Most are variables: only the others get a path.
+        let source = self.source;
+        self.values.retain(|&node| {
+            let is_name = matches!(node.kind(), "identifier" | "type_identifier");
+            !is_name || !is_bound(node.utf8_text(source).unwrap_or(""), node.start_byte())
+        });
+        let values = self.values.into_iter();
+        let values = values.filter_map(|n| Some(ValueUse::new(path_of(n, source)?, n)));
+        self.names.values.extend(values);
         self.names.values.retain(|v| {
             // A variable does not hide a module: `limits::MAX` is not of a `limits` around.
             let may_be_local = v.path.len() == 1 || v.path[0].starts_with(char::is_uppercase);
-            !bound.contains(&v.byte) && !(may_be_local && locals.bound_at(&v.path[0], v.byte))
+            !(may_be_local && is_bound(&v.path[0], v.byte)) && !bound.contains(&v.byte)
         });
+        self.names.values.sort_by_key(|v| v.byte);
         (self.names, self.locals)
     }
 
     /// Reads `node`; whether to read what is inside it.
     fn enter(&mut self, node: Node<'t>) -> bool {
-        if self.is_value(node)
-            && let Some(path) = path_of(node, self.source)
-        {
-            self.names.values.push(ValueUse::new(path, node));
+        if self.is_value(node) {
+            self.values.push(node);
         }
         match node.kind() {
             "use_declaration" | "extern_crate_declaration" => {
@@ -136,6 +155,12 @@ impl<'t> Reader<'t, '_> {
             "mod_item" if node.child_by_field_name("body").is_none() => {
                 let path = path_attribute(node, self.source);
                 self.names.mod_files.insert(node.start_byte(), path);
+            }
+            "macro_invocation" => {
+                let mut uses = MacroUses::default();
+                read_arguments(node, self.source, &mut uses);
+                self.names.macro_calls.extend(uses.calls);
+                self.names.values.extend(uses.values);
             }
             "enum_item" => {
                 if let Some(body) = node.child_by_field_name("body") {
@@ -545,7 +570,7 @@ mod tests {
             ("const A: u8 = b::B; static C: u8 = A;", vec!["b::B", "A"]),
             // Not values: declared names, labels, macros, attributes, imports, other paths.
             (
-                "#[a(MAX)]\nmod m;\nuse b::MAX;\nfn f() { 'l: loop { break 'l } m!(MAX); }",
+                "#[a(MAX)]\nmod m;\nuse b::MAX;\nfn f() { 'l: loop { break 'l } m!(max); }",
                 vec![],
             ),
             ("fn f<const N: usize>() { N } enum E { A }", vec![]),
